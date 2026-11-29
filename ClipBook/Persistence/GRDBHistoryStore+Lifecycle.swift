@@ -718,7 +718,7 @@ nonisolated extension GRDBHistoryStore {
                 return .existingV5(verifier: verifier)
             }
 
-            if userVersion < Self.currentSchemaVersion {
+            if userVersion <= Self.highestKnownLegacySchemaVersion {
                 let hasClips = try db.tableExists(AEADTable.clips)
                 if !hasClips && userVersion == 0 {
                     return .fresh
@@ -726,8 +726,32 @@ nonisolated extension GRDBHistoryStore {
                 return .legacy(version: userVersion)
             }
 
+            // store_metadata is what identifies this store's own layout. Without it, a
+            // version above highestKnownLegacySchemaVersion was written by another lineage
+            // that shares History.sqlite. The source is scrubbed after cutover, so it is
+            // migrated only while every table and column is one the migration reads.
+            if try Self.hasOnlyKnownLegacyLayout(db) {
+                return .legacy(version: userVersion)
+            }
+
             throw HistoryStoreError.migrationFailed("Missing store_metadata on schema version \(userVersion)")
         }
+    }
+
+    private static func hasOnlyKnownLegacyLayout(_ db: Database) throws -> Bool {
+        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+        let hasOnlyKnownTables = tables.allSatisfy { name in
+            name == AEADTable.clips || name == "tags" || name == "sqlite_sequence"
+                || name.hasPrefix("sqlite_stat") || name.hasPrefix("clips_fts")
+        }
+        guard hasOnlyKnownTables, tables.contains(AEADTable.clips), tables.contains("tags") else {
+            return false
+        }
+        let clipColumns = Set(try db.columns(in: AEADTable.clips).map(\.name))
+        let tagColumns = Set(try db.columns(in: "tags").map(\.name))
+        return clipColumns.contains("payload")
+            && clipColumns.isSubset(of: knownLegacyClipColumns)
+            && tagColumns == ["id", "name", "color"]
     }
 
     static func probeSchemaVersionForTesting(

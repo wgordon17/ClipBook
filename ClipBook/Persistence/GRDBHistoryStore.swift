@@ -6,6 +6,13 @@ import os
 nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
     static let currentSchemaVersion = 5
     static let keyVerifierMetadataKey = "key_verifier_v1"
+    /// The last `user_version` of the legacy `clips.payload` layout whose row format this store knows.
+    static let highestKnownLegacySchemaVersion = 4
+    /// Every `clips` column of the legacy layout through `highestKnownLegacySchemaVersion`.
+    static let knownLegacyClipColumns: Set<String> = [
+        "id", "kind", "copiedAt", "favorite", "sourceApp", "searchText", "contentKey",
+        "payload", "html", "rtf", "deletedAt", "expiresAt",
+    ]
     static let cursorBatchSize = 512
     static let databaseBusyTimeoutSeconds: TimeInterval = 5.0
     static let defaultMigratedTagColor = "#3B85ED"

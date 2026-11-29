@@ -255,6 +255,14 @@ nonisolated extension GRDBHistoryStore {
     ) throws {
         guard let payloadData: Data = row["payload"],
               var item = try? decoder.decode(ClipboardItem.self, from: payloadData) else {
+            // Versions this store knows drop a row that no longer decodes. A version it
+            // does not know may encode rows differently, and the source is scrubbed after
+            // cutover, so the migration stops before anything is replaced.
+            if schemaFlags.legacyVersion > Self.highestKnownLegacySchemaVersion {
+                throw HistoryStoreError.migrationFailed(
+                    "Undecodable clip in legacy store at schema version \(schemaFlags.legacyVersion)"
+                )
+            }
             return
         }
 
