@@ -171,20 +171,26 @@ nonisolated enum SensitiveContent {
     /// shown. The whitespace a text begins with is not shown, so it does not
     /// count against the limit.
     private static func searchedText(_ text: String, limit: Int) -> String {
-        let window = text.prefix(while: \.isWhitespace).count + limit + straddlingMargin
-        let candidate: String
         // The byte count is known without walking through the text, and no text
-        // has fewer bytes than characters.
-        if text.utf8.count > window {
-            candidate = String(text.prefix(window))
-        } else {
-            candidate = text
+        // has fewer bytes than UTF-16 code units.
+        guard text.utf8.count > limit + straddlingMargin else {
+            return text
         }
-        guard candidate.utf8.count > maxEncryptionScanUTF16Length,
-              candidate.utf16.count > maxEncryptionScanUTF16Length else {
-            return candidate
+
+        let scalars = text.unicodeScalars
+        var cursor = scalars.startIndex
+        var skippedUTF16 = 0
+        while cursor < scalars.endIndex, skippedUTF16 < HiddenUnicode.maxScanUTF16Units {
+            let scalar = scalars[cursor]
+            guard scalar.value <= 0x3000, scalar.properties.isWhitespace else {
+                break
+            }
+            skippedUTF16 += scalar.utf16.count
+            scalars.formIndex(after: &cursor)
         }
-        return String(candidate.scalarBoundedUTF16Prefix(maxEncryptionScanUTF16Length))
+
+        let tailPrefix = text[cursor...].scalarBoundedUTF16Prefix(limit + straddlingMargin)
+        return tailPrefix.endIndex == text.endIndex ? text : String(text[..<tailPrefix.endIndex])
     }
 
     /// Puts the masks in place of `secrets` in a text of `length` characters,
@@ -619,7 +625,9 @@ nonisolated enum SensitiveContentDetector {
                 || (previousByte == 0x79 && byte == 0x4A) {
                 return true
             }
-            previousByte = byte
+            if byte < 0x80 {
+                previousByte = byte
+            }
             inspectedBytes += 1
             if inspectedBytes >= 16_000 {
                 return true
@@ -628,8 +636,183 @@ nonisolated enum SensitiveContentDetector {
         return false
     }
 
+    private static func isSecretIgnorableScalar(_ scalar: Unicode.Scalar) -> Bool {
+        HiddenUnicode.isV1InvisibleScalar(scalar) && scalar.value != 0x2800
+    }
+
     /// The secrets in `text`, in order and without overlaps.
     static func secrets(in text: String, detectsPasswordLikeText: Bool) -> [Secret] {
+        guard !text.isEmpty else {
+            return []
+        }
+
+        let hasNonASCII = text.utf8.contains { $0 >= 0x80 }
+        guard hasNonASCII, text.unicodeScalars.contains(where: isSecretIgnorableScalar) else {
+            return rawSecrets(in: text, detectsPasswordLikeText: detectsPasswordLikeText)
+        }
+
+        let scalars = text.unicodeScalars
+        var strippedText = ""
+        strippedText.reserveCapacity(text.utf8.count)
+        var keptUnitOriginalRanges: [(start: Int, end: Int, scalarIndex: String.UnicodeScalarView.Index)] = []
+        keptUnitOriginalRanges.reserveCapacity(text.utf8.count)
+
+        var utf16Offset = 0
+        var scalarIndex = scalars.startIndex
+        while scalarIndex < scalars.endIndex {
+            let scalar = scalars[scalarIndex]
+            let len = scalar.utf16.count
+            if !isSecretIgnorableScalar(scalar) {
+                strippedText.unicodeScalars.append(scalar)
+                for _ in 0..<len {
+                    keptUnitOriginalRanges.append((start: utf16Offset, end: utf16Offset + len, scalarIndex: scalarIndex))
+                }
+            }
+            utf16Offset += len
+            scalarIndex = scalars.index(after: scalarIndex)
+        }
+
+        guard !strippedText.isEmpty else {
+            return []
+        }
+
+        let strippedSecrets = rawSecrets(in: strippedText, detectsPasswordLikeText: detectsPasswordLikeText)
+        guard !strippedSecrets.isEmpty else {
+            return []
+        }
+
+        // Map stripped-text secret ranges back to original UTF-16 ranges with O(1) boundary expansion
+        var mappedSecrets: [Secret] = []
+        mappedSecrets.reserveCapacity(strippedSecrets.count)
+
+        for secret in strippedSecrets where secret.range.length > 0 {
+            let startUnit = secret.range.location
+            let endUnit = NSMaxRange(secret.range) - 1
+            guard startUnit >= 0, endUnit < keptUnitOriginalRanges.count else {
+                continue
+            }
+            let startEntry = keptUnitOriginalRanges[startUnit]
+            let endEntry = keptUnitOriginalRanges[endUnit]
+            var origStart = startEntry.start
+            var origEnd = endEntry.end
+
+            // Expand backwards across immediately adjacent non-exempt ignorable scalars
+            if origStart > 0 {
+                var cursor = startEntry.scalarIndex
+                while cursor > scalars.startIndex {
+                    let prevIdx = scalars.index(before: cursor)
+                    let prevScalar = scalars[prevIdx]
+                    guard isSecretIgnorableScalar(prevScalar) else {
+                        break
+                    }
+                    if isExemptTrailingScalar(at: prevIdx, in: scalars) {
+                        break
+                    }
+                    origStart -= prevScalar.utf16.count
+                    cursor = prevIdx
+                }
+            }
+
+            // Expand forwards across immediately adjacent non-exempt ignorable scalars
+            if origEnd < utf16Offset {
+                var cursor = scalars.index(after: endEntry.scalarIndex)
+                while cursor < scalars.endIndex {
+                    let nextScalar = scalars[cursor]
+                    guard isSecretIgnorableScalar(nextScalar) else {
+                        break
+                    }
+                    if isExemptLeadingScalar(at: cursor, in: scalars) {
+                        break
+                    }
+                    origEnd += nextScalar.utf16.count
+                    cursor = scalars.index(after: cursor)
+                }
+            }
+
+            mappedSecrets.append(Secret(
+                range: NSRange(location: origStart, length: origEnd - origStart),
+                cardNumberEnding: secret.cardNumberEnding
+            ))
+        }
+
+        return merged(mappedSecrets)
+    }
+
+    private static func isExemptTrailingScalar(
+        at idx: String.UnicodeScalarView.Index,
+        in scalars: String.UnicodeScalarView
+    ) -> Bool {
+        let v = scalars[idx].value
+        // Check valid flag tag sequence ending at U+E007F
+        if v == 0xE007F {
+            var cursor = idx
+            var tagCount = 0
+            while cursor > scalars.startIndex, tagCount < 6 {
+                let prev = scalars.index(before: cursor)
+                let pv = scalars[prev].value
+                if (0xE0030...0xE0039).contains(pv) || (0xE0061...0xE007A).contains(pv) {
+                    tagCount += 1
+                    cursor = prev
+                } else {
+                    break
+                }
+            }
+            if (5...6).contains(tagCount), cursor > scalars.startIndex {
+                let flagBase = scalars.index(before: cursor)
+                if scalars[flagBase].value == 0x1F3F4 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Check single variation selector attached to preceding emoji or Han scalar
+        if (0xFE00...0xFE0F).contains(v) || (0xE0100...0xE01EF).contains(v) {
+            let nextIdx = scalars.index(after: idx)
+            if nextIdx < scalars.endIndex {
+                let nv = scalars[nextIdx].value
+                if (0xFE00...0xFE0F).contains(nv) || (0xE0100...0xE01EF).contains(nv) {
+                    return false
+                }
+            }
+            guard idx > scalars.startIndex else {
+                return false
+            }
+            let prevIdx = scalars.index(before: idx)
+            let pv = scalars[prevIdx].value
+            if (0xFE00...0xFE0F).contains(pv) || (0xE0100...0xE01EF).contains(pv) {
+                return false
+            }
+            if (v == 0xFE0E || v == 0xFE0F), pv > 0x7F, UnicodeData.isEmoji(pv) {
+                return true
+            }
+            if (0xE0100...0xE01EF).contains(v) || (0xFE00...0xFE02).contains(v),
+               UnicodeData.script(of: pv) == .han {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func isExemptLeadingScalar(
+        at idx: String.UnicodeScalarView.Index,
+        in scalars: String.UnicodeScalarView
+    ) -> Bool {
+        let v = scalars[idx].value
+        if v == 0xFE0E || v == 0xFE0F, idx > scalars.startIndex {
+            let pv = scalars[scalars.index(before: idx)].value
+            let nextIdx = scalars.index(after: idx)
+            if ((0x30...0x39).contains(pv) || pv == 0x23 || pv == 0x2A),
+               nextIdx < scalars.endIndex,
+               scalars[nextIdx].value == 0x20E3 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func rawSecrets(in text: String, detectsPasswordLikeText: Bool) -> [Secret] {
         let string = text as NSString
         guard string.length > 0 else {
             return []

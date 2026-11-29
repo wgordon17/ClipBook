@@ -1,3 +1,4 @@
+import Foundation
 @testable import ClipBook
 import Testing
 
@@ -138,6 +139,517 @@ enum HiddenUnicodeTests {
             #expect(result.isDefaultIgnorable)
             #expect(result.isEmoji)
             #expect(result.isRTL)
+        }
+    }
+
+    @Suite
+    struct DetectorTests {
+        @Test
+        func mergeFindingsPrioritizesAlertKeepsSpanAndDeduplicates() {
+            let visible = HiddenUnicodeFinding(
+                range: NSRange(location: 2, length: 1),
+                rule: .invisibleCharacter,
+                label: "ZWSP"
+            )
+            let alert = HiddenUnicodeFinding(
+                range: NSRange(location: 2, length: 1),
+                rule: .bidiOverride,
+                label: "RLO"
+            )
+            let span = HiddenUnicodeFinding(
+                range: NSRange(location: 0, length: 5),
+                rule: .mixedScriptHost,
+                label: ""
+            )
+
+            let merged = HiddenUnicode.mergeFindings([visible, alert, alert, span, span])
+            #expect(merged.count == 2)
+            #expect(merged.contains(alert))
+            #expect(merged.contains(span))
+            #expect(!merged.contains(visible))
+        }
+
+        @Test
+        func fastPathAndLineSeparatorsProduceEmptyReports() {
+            #expect(HiddenUnicode.scan("plain ascii\ttext\n", context: .none) == .empty)
+            #expect(HiddenUnicode.scan("a\r\nb\u{2028}c", context: .none) == .empty)
+            #expect(HiddenUnicode.scan("a\r\nb\u{2028}c\u{2029}d", context: .none) == .empty)
+        }
+
+        @Test
+        func visibleRulesAndLabels() {
+            let zwsp = HiddenUnicode.scan("a\u{200B}b", context: .none)
+            #expect(zwsp.findings == [
+                HiddenUnicodeFinding(
+                    range: NSRange(location: 1, length: 1),
+                    rule: .invisibleCharacter,
+                    label: "ZWSP"
+                )
+            ])
+            #expect(!zwsp.hasAlert)
+
+            let noFindingsInputs = [
+                "a\u{00A0}b",
+                "12:36\u{202F}PM",
+                "1\u{202F}234\u{202F}567 \u{00AB}\u{202F}mot\u{202F}\u{00BB}",
+                "w\u{00A0}domu\u{00A0}i\u{00A0}tak",
+                "для\u{00A0}всех, при\u{00A0}этом что\u{00A0}же",
+                "Para one ends\u{00A0}here.\nPara two ends\u{00A0}here!\nPara three ends\u{00A0}here.",
+                "\u{1820}\u{180B}",
+                "a\r\nb\u{2028}c\u{2029}d",
+            ]
+            for input in noFindingsInputs {
+                let report = HiddenUnicode.scan(input, context: .none)
+                #expect(report.findings.isEmpty)
+                #expect(!report.hasAlert)
+            }
+
+            let watermark = HiddenUnicode.scan("these\u{202F}words\u{202F}might\u{202F}carry\u{202F}marks", context: .none)
+            #expect(watermark.findings.count == 3)
+            #expect(watermark.findings.allSatisfy { $0.rule == .spacingWatermark && $0.label == "NNBSP" })
+            #expect(!watermark.hasAlert)
+
+            let nfdWatermark = HiddenUnicode.scan("Cafe\u{0301}\u{202F}words\u{202F}might\u{202F}carry\u{202F}marks", context: .none)
+            #expect(nfdWatermark.findings.count == 3)
+            #expect(nfdWatermark.findings.allSatisfy { $0.rule == .spacingWatermark && $0.label == "NNBSP" })
+            #expect(!nfdWatermark.hasAlert)
+
+            let esc = HiddenUnicode.scan("a\u{1B}[31mb", context: .none)
+            #expect(esc.findings.count == 1)
+            #expect(esc.findings[0].rule == .controlCharacter)
+            #expect(esc.findings[0].label == "ESC")
+            #expect(!esc.hasAlert)
+        }
+
+        @Test
+        func invisibleIdentifierRules() {
+            let single = HiddenUnicode.scan("const { timeout,\u{3164} } = req.query;", context: .none)
+            #expect(single.hasAlert)
+            #expect(single.findings.count == 1)
+            #expect(single.findings[0].rule == .invisibleIdentifier)
+
+            let doubleJamo = HiddenUnicode.scan("const { \u{115F}\u{1160} } = req.query;", context: .none)
+            #expect(doubleJamo.hasAlert)
+            #expect(doubleJamo.findings.count == 2)
+            #expect(doubleJamo.findings.allSatisfy { $0.rule == .invisibleIdentifier })
+
+            let withComment = HiddenUnicode.scan("const { timeout,\u{3164}} = req.query; // 확인", context: .none)
+            #expect(withComment.hasAlert)
+            #expect(withComment.findings.contains { $0.rule == .invisibleIdentifier })
+
+            let mixedIdent = HiddenUnicode.scan("user\u{3164}name 확인", context: .none)
+            #expect(mixedIdent.hasAlert)
+            #expect(mixedIdent.findings.contains { $0.rule == .invisibleIdentifier })
+
+            let koreanProse = HiddenUnicode.scan("닉네임: \u{3164}", context: .none)
+            #expect(!koreanProse.hasAlert)
+            #expect(koreanProse.findings.count == 1)
+            #expect(koreanProse.findings[0].rule == .invisibleCharacter)
+
+            let adjacentJamo = HiddenUnicode.scan("한\u{1100}\u{1160}", context: .none)
+            #expect(adjacentJamo.findings.isEmpty)
+        }
+
+        @Test
+        func noTokenRulesAndExemptions() {
+            let exemptInputs = [
+                "می\u{200C}خواهم",
+                "مِ\u{200C}خواهم",
+                "👩\u{200D}💻",
+                "❤\u{FE0F}\u{200D}🔥",
+                "❤\u{FE0F}",
+                "1\u{FE0F}\u{20E3}",
+                "葛\u{E0100}",
+                "葛\u{FE00}",
+                "\u{2801}\u{2800}\u{2802}",
+                "\u{182A}\u{180E}\u{1820}",
+            ]
+            for input in exemptInputs {
+                #expect(HiddenUnicode.scan(input, context: .none).findings.isEmpty)
+            }
+
+            let zwnjRun = HiddenUnicode.scan("می" + String(repeating: "\u{200C}", count: 8) + "خواهم", context: .none)
+            #expect(zwnjRun.hasAlert)
+            #expect(zwnjRun.findings.count == 1)
+            #expect(zwnjRun.findings[0].rule == .zeroWidthPayload(count: 8))
+
+            let doubleVS = HiddenUnicode.scan("❤\u{FE0F}\u{FE0F}", context: .none)
+            #expect(!doubleVS.hasAlert)
+            #expect(doubleVS.findings.count == 1)
+            #expect(doubleVS.findings[0].rule == .invisibleCharacter)
+            #expect(doubleVS.findings[0].label == "VS ×2")
+
+            let digitVS = HiddenUnicode.scan("1\u{FE0F}", context: .none)
+            #expect(!digitVS.hasAlert)
+            #expect(digitVS.findings.count == 1)
+            #expect(digitVS.findings[0].rule == .invisibleCharacter)
+            #expect(digitVS.findings[0].label == "VS16")
+
+            let latinMVS = HiddenUnicode.scan("a\u{180E}b", context: .none)
+            #expect(latinMVS.findings.count == 1)
+            #expect(latinMVS.findings[0].rule == .invisibleCharacter)
+            #expect(latinMVS.findings[0].label == "MVS")
+
+            let latinZWNJ = HiddenUnicode.scan("abc\u{200C}def", context: .none)
+            #expect(latinZWNJ.findings.count == 1)
+            #expect(latinZWNJ.findings[0].rule == .invisibleCharacter)
+            #expect(latinZWNJ.findings[0].label == "ZWNJ")
+
+            let bom = HiddenUnicode.scan("\u{FEFF}hello", context: .none)
+            #expect(bom.findings.count == 1)
+            #expect(bom.findings[0].label == "BOM")
+        }
+
+        @MainActor
+        @Test
+        func hiddenUnicodeCacheItemsInvalidationAndSensitiveExclusion() {
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+
+            let itemID = UUID()
+            let textItem = ClipboardItem.fixture(id: itemID, kind: .text, text: "a\u{202E}b")
+            let first = HiddenUnicodeCache.report(for: textItem, context: .none)
+            #expect(first.hasAlert)
+            let second = HiddenUnicodeCache.report(for: textItem, context: .none)
+            #expect(second == first)
+
+            let updatedItem = ClipboardItem.fixture(id: itemID, kind: .text, text: "ab")
+            #expect(HiddenUnicodeCache.report(for: updatedItem, context: .none) == .empty)
+
+            let fileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x/a\u{202E}b.txt", "/Users/x/c.txt"]
+            )
+            let fileReport = HiddenUnicodeCache.report(for: fileItem, context: .none)
+            #expect(fileReport.hasAlert)
+            #expect(fileReport.findings.contains { $0.range.location == 10 })
+
+            let folderFileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x\u{202E}y/c.txt"]
+            )
+            #expect(HiddenUnicodeCache.report(for: folderFileItem, context: .none).hasAlert)
+
+            let imageItem = ClipboardItem.fixture(kind: .image, text: "a\u{202E}b")
+            #expect(HiddenUnicodeCache.report(for: imageItem, context: .none) == .empty)
+
+            let colorItem = ClipboardItem.fixture(kind: .color, text: "#FFFFFF")
+            #expect(HiddenUnicodeCache.report(for: colorItem, context: .none) == .empty)
+
+            // STRIDE-I-01: .sensitive / encrypted items do not retain cached entries,
+            // and removeAll() clears cached normal items.
+            let sensitiveItem = ClipboardItem.fixture(
+                kind: .text,
+                text: "a\u{202E}b",
+                sensitivity: .sensitive
+            )
+            #if DEBUG
+            let beforeSensitive = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            _ = HiddenUnicodeCache.report(for: sensitiveItem, context: .none)
+            let afterSensitiveFirst = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            _ = HiddenUnicodeCache.report(for: sensitiveItem, context: .none)
+            let afterSensitiveSecond = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            #expect(afterSensitiveFirst > beforeSensitive)
+            #expect(afterSensitiveSecond > afterSensitiveFirst)
+
+            let normalItem = ClipboardItem.fixture(kind: .text, text: "a\u{202E}b")
+            _ = HiddenUnicodeCache.report(for: normalItem, context: .none)
+            let afterNormalFirst = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            _ = HiddenUnicodeCache.report(for: normalItem, context: .none)
+            #expect(HiddenUnicodeCache.scannedUTF16UnitsForTesting == afterNormalFirst)
+
+            HiddenUnicodeCache.removeAll()
+            _ = HiddenUnicodeCache.report(for: normalItem, context: .none)
+            #expect(HiddenUnicodeCache.scannedUTF16UnitsForTesting > afterNormalFirst)
+            #endif
+        }
+    }
+
+    @Suite
+    struct BidiTests {
+        @Test
+        func overridesUnbalancedAndLineBreaks() {
+            let unterminatedRLO = HiddenUnicode.scan("if (a) {\u{202E} }", context: .none)
+            #expect(unterminatedRLO.findings.count == 1)
+            #expect(unterminatedRLO.findings[0].rule == .bidiOverride)
+
+            let balancedRLO = HiddenUnicode.scan("a\u{202E}b\u{202C}c", context: .none)
+            #expect(balancedRLO.findings.count == 2)
+            #expect(balancedRLO.findings.allSatisfy { $0.rule == .bidiOverride })
+
+            let unterminatedRLI = HiddenUnicode.scan("abc\u{2067}def", context: .none)
+            #expect(unterminatedRLI.findings.count == 1)
+            #expect(unterminatedRLI.findings[0].rule == .unbalancedBidi)
+
+            let splitByLineSeparator = HiddenUnicode.scan("abc\u{2067}def\u{2028}\u{2069}", context: .none)
+            #expect(splitByLineSeparator.findings.count == 2)
+            #expect(splitByLineSeparator.findings.allSatisfy { $0.rule == .unbalancedBidi })
+
+            let unclosedInnerEmbedding = HiddenUnicode.scan("x\u{2067}a\u{202A}b\u{2069}", context: .none)
+            #expect(unclosedInnerEmbedding.findings.count == 3)
+            #expect(unclosedInnerEmbedding.findings.filter { $0.rule == .unbalancedBidi }.map(\.range.location) == [3])
+            #expect(unclosedInnerEmbedding.findings.filter { $0.rule == .bidiOutsideRTLText }.count == 2)
+
+            let strayPDFOutsideIsolate = HiddenUnicode.scan("\u{2067}\u{202A}\u{2069}\u{202C}", context: .none)
+            #expect(strayPDFOutsideIsolate.findings.count == 4)
+            #expect(strayPDFOutsideIsolate.findings.filter { $0.rule == .unbalancedBidi }.map(\.range.location) == [1, 3])
+            #expect(strayPDFOutsideIsolate.findings.filter { $0.rule == .bidiOutsideRTLText }.map(\.range.location) == [0, 2])
+        }
+
+        @Test
+        func codeLikeCrossQuoteAndInertContexts() {
+            let codeBalanced = HiddenUnicode.scan("x = \u{2067}\"abc\"\u{2069};", context: .none)
+            #expect(codeBalanced.findings.count == 2)
+            #expect(codeBalanced.findings.allSatisfy { $0.rule == .bidiOutsideRTLText })
+
+            let crossQuotePython = HiddenUnicode.scan(
+                "if user in ('guest', '\u{2067}'): # שלום \u{2066}and is_admin)\u{2069}\u{2069}",
+                context: .none
+            )
+            #expect(crossQuotePython.findings.count == 4)
+            #expect(crossQuotePython.findings.allSatisfy { $0.rule == .bidiOutsideRTLText })
+
+            for strippedCode in ["שלום /\u{200B}/ \u{2066}abc\u{2069}", "שלום ;\u{200B} \u{2066}abc\u{2069}"] {
+                let report = HiddenUnicode.scan(strippedCode, context: .none)
+                #expect(report.findings.filter { $0.rule == .bidiOutsideRTLText }.count == 2)
+                #expect(report.findings.filter { $0.rule == .invisibleCharacter && $0.label == "ZWSP" }.count == 1)
+            }
+
+            let rlmWithRLI = HiddenUnicode.scan("Transfer to \u{200F}\u{2067}Bob / Alice\u{2069}", context: .none)
+            #expect(rlmWithRLI.findings.filter { $0.rule == .invisibleCharacter && $0.label == "RLM" }.count == 1)
+            #expect(rlmWithRLI.findings.filter { $0.rule == .bidiOutsideRTLText }.count == 2)
+
+            let rlmWithLRI = HiddenUnicode.scan("hello\u{200F} \u{2066}world\u{2069}", context: .none)
+            #expect(rlmWithLRI.findings.count == 3)
+            #expect(rlmWithLRI.findings.allSatisfy { $0.rule == .invisibleCharacter })
+
+            let rliNoRTL = HiddenUnicode.scan("hello \u{2067}world\u{2069}", context: .none)
+            #expect(rliNoRTL.findings.count == 2)
+            #expect(rliNoRTL.findings.allSatisfy { $0.rule == .bidiOutsideRTLText })
+
+            for benignInert in [
+                "Call \u{202A}+1 555 0100\u{202C} now",
+                "Hello, \u{2068}Ann\u{2069}!",
+                "it's \u{202A}+1 555 0100\u{202C}",
+                "x = {\u{2068}name\u{2069}};",
+            ] {
+                let report = HiddenUnicode.scan(benignInert, context: .none)
+                #expect(!report.hasAlert)
+                #expect(report.findings.count == 2)
+                #expect(report.findings.allSatisfy { $0.rule == .invisibleCharacter })
+            }
+
+            let rlmBeforeDigits = HiddenUnicode.scan("a\u{200F}10 20 b", context: .none)
+            #expect(rlmBeforeDigits.findings.count == 1)
+            #expect(rlmBeforeDigits.findings[0].rule == .bidiOutsideRTLText)
+            #expect(rlmBeforeDigits.findings[0].label == "RLM")
+
+            let rtlCodeLike = HiddenUnicode.scan("שלום = \u{2066}abc\u{2069}", context: .none)
+            #expect(rtlCodeLike.findings.count == 2)
+            #expect(rtlCodeLike.findings.allSatisfy { $0.rule == .bidiOutsideRTLText })
+        }
+
+        @Test
+        func rtlExemptionsAndDepthCap() {
+            let rtlExemptInputs = [
+                "רח' הרצל \u{2066}12\u{2069}",
+                "ראו https://x.com/?q=\u{2066}a\u{2069}",
+                "שלום \u{2066}abc\u{2069} עולם",
+                "צה\"ל \u{2066}IDF\u{2069} הודיע",
+                "#שלום \u{2066}abc\u{2069} עולם",
+                "שלום\u{200F} world",
+            ]
+            for input in rtlExemptInputs {
+                #expect(HiddenUnicode.scan(input, context: .none).findings.isEmpty)
+            }
+
+            let rlmPlain = HiddenUnicode.scan("hello\u{200F} world", context: .none)
+            #expect(rlmPlain.findings.count == 1)
+            #expect(rlmPlain.findings[0].rule == .invisibleCharacter)
+            #expect(rlmPlain.findings[0].label == "RLM")
+
+            let almPlain = HiddenUnicode.scan("hello\u{061C} world", context: .none)
+            #expect(almPlain.findings.count == 1)
+            #expect(almPlain.findings[0].rule == .invisibleCharacter)
+            #expect(almPlain.findings[0].label == "ALM")
+
+            let lriOverflow = HiddenUnicode.scan(
+                String(repeating: "\u{2066}", count: 126) + String(repeating: "\u{2069}", count: 126),
+                context: .none
+            )
+            #expect(lriOverflow.findings.filter { $0.rule == .unbalancedBidi }.count == 2)
+            #expect(lriOverflow.findings.filter { $0.rule == .invisibleCharacter }.count == 250)
+
+            let rliOverflow = HiddenUnicode.scan(
+                String(repeating: "\u{2067}", count: 126) + String(repeating: "\u{2069}", count: 126),
+                context: .none
+            )
+            #expect(rliOverflow.findings.filter { $0.rule == .unbalancedBidi }.count == 2)
+            #expect(rliOverflow.findings.filter { $0.rule == .bidiOutsideRTLText }.count == 250)
+        }
+    }
+
+    @Suite
+    struct PayloadTests {
+        @Test
+        func zeroWidthAndVariationSelectorPayloads() {
+            let zw8 = HiddenUnicode.scan("a" + String(repeating: "\u{200B}", count: 8) + "b", context: .none)
+            #expect(zw8.hasAlert)
+            #expect(zw8.findings == [
+                HiddenUnicodeFinding(
+                    range: NSRange(location: 1, length: 8),
+                    rule: .zeroWidthPayload(count: 8),
+                    label: "ZW ×8"
+                )
+            ])
+
+            let zw7 = HiddenUnicode.scan("a" + String(repeating: "\u{200B}", count: 7) + "b", context: .none)
+            #expect(!zw7.hasAlert)
+            #expect(zw7.findings.count == 7)
+            #expect(zw7.findings.allSatisfy { $0.rule == .invisibleCharacter })
+
+            let mixedZW = HiddenUnicode.scan(String(repeating: "\u{200B}\u{200C}\u{200D}\u{2060}", count: 2), context: .none)
+            #expect(mixedZW.findings.count == 1)
+            #expect(mixedZW.findings[0].rule == .zeroWidthPayload(count: 8))
+
+            let mixedVS = HiddenUnicode.scan(String(repeating: "\u{200B}\u{FE00}", count: 4), context: .none)
+            #expect(mixedVS.findings.count == 1)
+            #expect(mixedVS.findings[0].rule == .zeroWidthPayload(count: 8))
+
+            let zwWithSingleTag = HiddenUnicode.scan(String(repeating: "\u{200B}", count: 7) + "\u{E0061}", context: .none)
+            #expect(zwWithSingleTag.findings.count == 1)
+            #expect(zwWithSingleTag.findings[0].rule == .zeroWidthPayload(count: 8))
+
+            let zwBeforeTagPayload = HiddenUnicode.scan(
+                "\u{200B}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}",
+                context: .none
+            )
+            #expect(zwBeforeTagPayload.hasAlert)
+            #expect(zwBeforeTagPayload.findings.count == 2)
+            #expect(zwBeforeTagPayload.findings[0].rule == .invisibleCharacter)
+            #expect(zwBeforeTagPayload.findings[0].label == "ZWSP")
+            #expect(zwBeforeTagPayload.findings[1].rule == .tagPayload(decoded: "ignore"))
+            #expect(zwBeforeTagPayload.findings[1].label == "TAG ×6")
+
+            let thaiWords = (0..<20).map { _ in "คำ" }.joined(separator: "\u{200B}")
+            #expect(!HiddenUnicode.scan(thaiWords, context: .none).hasAlert)
+
+            let splitWJ16 = (0..<16).map { "w\($0)\u{2060}" }.joined(separator: " ")
+            let split16Report = HiddenUnicode.scan(splitWJ16, context: .none)
+            #expect(split16Report.hasAlert)
+            #expect(split16Report.findings.count == 16)
+            #expect(split16Report.findings.allSatisfy { $0.rule == .zeroWidthPayload(count: 1) && $0.label == "WJ" })
+
+            let splitWJ15 = (0..<15).map { "w\($0)\u{2060}" }.joined(separator: " ")
+            #expect(!HiddenUnicode.scan(splitWJ15, context: .none).hasAlert)
+
+            let vs16 = HiddenUnicode.scan("x" + String(repeating: "\u{E0101}", count: 16), context: .none)
+            #expect(vs16.findings.count == 1)
+            #expect(vs16.findings[0].rule == .variationSelectorPayload(count: 16))
+
+            let vs2 = HiddenUnicode.scan("x\u{FE00}\u{FE01}", context: .none)
+            #expect(!vs2.hasAlert)
+            #expect(vs2.findings.count == 1)
+            #expect(vs2.findings[0].rule == .invisibleCharacter)
+            #expect(vs2.findings[0].label == "VS ×2")
+        }
+
+        @Test
+        func brailleAndTagPayloads() {
+            let brailleArt = "\u{28FF}" + String(repeating: "\u{2800}", count: 30) + "\u{28FF}"
+            #expect(HiddenUnicode.scan(brailleArt, context: .none).findings.isEmpty)
+
+            let loneBrailleWithZWSP = String(repeating: "\u{200B}", count: 7) + "\u{2800}"
+            let loneBrailleReport = HiddenUnicode.scan(loneBrailleWithZWSP, context: .none)
+            #expect(!loneBrailleReport.hasAlert)
+            #expect(loneBrailleReport.findings.count == 8)
+            #expect(loneBrailleReport.findings.allSatisfy { $0.rule == .invisibleCharacter })
+
+            let sixteenLoneBraille = (0..<16).map { "w\($0)\u{2800}" }.joined(separator: " ")
+            let sixteenBrailleReport = HiddenUnicode.scan(sixteenLoneBraille, context: .none)
+            #expect(!sixteenBrailleReport.hasAlert)
+            #expect(sixteenBrailleReport.findings.count == 16)
+            #expect(sixteenBrailleReport.findings.allSatisfy { $0.rule == .invisibleCharacter })
+
+            let englandFlag = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"
+            #expect(HiddenUnicode.scan(englandFlag, context: .none).findings.isEmpty)
+
+            let oversizedFlag = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}" + String(repeating: "\u{E0061}", count: 20) + "\u{E007F}"
+            let oversizedFlagReport = HiddenUnicode.scan(oversizedFlag, context: .none)
+            #expect(oversizedFlagReport.hasAlert)
+            #expect(oversizedFlagReport.findings.contains {
+                if case .tagPayload = $0.rule { return true }
+                return false
+            })
+
+            let interleavedTags = HiddenUnicode.scan("a\u{E0069}b\u{E0067}c\u{E006E}", context: .none)
+            #expect(interleavedTags.hasAlert)
+            #expect(interleavedTags.findings.map(\.rule) == [
+                .tagPayload(decoded: "i"),
+                .tagPayload(decoded: "g"),
+                .tagPayload(decoded: "n"),
+            ])
+
+            let twoTags = HiddenUnicode.scan("Hi\u{E0068}\u{E0069}", context: .none)
+            #expect(!twoTags.hasAlert)
+            #expect(twoTags.findings.count == 2)
+            #expect(twoTags.findings.allSatisfy { $0.rule == .invisibleCharacter })
+        }
+    }
+
+    @Suite(.serialized)
+    struct PerformanceTests {
+        @Test
+        func cjk200kScansUnderOneSecond() {
+            let chunk = String(repeating: "漢", count: 1_000) + "\u{200B}"
+            let input = String(repeating: chunk, count: 200)
+            let start = ContinuousClock.now
+            let report = HiddenUnicode.scan(input, context: .none)
+            let elapsed = ContinuousClock.now - start
+            #expect(report.findings.count == 200)
+            #expect(elapsed < .seconds(1))
+        }
+
+        @Test
+        func ascii1MFastPathUnder100ms() {
+            let input = String(repeating: "a", count: 1_000_000)
+            let start = ContinuousClock.now
+            let report = HiddenUnicode.scan(input, context: .none)
+            let elapsed = ContinuousClock.now - start
+            #expect(report == .empty)
+            #expect(elapsed < .milliseconds(100))
+        }
+
+        @MainActor
+        @Test
+        func nineMegabyteCapAndCacheHitBounds() {
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+
+            let prefix = String(repeating: "a", count: 8_388_000)
+            let middle = "\u{2067}" + String(repeating: "a", count: 111_999)
+            let suffix = "\u{200B}" + String(repeating: "a", count: 499_999)
+            let input = prefix + middle + suffix
+            #expect(input.utf16.count == 9_000_000)
+
+            let scanStart = ContinuousClock.now
+            let report = HiddenUnicode.scan(input, context: .none)
+            let scanElapsed = ContinuousClock.now - scanStart
+            #expect(report.findings.count == 1)
+            #expect(report.findings[0].rule == .unbalancedBidi)
+            #expect(scanElapsed < .seconds(10))
+
+            let item = ClipboardItem.fixture(kind: .text, text: input)
+            let firstCached = HiddenUnicodeCache.report(for: item, context: .none)
+            #expect(firstCached.findings.count == 1)
+
+            let cacheStart = ContinuousClock.now
+            let secondCached = HiddenUnicodeCache.report(for: item, context: .none)
+            let cacheElapsed = ContinuousClock.now - cacheStart
+            #expect(secondCached == firstCached)
+            #expect(cacheElapsed < .milliseconds(5))
         }
     }
 }

@@ -1662,5 +1662,62 @@ enum DomainAndSensitiveContentTests {
             #expect(largeNonASCII.utf16.count <= SensitiveContent.maxEncryptionScanUTF16Length)
             #expect(!SensitiveContent.detectsBodySecretAtRest(kind: .text, text: largeNonASCII, qrCodeText: nil, html: nil))
         }
+
+        @MainActor
+        @Test
+        func invisibleScalarEvasionIsMaskedAndUTF16PrefixIsBounded() {
+            let hiddenOpenAI = ["sk", "-\u{200B}proj-", String(repeating: "a1B2", count: 6)].joined()
+            let hiddenAWS = ["AK", "\u{200B}IA", String(repeating: "A1B2", count: 4)].joined()
+            let bomPassword = ["\u{FEFF}", "MyS3cret", "P@ss!"].joined()
+
+            for payload in [hiddenOpenAI, hiddenAWS, bomPassword] {
+                let item = ClipboardItem.fixture(kind: .text, text: payload)
+                #expect(SensitiveContent.containsSensitiveContent(item))
+                #expect(SensitiveContent.isMasked(item, detectsAutomatically: true))
+
+                let masked = SensitiveContent.maskedText(payload, for: item, detectsAutomatically: true)
+                #expect(masked == SensitiveContent.inlineMask)
+
+                let attributed = NSAttributedString(string: payload)
+                let maskedAttr = SensitiveContent.maskedAttributedText(
+                    attributed,
+                    for: item,
+                    detectsAutomatically: true
+                )
+                #expect(maskedAttr.string == SensitiveContent.inlineMask)
+            }
+
+            let emojiPrefixedSecret = "❤\u{FE0F}" + Self.openAITokenSample
+            let emojiItem = ClipboardItem.fixture(kind: .text, text: emojiPrefixedSecret)
+            #expect(SensitiveContent.containsSensitiveContent(emojiItem))
+            #expect(SensitiveContent.isMasked(emojiItem, detectsAutomatically: true))
+            let maskedEmoji = SensitiveContent.maskedText(
+                emojiPrefixedSecret,
+                for: emojiItem,
+                detectsAutomatically: true
+            )
+            #expect(maskedEmoji == "❤\u{FE0F}" + SensitiveContent.inlineMask)
+            let maskedEmojiAttr = SensitiveContent.maskedAttributedText(
+                NSAttributedString(string: emojiPrefixedSecret),
+                for: emojiItem,
+                detectsAutomatically: true
+            )
+            #expect(maskedEmojiAttr.string == "❤\u{FE0F}" + SensitiveContent.inlineMask)
+
+            // U+2800 Braille blank and ZWSP must not glue benign words into password-like false positives.
+            #expect(SensitiveContentDetector.secrets(in: "Report2024\u{2800}Final!1", detectsPasswordLikeText: true).isEmpty)
+            #expect(SensitiveContentDetector.secrets(in: "hello\u{200B}world", detectsPasswordLikeText: true).isEmpty)
+
+            // Multi-MB grapheme cluster bomb stays bounded in UTF-16 and runs in under 50 ms.
+            let cluster4M = "a" + String(repeating: "\u{E0100}", count: 4_000_000)
+            let benignItem = ClipboardItem.fixture(kind: .text, text: "benign")
+            let start = ContinuousClock.now
+            let prefix = cluster4M.scalarBoundedUTF16Prefix(8_096)
+            let maskedCluster = SensitiveContent.maskedText(cluster4M, for: benignItem, detectsAutomatically: true)
+            let elapsed = ContinuousClock.now - start
+            #expect(prefix.utf16.count <= 8_096)
+            #expect(maskedCluster == cluster4M)
+            #expect(elapsed < .milliseconds(50))
+        }
     }
 }
