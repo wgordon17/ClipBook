@@ -65,6 +65,35 @@ the rendered image, and a diff when the sizes match, to the test result. When a
 macOS major version has no directory under `ClipBookTests/Snapshots` yet, the
 tests verify that each view renders to a non-empty bitmap without failing the run.
 
+### Unicode data
+
+`ClipBook/Models/UnicodeData.generated.swift` contains generated Unicode 18.0.0
+script ranges, confusable lookalike mappings, General_Category/property range
+tables, and derived script sets. Do not edit it by hand; regenerate it with
+`scripts/GenerateUnicodeData.swift` from the seven Unicode 18.0.0 data files:
+
+```bash
+mkdir -p .build/unicode-data
+for f in \
+  security/confusables.txt \
+  ucd/Scripts.txt \
+  ucd/extracted/DerivedGeneralCategory.txt \
+  ucd/DerivedCoreProperties.txt \
+  ucd/extracted/DerivedBidiClass.txt \
+  ucd/IndicSyllabicCategory.txt \
+  ucd/emoji/emoji-data.txt; do
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+    --output-dir .build/unicode-data -O "https://www.unicode.org/Public/18.0.0/$f" || exit 1
+done
+uv run python -I -c 'import hashlib, pathlib; p = pathlib.Path(".build/unicode-data"); (p / "unicode-data.sha256").write_text("".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in sorted(p.glob("*.txt"))))'
+swift scripts/GenerateUnicodeData.swift .build/unicode-data ClipBook/Models/UnicodeData.generated.swift
+```
+
+When `.build/unicode-data/unicode-data.sha256` is present, the generator verifies
+all seven input SHA-256 digests and embeds them in the generated file header.
+`UnicodeDataTests` pins `UnicodeData.version` (`18.0.0`) so any regeneration is
+an explicit, reviewed change.
+
 ## Release
 
 To build a signed and notarized release, run the following command in the root
