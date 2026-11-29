@@ -2929,105 +2929,177 @@ enum SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
-        func legacyLayoutStoresAtOrAboveCurrentVersionMigrateOrFailWithoutTouchingTheSource() throws {
+        func legacyLayoutStoresAboveKnownVersionsMigrateOrFailKeepingTheSource() throws {
             try TestSupport.withTemporaryDirectory { rootDir in
                 let fileManager = FileManager.default
+                let undecodablePayload = Data("{\"unknownFormat\":true}".utf8)
 
+                // Builds a legacy-layout History.sqlite. With leavesWAL the rows stay in an
+                // uncheckpointed History.sqlite-wal, as an app that did not close cleanly leaves them.
                 func makeLegacyStore(
                     named name: String,
                     userVersion: Int,
+                    includesClipsTable: Bool = true,
+                    includesTagsTable: Bool = true,
                     includesPayloadColumn: Bool = true,
-                    clips: [(id: UUID, text: String, payloadOverride: Data?)]
+                    includesExpiresAtColumn: Bool = true,
+                    extraClipColumn: String? = nil,
+                    extraTagColumn: String? = nil,
+                    extraTable: String? = nil,
+                    leavesWAL: Bool = false,
+                    clips: [(id: UUID, text: String, tagIDs: [Int], payloadOverride: Data?)]
                 ) throws -> (directory: URL, dbURL: URL) {
                     let directory = rootDir.appendingPathComponent(name, isDirectory: true)
+                    let scratchDir = rootDir.appendingPathComponent("Scratch-\(name)", isDirectory: true)
                     try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try fileManager.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+                    defer { try? fileManager.removeItem(at: scratchDir) }
+
+                    let scratchDB = scratchDir.appendingPathComponent("History.sqlite")
+                    let scratchWAL = scratchDir.appendingPathComponent("History.sqlite-wal")
                     let dbURL = directory.appendingPathComponent("History.sqlite")
-                    let payloadColumn = includesPayloadColumn ? "payload BLOB NOT NULL," : ""
-                    try Self.executeSQL(
-                        at: dbURL,
-                        """
-                        CREATE TABLE tags (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                            color TEXT NOT NULL
-                        );
-                        CREATE TABLE clips (
-                            id TEXT PRIMARY KEY,
-                            kind TEXT NOT NULL,
-                            copiedAt REAL NOT NULL,
-                            favorite INTEGER NOT NULL,
-                            sourceApp TEXT,
-                            searchText TEXT NOT NULL,
-                            contentKey TEXT NOT NULL DEFAULT '',
-                            \(payloadColumn)
-                            html TEXT,
-                            rtf BLOB,
-                            deletedAt REAL,
-                            expiresAt REAL
-                        );
-                        PRAGMA user_version = \(userVersion);
-                        """
-                    )
-                    for (offset, clip) in clips.enumerated() {
-                        let copiedAt = 1_700_000_100 + Double(offset)
-                        let payloadObj: [String: Any] = [
-                            "id": clip.id.uuidString,
-                            "kind": ClipboardKind.text.rawValue,
-                            "text": clip.text,
-                            "filePaths": [String](),
-                            "sourceAppName": "LegacyApp",
-                            "copiedAt": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: copiedAt)),
-                            "byteSize": clip.text.utf8.count,
-                            "isFavorite": false,
-                            "tags": [Int](),
-                            "searchText": clip.text,
-                            "copyCount": 1,
-                        ]
-                        let payloadData = try clip.payloadOverride
-                            ?? JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys])
-                        let payloadNames = includesPayloadColumn ? ", payload" : ""
-                        let payloadValues = includesPayloadColumn ? ", \(Self.sqlHex(payloadData))" : ""
-                        try Self.executeSQL(
-                            at: dbURL,
-                            """
-                            INSERT INTO clips (id, kind, copiedAt, favorite, sourceApp, searchText, contentKey\(payloadNames))
-                            VALUES ('\(clip.id.uuidString)', 'text', \(copiedAt), 0, 'LegacyApp', '\(clip.text)', 'stale-key'\(payloadValues));
-                            """
-                        )
+                    let walURL = directory.appendingPathComponent("History.sqlite-wal")
+
+                    try Self.withDatabase(at: scratchDB) { db in
+                        func exec(_ sql: String) throws {
+                            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                                throw TestSQLiteFixtureError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                            }
+                        }
+
+                        if leavesWAL {
+                            try exec("""
+                                PRAGMA journal_mode = WAL;
+                                PRAGMA wal_autocheckpoint = 0;
+                                """)
+                        }
+                        if let extraTable {
+                            try exec("CREATE TABLE \(extraTable) (id INTEGER PRIMARY KEY);")
+                        }
+                        if includesTagsTable {
+                            let extraColumn = extraTagColumn.map { ",\n    \($0) TEXT" } ?? ""
+                            try exec("""
+                                CREATE TABLE tags (
+                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                                    color TEXT NOT NULL\(extraColumn)
+                                );
+                                INSERT INTO tags (id, name, color) VALUES (1, 'LegacyTag', '#3B85ED');
+                                """)
+                        }
+                        if includesClipsTable {
+                            let payloadColumn = includesPayloadColumn ? "payload BLOB NOT NULL," : ""
+                            let expiresAtColumn = includesExpiresAtColumn ? ",\n    expiresAt REAL" : ""
+                            let extraColumn = extraClipColumn.map { ",\n    \($0) TEXT" } ?? ""
+                            try exec("""
+                                CREATE TABLE clips (
+                                    id TEXT PRIMARY KEY,
+                                    kind TEXT NOT NULL,
+                                    copiedAt REAL NOT NULL,
+                                    favorite INTEGER NOT NULL,
+                                    sourceApp TEXT,
+                                    searchText TEXT NOT NULL,
+                                    contentKey TEXT NOT NULL DEFAULT '',
+                                    \(payloadColumn)
+                                    html TEXT,
+                                    rtf BLOB,
+                                    deletedAt REAL\(expiresAtColumn)\(extraColumn)
+                                );
+                                """)
+                        }
+                        try exec("PRAGMA user_version = \(userVersion);")
+                        if leavesWAL {
+                            try exec("PRAGMA wal_checkpoint(TRUNCATE);")
+                        }
+
+                        for (offset, clip) in clips.enumerated() {
+                            let copiedAt = 1_700_000_100 + Double(offset)
+                            let payloadObj: [String: Any] = [
+                                "id": clip.id.uuidString,
+                                "kind": ClipboardKind.text.rawValue,
+                                "text": clip.text,
+                                "filePaths": [String](),
+                                "sourceAppName": "LegacyApp",
+                                "copiedAt": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: copiedAt)),
+                                "byteSize": clip.text.utf8.count,
+                                "isFavorite": false,
+                                "tags": clip.tagIDs,
+                                "searchText": clip.text,
+                                "copyCount": 1,
+                            ]
+                            let payloadData = try clip.payloadOverride
+                                ?? JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys])
+                            let payloadNames = includesPayloadColumn ? ", payload" : ""
+                            let payloadValues = includesPayloadColumn ? ", \(Self.sqlHex(payloadData))" : ""
+                            try exec("""
+                                INSERT INTO clips (id, kind, copiedAt, favorite, sourceApp, searchText, contentKey\(payloadNames))
+                                VALUES ('\(clip.id.uuidString)', 'text', \(copiedAt), 0, 'LegacyApp', '\(clip.text)', 'stale-key'\(payloadValues));
+                                """)
+                        }
+
+                        // Copy while the connection is open so an uncheckpointed WAL survives.
+                        try fileManager.copyItem(at: scratchDB, to: dbURL)
+                        if leavesWAL {
+                            try fileManager.copyItem(at: scratchWAL, to: walURL)
+                        }
+                    }
+                    if leavesWAL {
+                        #expect((try Data(contentsOf: walURL)).count > 0)
                     }
                     return (directory, dbURL)
                 }
 
-                func expectUntouchedLegacyStore(
-                    in directory: URL,
-                    dbURL: URL,
+                func expectRejectedAndUntouched(
+                    _ legacy: (directory: URL, dbURL: URL),
+                    message expectedMessage: String,
                     userVersion: Int,
-                    clipCount: Int
+                    clipCount: Int?,
+                    comparesBytes: Bool = true
                 ) throws {
-                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == userVersion)
-                    #expect(try Self.queryInt(at: dbURL, "SELECT count(*) FROM clips;") == clipCount)
+                    let bytesBefore = try Data(contentsOf: legacy.dbURL)
+                    do {
+                        let store = GRDBHistoryStore(directory: legacy.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                        defer { store.close() }
+                        do {
+                            _ = try store.fetchAll()
+                            Issue.record("Expected \(legacy.directory.lastPathComponent) to be rejected")
+                        } catch HistoryStoreError.migrationFailed(let message) {
+                            #expect(message.contains(expectedMessage))
+                        }
+                    }
+                    // Opening a source that has a WAL checkpoints it, which rewrites the file but keeps every row.
+                    if comparesBytes {
+                        #expect(try Data(contentsOf: legacy.dbURL) == bytesBefore)
+                    }
+                    #expect(try Self.queryInt(at: legacy.dbURL, "PRAGMA user_version;") == userVersion)
+                    if let clipCount {
+                        #expect(try Self.queryInt(at: legacy.dbURL, "SELECT count(*) FROM clips;") == clipCount)
+                    }
                     #expect(
                         try Self.queryInt(
-                            at: dbURL,
+                            at: legacy.dbURL,
                             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata';"
                         ) == 0
                     )
-                    for fileURL in try Self.allRegularFilesRecursively(in: directory) {
+                    for fileURL in try Self.allRegularFilesRecursively(in: legacy.directory) {
                         let name = fileURL.lastPathComponent
                         #expect(!name.contains(".migrating"))
                         #expect(!name.hasSuffix(".scrubbing"))
                     }
                 }
 
-                // A legacy-layout store stamped with the current version number migrates like v4.
+                // A legacy-layout store above the last known legacy version migrates like v4, including
+                // rows still in the WAL and tag links. Its clips table has no expiresAt column.
                 let firstID = UUID()
                 let secondID = UUID()
                 let sameVersion = try makeLegacyStore(
                     named: "SameVersion",
                     userVersion: 5,
+                    includesExpiresAtColumn: false,
+                    leavesWAL: true,
                     clips: [
-                        (firstID, "LegacyLayoutVersionFiveFirst", nil),
-                        (secondID, "LegacyLayoutVersionFiveSecond", nil),
+                        (firstID, "LegacyLayoutVersionFiveFirst", [1], nil),
+                        (secondID, "LegacyLayoutVersionFiveSecond", [], nil),
                     ]
                 )
                 do {
@@ -3038,6 +3110,9 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(Set(items.map(\.id)) == [firstID, secondID])
                     let texts = Set(try items.compactMap { try store.loadingContent(of: $0, scope: .body).text })
                     #expect(texts == ["LegacyLayoutVersionFiveFirst", "LegacyLayoutVersionFiveSecond"])
+                    #expect(items.first { $0.id == firstID }?.tags == [1])
+                    #expect(items.first { $0.id == secondID }?.tags == [])
+                    #expect(try store.fetchTags().map(\.name) == ["LegacyTag"])
                 }
                 let migratedState = try Self.inspectDatabaseState(at: sameVersion.dbURL)
                 #expect(migratedState.schemaVersion == 5)
@@ -3049,12 +3124,14 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     ) == 1
                 )
 
-                // A higher, unknown version migrates too when every row decodes.
+                // A higher, unknown version migrates too when every row decodes. A leftover
+                // clips_fts table is part of the known legacy layout.
                 let higherID = UUID()
                 let higherVersion = try makeLegacyStore(
                     named: "HigherVersion",
                     userVersion: 7,
-                    clips: [(higherID, "LegacyLayoutVersionSeven", nil)]
+                    extraTable: "clips_fts",
+                    clips: [(higherID, "LegacyLayoutVersionSeven", [], nil)]
                 )
                 do {
                     let store = GRDBHistoryStore(directory: higherVersion.directory, keyProvider: InMemoryDatabaseKeyProvider())
@@ -3063,30 +3140,43 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 }
                 #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == 5)
 
-                // An unknown version with a row that does not decode fails and leaves the source as it was.
-                let undecodable = try makeLegacyStore(
-                    named: "Undecodable",
-                    userVersion: 7,
-                    clips: [
-                        (UUID(), "LegacyLayoutDecodable", nil),
-                        (UUID(), "LegacyLayoutUndecodable", Data("{\"unknownFormat\":true}".utf8)),
-                    ]
-                )
+                // An unknown version with no rows migrates to an empty store.
+                let emptyClips = try makeLegacyStore(named: "EmptyClips", userVersion: 5, clips: [])
                 do {
-                    let store = GRDBHistoryStore(directory: undecodable.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    let store = GRDBHistoryStore(directory: emptyClips.directory, keyProvider: InMemoryDatabaseKeyProvider())
                     defer { store.close() }
-                    do {
-                        _ = try store.fetchAll()
-                        Issue.record("Expected the migration to fail on an undecodable row")
-                    } catch HistoryStoreError.migrationFailed(let message) {
-                        #expect(message.contains("unknown schema version 7"))
-                    }
+                    #expect(try store.fetchAll().isEmpty)
                 }
-                try expectUntouchedLegacyStore(
-                    in: undecodable.directory,
-                    dbURL: undecodable.dbURL,
+                #expect(try Self.inspectDatabaseState(at: emptyClips.dbURL).schemaVersion == 5)
+
+                // An unknown version with a row that does not decode fails and leaves the source as it was.
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "Undecodable",
+                        userVersion: 7,
+                        clips: [
+                            (UUID(), "LegacyLayoutUndecodable", [], undecodablePayload),
+                            (UUID(), "LegacyLayoutDecodable", [], nil),
+                        ]
+                    ),
+                    message: "Undecodable clip in legacy store at schema version 7",
                     userVersion: 7,
                     clipCount: 2
+                )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "UndecodableInWAL",
+                        userVersion: 5,
+                        leavesWAL: true,
+                        clips: [
+                            (UUID(), "LegacyLayoutWALDecodable", [], nil),
+                            (UUID(), "LegacyLayoutWALUndecodable", [], undecodablePayload),
+                        ]
+                    ),
+                    message: "Undecodable clip in legacy store at schema version 5",
+                    userVersion: 5,
+                    clipCount: 2,
+                    comparesBytes: false
                 )
 
                 // A known version still drops a row that does not decode.
@@ -3095,8 +3185,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     named: "KnownVersion",
                     userVersion: 4,
                     clips: [
-                        (knownID, "LegacyLayoutKnownDecodable", nil),
-                        (UUID(), "LegacyLayoutKnownUndecodable", Data("{\"unknownFormat\":true}".utf8)),
+                        (knownID, "LegacyLayoutKnownDecodable", [], nil),
+                        (UUID(), "LegacyLayoutKnownUndecodable", [], undecodablePayload),
                     ]
                 )
                 do {
@@ -3105,29 +3195,84 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(try store.fetchAll().map(\.id) == [knownID])
                 }
 
-                // Without store_metadata and without clips.payload the layout is unrecognised.
-                let unrecognised = try makeLegacyStore(
-                    named: "Unrecognised",
-                    userVersion: 5,
-                    includesPayloadColumn: false,
-                    clips: [(UUID(), "UnrecognisedLayout", nil)]
-                )
-                do {
-                    let store = GRDBHistoryStore(directory: unrecognised.directory, keyProvider: InMemoryDatabaseKeyProvider())
-                    defer { store.close() }
-                    do {
-                        _ = try store.fetchAll()
-                        Issue.record("Expected an unrecognised layout to be rejected")
-                    } catch HistoryStoreError.migrationFailed(let message) {
-                        #expect(message.contains("Missing store_metadata on schema version 5"))
-                    }
-                }
-                try expectUntouchedLegacyStore(
-                    in: unrecognised.directory,
-                    dbURL: unrecognised.dbURL,
+                // Without store_metadata, a version above the last known legacy one is rejected unless
+                // every table and column is one the legacy layout had through v4.
+                let missingMetadata = "Missing store_metadata on schema version 5"
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "MissingPayload",
+                        userVersion: 5,
+                        includesPayloadColumn: false,
+                        clips: [(UUID(), "UnrecognisedLayoutMissingPayload", [], nil)]
+                    ),
+                    message: missingMetadata,
                     userVersion: 5,
                     clipCount: 1
                 )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "UnknownColumn",
+                        userVersion: 5,
+                        extraClipColumn: "futureColumn",
+                        clips: [(UUID(), "UnrecognisedLayoutUnknownColumn", [], nil)]
+                    ),
+                    message: missingMetadata,
+                    userVersion: 5,
+                    clipCount: 1
+                )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "MissingTags",
+                        userVersion: 5,
+                        includesTagsTable: false,
+                        clips: [(UUID(), "UnrecognisedLayoutMissingTags", [], nil)]
+                    ),
+                    message: missingMetadata,
+                    userVersion: 5,
+                    clipCount: 1
+                )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "UnknownTagColumn",
+                        userVersion: 5,
+                        extraTagColumn: "futureColumn",
+                        clips: [(UUID(), "UnrecognisedLayoutUnknownTagColumn", [], nil)]
+                    ),
+                    message: missingMetadata,
+                    userVersion: 5,
+                    clipCount: 1
+                )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(
+                        named: "UnknownTable",
+                        userVersion: 5,
+                        extraTable: "pinboards",
+                        clips: [(UUID(), "UnrecognisedLayoutUnknownTable", [], nil)]
+                    ),
+                    message: missingMetadata,
+                    userVersion: 5,
+                    clipCount: 1
+                )
+                try expectRejectedAndUntouched(
+                    try makeLegacyStore(named: "MissingClips", userVersion: 5, includesClipsTable: false, clips: []),
+                    message: missingMetadata,
+                    userVersion: 5,
+                    clipCount: nil
+                )
+
+                // The same unknown column is ignored at a known version.
+                let knownColumnID = UUID()
+                let knownVersionExtraColumn = try makeLegacyStore(
+                    named: "KnownVersionUnknownColumn",
+                    userVersion: 4,
+                    extraClipColumn: "futureColumn",
+                    clips: [(knownColumnID, "KnownVersionUnknownColumn", [], nil)]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: knownVersionExtraColumn.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    #expect(try store.fetchAll().map(\.id) == [knownColumnID])
+                }
             }
         }
 

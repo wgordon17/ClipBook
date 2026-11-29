@@ -258,9 +258,9 @@ nonisolated extension GRDBHistoryStore {
             // Versions this store knows drop a row that no longer decodes. A version it
             // does not know may encode rows differently, and the source is scrubbed after
             // cutover, so the migration stops before anything is replaced.
-            if schemaFlags.legacyVersion >= Self.currentSchemaVersion {
+            if schemaFlags.legacyVersion > Self.highestKnownLegacySchemaVersion {
                 throw HistoryStoreError.migrationFailed(
-                    "Undecodable clip in legacy store with unknown schema version \(schemaFlags.legacyVersion)"
+                    "Undecodable clip in legacy store at schema version \(schemaFlags.legacyVersion)"
                 )
             }
             return
