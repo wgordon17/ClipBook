@@ -2928,6 +2928,209 @@ enum SQLiteHistoryStoreAndArchiveTests {
             }
         }
 
+        @Test
+        func legacyLayoutStoresAtOrAboveCurrentVersionMigrateOrFailWithoutTouchingTheSource() throws {
+            try TestSupport.withTemporaryDirectory { rootDir in
+                let fileManager = FileManager.default
+
+                func makeLegacyStore(
+                    named name: String,
+                    userVersion: Int,
+                    includesPayloadColumn: Bool = true,
+                    clips: [(id: UUID, text: String, payloadOverride: Data?)]
+                ) throws -> (directory: URL, dbURL: URL) {
+                    let directory = rootDir.appendingPathComponent(name, isDirectory: true)
+                    try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let dbURL = directory.appendingPathComponent("History.sqlite")
+                    let payloadColumn = includesPayloadColumn ? "payload BLOB NOT NULL," : ""
+                    try Self.executeSQL(
+                        at: dbURL,
+                        """
+                        CREATE TABLE tags (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                            color TEXT NOT NULL
+                        );
+                        CREATE TABLE clips (
+                            id TEXT PRIMARY KEY,
+                            kind TEXT NOT NULL,
+                            copiedAt REAL NOT NULL,
+                            favorite INTEGER NOT NULL,
+                            sourceApp TEXT,
+                            searchText TEXT NOT NULL,
+                            contentKey TEXT NOT NULL DEFAULT '',
+                            \(payloadColumn)
+                            html TEXT,
+                            rtf BLOB,
+                            deletedAt REAL,
+                            expiresAt REAL
+                        );
+                        PRAGMA user_version = \(userVersion);
+                        """
+                    )
+                    for (offset, clip) in clips.enumerated() {
+                        let copiedAt = 1_700_000_100 + Double(offset)
+                        let payloadObj: [String: Any] = [
+                            "id": clip.id.uuidString,
+                            "kind": ClipboardKind.text.rawValue,
+                            "text": clip.text,
+                            "filePaths": [String](),
+                            "sourceAppName": "LegacyApp",
+                            "copiedAt": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: copiedAt)),
+                            "byteSize": clip.text.utf8.count,
+                            "isFavorite": false,
+                            "tags": [Int](),
+                            "searchText": clip.text,
+                            "copyCount": 1,
+                        ]
+                        let payloadData = try clip.payloadOverride
+                            ?? JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys])
+                        let payloadNames = includesPayloadColumn ? ", payload" : ""
+                        let payloadValues = includesPayloadColumn ? ", \(Self.sqlHex(payloadData))" : ""
+                        try Self.executeSQL(
+                            at: dbURL,
+                            """
+                            INSERT INTO clips (id, kind, copiedAt, favorite, sourceApp, searchText, contentKey\(payloadNames))
+                            VALUES ('\(clip.id.uuidString)', 'text', \(copiedAt), 0, 'LegacyApp', '\(clip.text)', 'stale-key'\(payloadValues));
+                            """
+                        )
+                    }
+                    return (directory, dbURL)
+                }
+
+                func expectUntouchedLegacyStore(
+                    in directory: URL,
+                    dbURL: URL,
+                    userVersion: Int,
+                    clipCount: Int
+                ) throws {
+                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == userVersion)
+                    #expect(try Self.queryInt(at: dbURL, "SELECT count(*) FROM clips;") == clipCount)
+                    #expect(
+                        try Self.queryInt(
+                            at: dbURL,
+                            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata';"
+                        ) == 0
+                    )
+                    for fileURL in try Self.allRegularFilesRecursively(in: directory) {
+                        let name = fileURL.lastPathComponent
+                        #expect(!name.contains(".migrating"))
+                        #expect(!name.hasSuffix(".scrubbing"))
+                    }
+                }
+
+                // A legacy-layout store stamped with the current version number migrates like v4.
+                let firstID = UUID()
+                let secondID = UUID()
+                let sameVersion = try makeLegacyStore(
+                    named: "SameVersion",
+                    userVersion: 5,
+                    clips: [
+                        (firstID, "LegacyLayoutVersionFiveFirst", nil),
+                        (secondID, "LegacyLayoutVersionFiveSecond", nil),
+                    ]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: sameVersion.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    #expect(store.lockState == .unlocked)
+                    let items = try store.fetchAll()
+                    #expect(Set(items.map(\.id)) == [firstID, secondID])
+                    let texts = Set(try items.compactMap { try store.loadingContent(of: $0, scope: .body).text })
+                    #expect(texts == ["LegacyLayoutVersionFiveFirst", "LegacyLayoutVersionFiveSecond"])
+                }
+                let migratedState = try Self.inspectDatabaseState(at: sameVersion.dbURL)
+                #expect(migratedState.schemaVersion == 5)
+                #expect(!migratedState.hasPayloadColumn)
+                #expect(
+                    try Self.queryInt(
+                        at: sameVersion.dbURL,
+                        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata';"
+                    ) == 1
+                )
+
+                // A higher, unknown version migrates too when every row decodes.
+                let higherID = UUID()
+                let higherVersion = try makeLegacyStore(
+                    named: "HigherVersion",
+                    userVersion: 7,
+                    clips: [(higherID, "LegacyLayoutVersionSeven", nil)]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: higherVersion.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    #expect(try store.fetchAll().map(\.id) == [higherID])
+                }
+                #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == 5)
+
+                // An unknown version with a row that does not decode fails and leaves the source as it was.
+                let undecodable = try makeLegacyStore(
+                    named: "Undecodable",
+                    userVersion: 7,
+                    clips: [
+                        (UUID(), "LegacyLayoutDecodable", nil),
+                        (UUID(), "LegacyLayoutUndecodable", Data("{\"unknownFormat\":true}".utf8)),
+                    ]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: undecodable.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    do {
+                        _ = try store.fetchAll()
+                        Issue.record("Expected the migration to fail on an undecodable row")
+                    } catch HistoryStoreError.migrationFailed(let message) {
+                        #expect(message.contains("unknown schema version 7"))
+                    }
+                }
+                try expectUntouchedLegacyStore(
+                    in: undecodable.directory,
+                    dbURL: undecodable.dbURL,
+                    userVersion: 7,
+                    clipCount: 2
+                )
+
+                // A known version still drops a row that does not decode.
+                let knownID = UUID()
+                let knownVersion = try makeLegacyStore(
+                    named: "KnownVersion",
+                    userVersion: 4,
+                    clips: [
+                        (knownID, "LegacyLayoutKnownDecodable", nil),
+                        (UUID(), "LegacyLayoutKnownUndecodable", Data("{\"unknownFormat\":true}".utf8)),
+                    ]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: knownVersion.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    #expect(try store.fetchAll().map(\.id) == [knownID])
+                }
+
+                // Without store_metadata and without clips.payload the layout is unrecognised.
+                let unrecognised = try makeLegacyStore(
+                    named: "Unrecognised",
+                    userVersion: 5,
+                    includesPayloadColumn: false,
+                    clips: [(UUID(), "UnrecognisedLayout", nil)]
+                )
+                do {
+                    let store = GRDBHistoryStore(directory: unrecognised.directory, keyProvider: InMemoryDatabaseKeyProvider())
+                    defer { store.close() }
+                    do {
+                        _ = try store.fetchAll()
+                        Issue.record("Expected an unrecognised layout to be rejected")
+                    } catch HistoryStoreError.migrationFailed(let message) {
+                        #expect(message.contains("Missing store_metadata on schema version 5"))
+                    }
+                }
+                try expectUntouchedLegacyStore(
+                    in: unrecognised.directory,
+                    dbURL: unrecognised.dbURL,
+                    userVersion: 5,
+                    clipCount: 1
+                )
+            }
+        }
+
         // MARK: - Legacy Fixture Synthesis & Raw-Disk Scan Helpers
 
         private static func createSynthesizedLegacyDatabase(

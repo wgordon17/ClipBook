@@ -726,6 +726,15 @@ nonisolated extension GRDBHistoryStore {
                 return .legacy(version: userVersion)
             }
 
+            // store_metadata is what identifies this store's own layout. Without it, a
+            // version number at or above currentSchemaVersion was written by another
+            // lineage that shares History.sqlite, so the legacy clips.payload layout is
+            // migrated like any earlier version.
+            if try db.tableExists(AEADTable.clips),
+               try db.columns(in: AEADTable.clips).contains(where: { $0.name == "payload" }) {
+                return .legacy(version: userVersion)
+            }
+
             throw HistoryStoreError.migrationFailed("Missing store_metadata on schema version \(userVersion)")
         }
     }
