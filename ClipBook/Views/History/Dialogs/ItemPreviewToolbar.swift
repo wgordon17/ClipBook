@@ -47,6 +47,10 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
   private static let closeButtonTrailingInset: CGFloat = 8
   private static let titleLeadingSpacing: CGFloat = 12
   private static let titleValueSpacing: CGFloat = 1
+  private static let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+  private static let titleColor = NSColor.labelColor
+  private static let subtitleFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+  private static let subtitleColor = NSColor.secondaryLabelColor
   // Reserved so a file name of up to this many characters is shown in full;
   // longer names, and the path underneath, are truncated.
   private static let maximumTitleCharacters = 50
@@ -154,14 +158,14 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
 
     // The same styling the details bar uses for a field and its value.
     let titleField = NSTextField(labelWithString: "")
-    titleField.font = .systemFont(ofSize: 12, weight: .semibold)
-    titleField.textColor = .labelColor
+    titleField.font = Self.titleFont
+    titleField.textColor = Self.titleColor
     titleField.lineBreakMode = .byTruncatingTail
     self.titleField = titleField
 
     let subtitleField = NSTextField(labelWithString: "")
-    subtitleField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-    subtitleField.textColor = .secondaryLabelColor
+    subtitleField.font = Self.subtitleFont
+    subtitleField.textColor = Self.subtitleColor
     subtitleField.lineBreakMode = .byTruncatingMiddle
     self.subtitleField = subtitleField
 
@@ -219,38 +223,77 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
       return
     }
 
+    let cachesResult = !item.isStoredEncrypted
+      && !SensitiveContent.shouldEncryptAtRest(item)
+      && !sensitiveContent.isMasked
+
     if item.kind == .file, let filePath = item.filePaths.first, !item.isMultipleFileItem {
       if sensitiveContent.hidesContent {
+        titleField.font = Self.titleFont
+        titleField.textColor = Self.titleColor
         titleField.lineBreakMode = .byTruncatingTail
         titleField.stringValue = ItemPreviewDetailsView.typeName(for: item)
         titleField.toolTip = nil
+        subtitleField.font = Self.subtitleFont
+        subtitleField.textColor = Self.subtitleColor
         subtitleField.stringValue = ""
         subtitleField.toolTip = nil
         subtitleField.isHidden = true
         titleStack.isHidden = false
       } else {
         let fileURL = URL(fileURLWithPath: filePath)
+        titleField.font = Self.titleFont
+        titleField.textColor = Self.titleColor
         titleField.lineBreakMode = .byTruncatingTail
-        titleField.stringValue = fileURL.lastPathComponent
+        titleField.attributedStringValue = HiddenUnicodeAttributes.label(
+          fileURL.lastPathComponent,
+          font: Self.titleFont,
+          color: Self.titleColor,
+          lineBreakMode: .byTruncatingTail,
+          cachesResult: cachesResult
+        )
         titleField.toolTip = filePath
-        subtitleField.stringValue = fileURL.deletingLastPathComponent().path
+        subtitleField.font = Self.subtitleFont
+        subtitleField.textColor = Self.subtitleColor
+        subtitleField.lineBreakMode = .byTruncatingMiddle
+        subtitleField.attributedStringValue = HiddenUnicodeAttributes.label(
+          fileURL.deletingLastPathComponent().path,
+          font: Self.subtitleFont,
+          color: Self.subtitleColor,
+          lineBreakMode: .byTruncatingMiddle,
+          cachesResult: cachesResult
+        )
         subtitleField.toolTip = filePath
         subtitleField.isHidden = false
         titleStack.isHidden = false
       }
-    } else if let browserURL = item.browserURL {
+    } else if item.browserURL != nil {
       // The address says more about a link than its type does. It is truncated
       // in the middle so the host and the end of the path both stay readable.
       // An address with hidden content is named by its type, like any other text.
       let showsAddress = !sensitiveContent.hidesContent
+      titleField.font = Self.titleFont
+      titleField.textColor = Self.titleColor
       titleField.lineBreakMode = .byTruncatingMiddle
-      titleField.stringValue = showsAddress
-        ? browserURL.absoluteString
-        : ItemPreviewDetailsView.typeName(for: item)
-      titleField.toolTip = showsAddress ? browserURL.absoluteString : nil
+      if showsAddress {
+        let rawAddress = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        titleField.attributedStringValue = HiddenUnicodeAttributes.label(
+          rawAddress,
+          font: Self.titleFont,
+          color: Self.titleColor,
+          lineBreakMode: .byTruncatingMiddle,
+          cachesResult: cachesResult
+        )
+        titleField.toolTip = rawAddress
+      } else {
+        titleField.stringValue = ItemPreviewDetailsView.typeName(for: item)
+        titleField.toolTip = nil
+      }
       subtitleField.isHidden = true
       titleStack.isHidden = false
     } else {
+      titleField.font = Self.titleFont
+      titleField.textColor = Self.titleColor
       titleField.lineBreakMode = .byTruncatingTail
       titleField.stringValue = item.isMultipleFileItem
         ? L10n.string("Files: %d items", item.filePaths.count)

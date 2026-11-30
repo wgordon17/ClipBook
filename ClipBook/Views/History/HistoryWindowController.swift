@@ -501,6 +501,8 @@ final class HistoryContentViewController: NSViewController {
       .sink { [weak self] _ in
         self?.historyToolbar?.refreshLocalization()
         self?.previewPane.refreshLocalization()
+        self?.previewPaneController?.refreshLocalization()
+        self?.previewSheetController?.refreshLocalization()
         self?.reloadListIfNeeded()
       }
       .store(in: &cancellables)

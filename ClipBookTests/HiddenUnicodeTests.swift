@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 @testable import ClipBook
 import Testing
+import WebKit
 
 @Suite
 enum HiddenUnicodeTests {
@@ -1251,6 +1252,105 @@ enum HiddenUnicodeTests {
             )
             #expect(!enPreview.lookalikeRanges.isEmpty)
         }
+
+        @MainActor
+        @Test
+        func hiddenUnicodeAttributesTokenizesAndRestoresOriginalString() throws {
+            let zwspInput = NSAttributedString(string: "a\u{200B}b")
+            let zwspTokenized = HiddenUnicodeAttributes.tokenized(zwspInput, cachesResult: false)
+            #expect(zwspTokenized.string == "a[ZWSP]b")
+            let zwspOriginal = try #require(
+                zwspTokenized.attribute(
+                    .hiddenUnicodeOriginal,
+                    at: 1,
+                    effectiveRange: nil
+                ) as? HiddenUnicodeOriginal
+            )
+            var zwspEffective = NSRange()
+            _ = zwspTokenized.attribute(.hiddenUnicodeOriginal, at: 1, effectiveRange: &zwspEffective)
+            #expect(zwspEffective == NSRange(location: 1, length: 6))
+            #expect(zwspOriginal.scalars == "\u{200B}")
+            #expect(zwspOriginal.severity == .visible)
+            #expect(HiddenUnicodeAttributes.originalString(of: zwspTokenized) == "a\u{200B}b")
+
+            let doubleZwspInput = NSAttributedString(string: "a\u{200B}\u{200B}b")
+            let doubleZwspTokenized = HiddenUnicodeAttributes.tokenized(doubleZwspInput, cachesResult: false)
+            #expect(doubleZwspTokenized.string == "a[ZWSP][ZWSP]b")
+            var originalRanges: [NSRange] = []
+            doubleZwspTokenized.enumerateAttribute(
+                .hiddenUnicodeOriginal,
+                in: NSRange(location: 0, length: doubleZwspTokenized.length),
+                options: []
+            ) { value, range, _ in
+                if value is HiddenUnicodeOriginal {
+                    originalRanges.append(range)
+                }
+            }
+            #expect(originalRanges == [NSRange(location: 1, length: 6), NSRange(location: 7, length: 6)])
+            #expect(HiddenUnicodeAttributes.originalString(of: doubleZwspTokenized) == "a\u{200B}\u{200B}b")
+
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.lineSpacing = 6
+            let baseFont = NSFont.systemFont(ofSize: 15)
+            let styledInput = NSAttributedString(
+                string: "a\u{200B}b",
+                attributes: [.paragraphStyle: paragraphStyle, .font: baseFont]
+            )
+            let styledTokenized = HiddenUnicodeAttributes.tokenized(styledInput, cachesResult: false)
+            let tokenParagraphStyle = styledTokenized.attribute(.paragraphStyle, at: 1, effectiveRange: nil) as? NSParagraphStyle
+            #expect(tokenParagraphStyle == paragraphStyle)
+            let tokenFont = try #require(styledTokenized.attribute(.font, at: 1, effectiveRange: nil) as? NSFont)
+            let expectedTokenFont = HiddenUnicodeTokenStyle.tokenAttributes(
+                baseFont: baseFont,
+                severity: .visible,
+                in: nil
+            )[.font] as? NSFont
+            #expect(tokenFont == expectedTokenFont)
+
+            let escTokenized = HiddenUnicodeAttributes.tokenized(
+                NSAttributedString(string: "a\u{1B}b"),
+                cachesResult: false
+            )
+            let escTip = try #require(escTokenized.attribute(.toolTip, at: 1, effectiveRange: nil) as? String)
+            #expect(escTip.hasSuffix("ESC (U+001B)"))
+
+            let lookalikeURL = "https://p\u{0430}ypal.com"
+            let lookalikeTokenized = HiddenUnicodeAttributes.tokenized(
+                NSAttributedString(string: lookalikeURL),
+                cachesResult: false
+            )
+            let cyrillicARange = (lookalikeTokenized.string as NSString).range(of: "\u{0430}")
+            #expect(cyrillicARange.location != NSNotFound)
+            let spanOriginal = lookalikeTokenized.attribute(
+                .hiddenUnicodeLookalike,
+                at: cyrillicARange.location,
+                effectiveRange: nil
+            ) as? HiddenUnicodeSpanOriginal
+            #expect(spanOriginal != nil)
+
+            let punycodeURL = "https://xn--80ak6aa92e.com"
+            let punycodeTokenized = HiddenUnicodeAttributes.tokenized(
+                NSAttributedString(string: punycodeURL),
+                cachesResult: false
+            )
+            var lookalikeRuns: [(NSRange, String?)] = []
+            punycodeTokenized.enumerateAttribute(
+                .hiddenUnicodeLookalike,
+                in: NSRange(location: 0, length: punycodeTokenized.length),
+                options: []
+            ) { value, range, _ in
+                if value is HiddenUnicodeSpanOriginal {
+                    let tip = punycodeTokenized.attribute(.toolTip, at: range.location, effectiveRange: nil) as? String
+                    lookalikeRuns.append((range, tip))
+                }
+            }
+            #expect(lookalikeRuns.count == 1)
+            let expectedEncodedTip = L10n.string(
+                "Encoded web address containing lookalike %@ letters.",
+                L10n.currentLocale.localizedString(forScriptCode: "Cyrl") ?? UnicodeScript.cyrillic.englishName
+            )
+            #expect(lookalikeRuns.first?.1 == expectedEncodedTip)
+        }
     }
 }
 
@@ -1409,6 +1509,47 @@ extension SharedProcessStateTests {
             #expect(ruHostRange.location != NSNotFound)
             let ruUnderline = ruLabel.attributedStringValue.attribute(.underlineStyle, at: ruHostRange.location, effectiveRange: nil) as? Int
             #expect(ruUnderline == nil)
+        }
+
+        @MainActor
+        @Test
+        func openSheetControllerSwitchesFromWebViewToTextViewOnContextChange() throws {
+            TestSupport.ensureAppKitInitialized()
+            let originalContext = HiddenUnicodeCache.context
+            defer {
+                HiddenUnicodeCache.context = originalContext
+                HiddenUnicodeCache.removeAll()
+            }
+
+            HiddenUnicodeCache.removeAll()
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+
+            let item = ClipboardItem.fixture(kind: .link, text: "https://сосо.рф")
+            let controller = ItemPreviewDialogController(
+                item: item,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .sheet,
+                showsPreview: true,
+                loadContent: { item, _ in item },
+                openExternalURL: { _ in }
+            )
+            controller.showsWebPages = true
+            defer {
+                controller.tearDownContent()
+                TestSupport.drainDelayedPerforms([controller])
+            }
+
+            _ = controller.view
+            #expect(allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+            #expect(!allViewDescendants(in: controller.view).contains { $0 is ItemPreviewTextView })
+
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            controller.refreshLocalization()
+
+            #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+            #expect(allViewDescendants(in: controller.view).contains { $0 is ItemPreviewTextView })
         }
     }
 }
