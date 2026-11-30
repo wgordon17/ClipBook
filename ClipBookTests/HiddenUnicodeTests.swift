@@ -652,4 +652,347 @@ enum HiddenUnicodeTests {
             #expect(cacheElapsed < .milliseconds(5))
         }
     }
+
+    @Suite
+    struct PunycodeTests {
+        @Test
+        func decodesValidAndRejectsInvalidLabels() {
+            #expect(Punycode.decode("80ak6aa92e"[...]) == "аррӏе")
+            #expect(Punycode.decode("mnchen-3ya"[...]) == "münchen")
+            #expect(Punycode.decode("MNCHEN-3YA"[...]) == "münchen")
+            #expect(Punycode.decode("bcher-kva"[...]) == "bücher")
+            #expect(Punycode.decode("ls8h"[...]) == "💩")
+            #expect(Punycode.decode("99999999999"[...]) == nil)
+            #expect(Punycode.decode("ab$c"[...]) == nil)
+            #expect(Punycode.decode(String(repeating: "a", count: 60)[...]) == nil)
+        }
+    }
+
+    @Suite
+    struct ContextTests {
+        @Test
+        func buildsExpectedScriptsLanguagesAndISO15924Codes() {
+            #expect(HiddenUnicodeContext.make(languageIdentifiers: ["ru"]).expectedScripts == [.cyrillic])
+            #expect(
+                HiddenUnicodeContext.make(languageIdentifiers: ["en", "ja"]).expectedScripts
+                    == [.latin, .han, .hiragana, .katakana]
+            )
+            #expect(HiddenUnicodeContext.make(languageIdentifiers: ["zh-Hant"]).expectedScripts == [.han])
+            #expect(HiddenUnicodeContext.make(languageIdentifiers: ["sr-Latn"]).expectedScripts == [.latin])
+            #expect(HiddenUnicodeContext.make(languageIdentifiers: ["xx-Zzzz"]).expectedScripts == [])
+            #expect(HiddenUnicodeContext.make(languageIdentifiers: ["tr-TR", "en"]).languageCodes == ["tr", "en"])
+
+            #expect(UnicodeScript.cyrillic.iso15924Code == "Cyrl")
+            #expect(UnicodeScript.han.iso15924Code == "Hani")
+            #expect(UnicodeScript.osage.iso15924Code == nil)
+        }
+    }
+
+    @Suite
+    struct HostTests {
+        private func normalizedLabelTexts(in text: String) -> [[String]] {
+            HiddenUnicodeHosts.hosts(in: text).candidates.map { candidate in
+                HiddenUnicodeHosts.normalizedLabels(candidate).map(\.text)
+            }
+        }
+
+        @Test
+        func extractsAndNormalizesSchemeAndSchemelessHosts() {
+            #expect(normalizedLabelTexts(in: "Visit https://сосо.рф.").first?.last == "рф")
+            #expect(normalizedLabelTexts(in: "(https://сосо.рф)").first?.last == "рф")
+            #expect(normalizedLabelTexts(in: "\"https://kırmızı.com.tr\",").first?.last == "tr")
+
+            #expect(normalizedLabelTexts(in: "https:///pаypal.com") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "https://\\pаypal.com") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "https://p%D0%B0ypal.com") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "https://%78%6e--80ak6aa92e.com") == [["аррӏе", "com"]])
+            #expect(normalizedLabelTexts(in: "https://xn--80ak6aa92e\u{2024}com") == [["аррӏе", "com"]])
+            #expect(normalizedLabelTexts(in: "https://a\u{2488}xn--80ak6aa92e.com") == [["a1", "аррӏе", "com"]])
+            #expect(normalizedLabelTexts(in: "https://foo%C3%61.com") == [["foo\u{FFFD}a", "com"]])
+
+            let userinfoScan = HiddenUnicodeHosts.hosts(in: "https://аpple\u{FF0E}com@evil.com/")
+            #expect(userinfoScan.candidates.count == 2)
+            #expect(userinfoScan.candidates[0].isUserinfo)
+            #expect(HiddenUnicodeHosts.normalizedLabels(userinfoScan.candidates[0]).map(\.text) == ["аpple", "com"])
+            #expect(!userinfoScan.candidates[1].isUserinfo)
+            #expect(HiddenUnicodeHosts.normalizedLabels(userinfoScan.candidates[1]).map(\.text) == ["evil", "com"])
+
+            #expect(normalizedLabelTexts(in: "请访问pаypal.com登录") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "これはテストです。pаypal.com").first?.suffix(2) == ["pаypal", "com"])
+
+            let overlongLabels = normalizedLabelTexts(in: String(repeating: "x", count: 70) + "pаypal.com")
+            #expect(overlongLabels.count == 1)
+            #expect(overlongLabels[0].count == 2)
+            #expect(overlongLabels[0][0].utf16.count == 63)
+            #expect(overlongLabels[0][0].hasSuffix("pаypal"))
+            #expect(overlongLabels[0][1] == "com")
+
+            #expect(normalizedLabelTexts(in: "https://pаypal.c%6Fm") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "pаypal.com에서") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "pаypal.com-Konto") == [["pаypal", "com"]])
+
+            #expect(normalizedLabelTexts(in: "gဝဝgle.com") == [["gဝဝgle", "com"]])
+            #expect(normalizedLabelTexts(in: "丫ahoo.com") == [["丫ahoo", "com"]])
+            #expect(normalizedLabelTexts(in: "my-site.example.com") == [["my-site", "example", "com"]])
+            #expect(normalizedLabelTexts(in: "ドメイン名例.jp") == [["ドメイン名例", "jp"]])
+
+            #expect(normalizedLabelTexts(in: "see https://user@pаypal.com:443/x") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "go to xn--80ak6aa92e.com now") == [["аррӏе", "com"]])
+            #expect(normalizedLabelTexts(in: "https://example.com\\@evil.com") == [["example", "com"]])
+            #expect(normalizedLabelTexts(in: "pay\u{200B}pal.com") == [["paypal", "com"]])
+            #expect(normalizedLabelTexts(in: "Visit pаypal.com.") == [["pаypal", "com"]])
+            #expect(normalizedLabelTexts(in: "file.txt and e.g. this") == [["file", "txt"]])
+            #expect(normalizedLabelTexts(in: "https://[::1]:8080/").isEmpty)
+        }
+    }
+
+    @Suite
+    struct HomoglyphHostTests {
+        @Test
+        func detectsMixedScriptLatinAndWholeScriptLookalikesAndHiddenHostChars() {
+            let basic = HiddenUnicode.scan("https://pаypal.com", context: .none)
+            #expect(basic.hasAlert)
+            #expect(basic.findings.contains { $0.rule == .mixedScriptHost })
+            #expect(basic.lookalikes.count == 1)
+            #expect(basic.lookalikes[0].script == .cyrillic)
+            #expect(basic.lookalikes[0].ascii == "a")
+
+            let mixedScriptAlertInputs = [
+                "https://p%D0%B0ypal.com",
+                "https://pаyp%61l.com",
+                "https://pаypal%2ecom",
+                "https:///pаypal.com",
+                "https://\\pаypal.com",
+                String(repeating: " ", count: 210_000) + "https://pаypal.com",
+                "https://" + String(repeating: "u", count: 210_000) + "@pаypal.com",
+                "g\u{1040}\u{1040}gle.com",
+                "gဝဝgle.com",
+                "丫ahoo.com",
+                "请访问pаypal.com登录",
+                "pаypal.com에서 로그인",
+                "https://pаypal.c%6Fm",
+            ]
+            for input in mixedScriptAlertInputs {
+                let report = HiddenUnicode.scan(input, context: .none)
+                #expect(report.hasAlert)
+                #expect(report.findings.contains { $0.rule == .mixedScriptHost })
+            }
+
+            for encodedWhole in ["https://%78%6e--80ak6aa92e.com", "https://xn--80ak6aa92e\u{2024}com"] {
+                let report = HiddenUnicode.scan(encodedWhole, context: .none)
+                #expect(report.hasAlert)
+                #expect(report.findings.contains { $0.rule == .wholeScriptLookalikeHost })
+                #expect(report.lookalikes.count == 1)
+                #expect(report.lookalikes[0].isEncodedLabel)
+            }
+
+            for encodedHidden in ["https://xn--paypal-kf0c.com", "https://pay%E2%80%8Bpal.com"] {
+                let report = HiddenUnicode.scan(encodedHidden, context: .none)
+                #expect(report.hasAlert)
+                #expect(report.findings.contains {
+                    $0.rule == .hiddenCharacterInHost && $0.label.isEmpty && $0.isSpan
+                })
+            }
+
+            let ruContext = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            #expect(HiddenUnicode.scan("https://xn--80ak6aa92e.com", context: ruContext).hasAlert)
+            #expect(!HiddenUnicode.scan("https://сосо.рф", context: ruContext).hasAlert)
+            #expect(
+                HiddenUnicode.scan("https://сосо.рф", context: enContext).findings
+                    .contains { $0.rule == .wholeScriptLookalikeHost }
+            )
+
+            for latinLookalike in [
+                "https://ɡoogle.com",
+                "https://\u{017F}acebook.com",
+                "https://xn--acebook-kxb.com",
+                "https://ɑpple-français.com",
+            ] {
+                let report = HiddenUnicode.scan(latinLookalike, context: .none)
+                #expect(report.hasAlert)
+                #expect(report.findings.contains { $0.rule == .latinLookalikeInHost })
+            }
+
+            let trContext = HiddenUnicodeContext.make(languageIdentifiers: ["tr"])
+            #expect(HiddenUnicode.scan("https://kırmızı.com.tr", context: .none).findings.isEmpty)
+            #expect(HiddenUnicode.scan("https://kırmızı.com", context: trContext).findings.isEmpty)
+            #expect(HiddenUnicode.scan("https://þing.is", context: .none).findings.isEmpty)
+
+            #expect(HiddenUnicode.scan("Роса.jpg", context: ruContext).findings.isEmpty)
+            #expect(
+                HiddenUnicode.scan("сосо.zip", context: ruContext).findings
+                    .contains { $0.rule == .wholeScriptLookalikeHost }
+            )
+
+            let zwspHost = HiddenUnicode.scan("https://pay\u{200B}pal.com", context: .none)
+            #expect(zwspHost.findings.count == 1)
+            #expect(zwspHost.findings[0].rule == .hiddenCharacterInHost)
+            #expect(zwspHost.findings[0].label == "ZWSP")
+
+            let vsHost = HiddenUnicode.scan("https://a\u{FE00}\u{FE01}\u{FE02}b.com", context: .none)
+            #expect(vsHost.findings.count == 1)
+            #expect(vsHost.findings[0].rule == .hiddenCharacterInHost)
+            #expect(vsHost.findings[0].label == "VS ×3")
+
+            for cleanInput in [
+                "https://東京.jp",
+                "東京tokyo.jp",
+                "https://münchen.de",
+                "https://xn--99999999999.com",
+                "plain 100% ascii",
+                "https://example.com/path",
+            ] {
+                #expect(HiddenUnicode.scan(cleanInput, context: .none) == .empty)
+            }
+        }
+    }
+
+    @Suite
+    struct HomoglyphIdentifierTests {
+        @Test
+        func detectsMixedScriptIdentifiersAndRespectsExemptions() {
+            let identifierAlertInputs = [
+                "let is_аdmin = true",
+                "let is_\u{0251}dmin = true",
+                "\u{0261}etUserName()",
+                "get_\u{0251}_value = 1",
+                "git push --fоrce",
+                "cd /usr/lоcal/bin",
+                "file:///usr/lоcal/bin",
+                "cd /usr/lоcal/bin/run.sh",
+                "cd ~/lоcal/bin",
+                "~/аb",
+                "/Users/山田/lоcal",
+                "getUsеrName()",
+                "fetch(\"https://example.com\").then(getUsеrName)",
+                "(https://example.com)getUsеrName",
+                "let is_αdmin = 1",
+            ]
+            for input in identifierAlertInputs {
+                let report = HiddenUnicode.scan(input, context: .none)
+                #expect(report.hasAlert)
+                #expect(report.findings.contains { $0.rule == .mixedScriptIdentifier })
+            }
+
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let ruContext = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+            let trContext = HiddenUnicodeContext.make(languageIdentifiers: ["tr"])
+
+            let pathWithExtension = HiddenUnicode.scan("/usr/lоcal/Роса.jpg", context: enContext)
+            #expect(pathWithExtension.findings.contains { $0.rule == .mixedScriptIdentifier })
+            #expect(pathWithExtension.lookalikes.count == 1)
+
+            #expect(
+                HiddenUnicode.scan("~/Сосо", context: enContext).findings
+                    .contains { $0.rule == .mixedScriptIdentifier }
+            )
+            #expect(
+                HiddenUnicode.scan("/Сосо", context: enContext).findings
+                    .contains { $0.rule == .mixedScriptIdentifier }
+            )
+            #expect(HiddenUnicode.scan("~/Сосо", context: ruContext).findings.isEmpty)
+            #expect(HiddenUnicode.scan("/Сосо", context: ruContext).findings.isEmpty)
+
+            #expect(HiddenUnicode.scan("let k\u{0131}rm\u{0131}z\u{0131}_id = 1", context: trContext).findings.isEmpty)
+            #expect(
+                HiddenUnicode.scan("let k\u{0131}rm\u{0131}z\u{0131}_id = 1", context: enContext).findings
+                    .contains { $0.rule == .mixedScriptIdentifier }
+            )
+
+            #expect(
+                HiddenUnicode.scan("max_а_value = 1", context: enContext).findings
+                    .contains { $0.rule == .mixedScriptIdentifier }
+            )
+            #expect(HiddenUnicode.scan("max_а_value = 1", context: ruContext).findings.isEmpty)
+
+            let withZWSP = HiddenUnicode.scan("is_\u{200B}аdmin = 1", context: .none)
+            #expect(withZWSP.findings.contains { $0.rule == .mixedScriptIdentifier })
+            #expect(withZWSP.findings.contains { $0.rule == .invisibleCharacter && $0.label == "ZWSP" })
+
+            let urlWithPath = HiddenUnicode.scan("https://pаypal.com/is_x", context: .none)
+            #expect(urlWithPath.findings.contains { $0.rule == .mixedScriptHost })
+            #expect(!urlWithPath.findings.contains { $0.rule == .mixedScriptIdentifier })
+
+            let cleanInputs: [(String, HiddenUnicodeContext)] = [
+                ("let caf\u{00E9}_name = 1", .none),
+                ("~/Привет", enContext),
+                ("р/с 40702 и с/х", enContext),
+                ("~Сосо", enContext),
+                ("Δt = 5 μm", .none),
+                ("/Δt", .none),
+                ("loss = α_max * σ_x + ρ_air", .none),
+                ("dσ/dΩ and dρ/dt", .none),
+                ("cp /home/ivan/Сосо/x.txt .", ruContext),
+                ("変数user_name", .none),
+                ("Привет мир", .none),
+                ("пароль", .none),
+                ("https://сосо.рус", ruContext),
+            ]
+            for (input, context) in cleanInputs {
+                #expect(HiddenUnicode.scan(input, context: context).findings.isEmpty)
+            }
+        }
+    }
+
+    @Suite
+    struct CorpusTests {
+        @Test
+        func mustNotAlertSamplesProduceNoAlerts() {
+            for sample in HiddenUnicodeCorpus.mustNotAlert {
+                let context = HiddenUnicodeContext.make(languageIdentifiers: sample.languages)
+                let report = HiddenUnicode.scan(sample.text, context: context)
+                #expect(
+                    !report.hasAlert,
+                    "Expected no alert for '\(sample.name)', got findings: \(report.findings)"
+                )
+            }
+        }
+
+        @Test
+        func mustAlertSamplesProduceAlerts() {
+            for sample in HiddenUnicodeCorpus.mustAlert {
+                let context = HiddenUnicodeContext.make(languageIdentifiers: sample.languages)
+                let report = HiddenUnicode.scan(sample.text, context: context)
+                #expect(
+                    report.hasAlert,
+                    "Expected alert for '\(sample.name)', got findings: \(report.findings)"
+                )
+            }
+        }
+    }
+}
+
+extension SharedProcessStateTests {
+    @Suite
+    struct HiddenUnicodeContextTests {
+        @MainActor
+        @Test
+        func contextAffectsCacheAndUnstartedCoordinatorDoesNotClobberGlobalContext() throws {
+            let originalContext = HiddenUnicodeCache.context
+            defer {
+                HiddenUnicodeCache.context = originalContext
+                HiddenUnicodeCache.removeAll()
+            }
+
+            HiddenUnicodeCache.removeAll()
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+            #expect(!HiddenUnicodeCache.report(forText: "https://сосо.рф").hasAlert)
+
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            #expect(HiddenUnicodeCache.report(forText: "https://сосо.рф").hasAlert)
+
+            let harness = try TestSupport.makeTestCoordinator()
+            HiddenUnicodeCache.context = .none
+            harness.coordinator.savePreferences()
+            #expect(HiddenUnicodeCache.context == .none)
+
+            let changed = harness.coordinator.refreshHiddenUnicodeContext(preferredLanguages: ["ru-RU"])
+            #expect(changed)
+            #expect(HiddenUnicodeCache.context.expectedScripts.contains(.cyrillic))
+
+            let repeated = harness.coordinator.refreshHiddenUnicodeContext(preferredLanguages: ["ru-RU"])
+            #expect(!repeated)
+        }
+    }
 }

@@ -2585,6 +2585,7 @@ final class HistoryContentViewController: NSViewController {
   }
 
   private func evictRenderedMediaCaches(for item: ClipboardItem) {
+    HiddenUnicodeCache.removeAll()
     SVGImageRenderer.shared.removeRendering(for: item.id)
     if let assetPath = item.assetPath {
       ImageAssetThumbnailLoader.shared.removeThumbnails(forPath: assetPath)
@@ -2604,6 +2605,7 @@ final class HistoryContentViewController: NSViewController {
     guard !ids.isEmpty else {
       return
     }
+    HiddenUnicodeCache.removeAll()
     for id in ids {
       SVGImageRenderer.shared.removeRendering(for: id)
     }

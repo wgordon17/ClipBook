@@ -78,6 +78,7 @@ final class AppCoordinator: ObservableObject {
   private var deferredRecognitionsDuringArchive: [(id: ClipboardItem.ID, content: RecognizedImageContent)] = []
   private var areGlobalShortcutsSuspended = false
   private var hasBoundLifecycleObservers = false
+  private var managesProcessUnicodeContext = false
   @Published private(set) var licenseState: LicensingService.State = .unavailable
   @Published private(set) var trialNotice: TrialNotice?
   /// Fires when something tried to use an item while the history is read-only,
@@ -158,6 +159,7 @@ final class AppCoordinator: ObservableObject {
     refreshLicensingState()
     model.historySortOption = HistorySortOption(preferenceValue: model.preferences.historySortOption)
     model.isHistorySortReversed = model.preferences.isHistorySortReversed
+    managesProcessUnicodeContext = true
     applyLanguage()
     applyUpdatePreferences()
     var shouldSavePreferences = false
@@ -187,6 +189,7 @@ final class AppCoordinator: ObservableObject {
       hasBoundLifecycleObservers = true
       observeWakeForExpiredItems()
       observeTrashVisibility()
+      observeLocaleChanges()
     }
     configurePanel()
     configureShortcuts()
@@ -304,6 +307,9 @@ final class AppCoordinator: ObservableObject {
   @discardableResult
   private func syncStoreLockState() -> StoreLockState {
     let current = historyStore.lockState
+    if current != .unlocked {
+      HiddenUnicodeCache.removeAll()
+    }
     if model.storeLockState != current {
       model.storeLockState = current
     }
@@ -1046,6 +1052,7 @@ final class AppCoordinator: ObservableObject {
       model.remove(Set(deletedItems.map(\.id)))
       HistoryRowTextCache.removeAll()
       SensitiveContent.removeAll()
+      HiddenUnicodeCache.removeAll()
       for item in deletedItems where item.isSVGText {
         SVGImageRenderer.shared.removeRendering(for: item.id)
       }
@@ -1621,6 +1628,7 @@ final class AppCoordinator: ObservableObject {
     model.remove(deletedItemIDs)
     HistoryRowTextCache.removeAll()
     SensitiveContent.removeAll()
+    HiddenUnicodeCache.removeAll()
     for id in deletedItemIDs {
       SVGImageRenderer.shared.removeRendering(for: id)
     }
@@ -2204,6 +2212,21 @@ final class AppCoordinator: ObservableObject {
       .store(in: &cancellables)
   }
 
+  private func observeLocaleChanges() {
+    NotificationCenter.default
+      .publisher(for: NSLocale.currentLocaleDidChangeNotification)
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self,
+              self.managesProcessUnicodeContext,
+              self.refreshHiddenUnicodeContext() else {
+          return
+        }
+        self.model.localizationRevision = UUID()
+      }
+      .store(in: &cancellables)
+  }
+
   /// Items also expire while nothing is being copied, so the check repeats
   /// on a timer in addition to running after each capture.
   private func scheduleRetentionChecks() {
@@ -2429,6 +2452,7 @@ final class AppCoordinator: ObservableObject {
         HistoryRowTextCache.removeAll()
       }
       SensitiveContent.removeAll()
+      HiddenUnicodeCache.removeAll()
       SVGImageRenderer.shared.removeRendering(for: updated.id)
     }
   }
@@ -3505,6 +3529,7 @@ final class AppCoordinator: ObservableObject {
     }
     if !deletedIDs.isEmpty {
       model.remove(deletedIDs)
+      HiddenUnicodeCache.removeAll()
     }
   }
 
@@ -3929,6 +3954,16 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
+  @discardableResult
+  func refreshHiddenUnicodeContext(preferredLanguages: [String] = Locale.preferredLanguages) -> Bool {
+    let next = HiddenUnicodeContext.make(languageIdentifiers: preferredLanguages + [L10n.languageIdentifier])
+    guard next != HiddenUnicodeCache.context else {
+      return false
+    }
+    HiddenUnicodeCache.context = next
+    return true
+  }
+
   private func applyLanguage() {
     let previousLanguage = L10n.languageIdentifier
     L10n.setLanguage(model.preferences.language)
@@ -3936,7 +3971,8 @@ final class AppCoordinator: ObservableObject {
     if model.preferences.language != appliedLanguage {
       model.preferences.language = appliedLanguage
     }
-    if previousLanguage != appliedLanguage {
+    let didChangeUnicodeContext = managesProcessUnicodeContext ? refreshHiddenUnicodeContext() : false
+    if previousLanguage != appliedLanguage || didChangeUnicodeContext {
       model.localizationRevision = UUID()
     }
   }
@@ -4066,6 +4102,7 @@ extension AppCoordinator: PasteboardMonitorDelegate {
 
       if outcome.purged || upgradedImageToEncrypted || upgradedFileToEncrypted {
         SensitiveContent.removeAll()
+        HiddenUnicodeCache.removeAll()
         SVGImageRenderer.shared.removeRendering(for: itemID)
       }
 
