@@ -4004,6 +4004,424 @@ extension SharedProcessStateTests {
             #expect(openedURLs.isEmpty, "Ungestured JavaScript popups must be blocked by javaScriptCanOpenWindowsAutomatically == false")
         }
     }
+
+    @Suite(.serialized)
+    struct ItemPreviewHiddenUnicodeTests {
+        @MainActor
+        private func makePreviewTextView(for string: String, attributes: [NSAttributedString.Key: Any]? = nil) -> ItemPreviewTextView {
+            let textView = ItemPreviewTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+            textView.isRichText = true
+            let input = NSAttributedString(string: string, attributes: attributes)
+            let tokenized = HiddenUnicodeAttributes.tokenized(input, cachesResult: false)
+            textView.textStorage?.setAttributedString(tokenized)
+            return textView
+        }
+
+        @MainActor
+        @Test
+        func itemPreviewTextViewWriteSelectionRestoresOriginalsWithoutLeakingStyles() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let textView = makePreviewTextView(for: "pay\u{200B}pal")
+            #expect(textView.string == "pay[ZWSP]pal")
+
+            // (1) Full selection with writablePasteboardTypes
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                textView.setSelectedRange(NSRange(location: 0, length: 12))
+                #expect(textView.writeSelection(to: pboard, types: textView.writablePasteboardTypes))
+                #expect(pboard.string(forType: .string) == "pay\u{200B}pal")
+            }
+
+            // (2) Full selection with [.string]
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                textView.setSelectedRange(NSRange(location: 0, length: 12))
+                #expect(textView.writeSelection(to: pboard, types: [.string]))
+                #expect(pboard.string(forType: .string) == "pay\u{200B}pal")
+            }
+
+            // (3) Selection strictly inside the chip
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                textView.setSelectedRange(NSRange(location: 4, length: 2))
+                #expect(textView.writeSelection(to: pboard, types: [.string]))
+                #expect(pboard.string(forType: .string) == "\u{200B}")
+            }
+
+            // (4) Plain prefix selection
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                textView.setSelectedRange(NSRange(location: 0, length: 3))
+                #expect(textView.writeSelection(to: pboard, types: [.string]))
+                #expect(pboard.string(forType: .string) == "pay")
+            }
+
+            // (5) [.string, .rtf] over stale .string without leaking .backgroundColor
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                pboard.clearContents()
+                pboard.setString("stale", forType: .string)
+                textView.setSelectedRange(NSRange(location: 0, length: 12))
+                #expect(textView.writeSelection(to: pboard, types: [.string, .rtf]))
+                #expect(pboard.string(forType: .string) == "pay\u{200B}pal")
+                let rtfData = try #require(pboard.data(forType: .rtf))
+                let rtfAttr = try #require(NSAttributedString(rtf: rtfData, documentAttributes: nil))
+                #expect(rtfAttr.string == "pay\u{200B}pal")
+                var hasBackground = false
+                rtfAttr.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: rtfAttr.length), options: []) { value, _, _ in
+                    if value != nil { hasBackground = true }
+                }
+                #expect(!hasBackground)
+            }
+
+            // (6) Services send types: [.rtfd, .rtf, public.plain-text]
+            do {
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                textView.setSelectedRange(NSRange(location: 0, length: 12))
+                #expect(textView.writeSelection(to: pboard, types: [.rtfd, .rtf, .init("public.plain-text")]))
+                #expect(pboard.string(forType: .string) == "pay\u{200B}pal")
+                let rtfData = try #require(pboard.data(forType: .rtf))
+                let rtfAttr = try #require(NSAttributedString(rtf: rtfData, documentAttributes: nil))
+                #expect(rtfAttr.string == "pay\u{200B}pal")
+                let rtfdData = try #require(pboard.data(forType: .rtfd))
+                let rtfdAttr = try #require(NSAttributedString(rtfd: rtfdData, documentAttributes: nil))
+                #expect(rtfdAttr.string == "pay\u{200B}pal")
+            }
+
+            // (7) Discontiguous selectedRanges across two tokens
+            do {
+                let discontiguousView = makePreviewTextView(for: "a\u{200B}b c\u{200B}d")
+                #expect(discontiguousView.string == "a[ZWSP]b c[ZWSP]d")
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                discontiguousView.selectedRanges = [
+                    NSValue(range: NSRange(location: 0, length: 8)),
+                    NSValue(range: NSRange(location: 9, length: 8))
+                ]
+                #expect(discontiguousView.writeSelection(to: pboard, types: [.string]))
+                #expect(pboard.string(forType: .string) == "a\u{200B}b\nc\u{200B}d")
+            }
+
+            // (8) Lookalike span copied as [.string, .rtf] strips .systemRed and .underlineStyle
+            do {
+                let lookalikeView = makePreviewTextView(for: "https://p\u{0430}ypal.com")
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                lookalikeView.setSelectedRange(NSRange(location: 0, length: (lookalikeView.string as NSString).length))
+                #expect(lookalikeView.writeSelection(to: pboard, types: [.string, .rtf]))
+                #expect(pboard.string(forType: .string) == "https://p\u{0430}ypal.com")
+                let rtfData = try #require(pboard.data(forType: .rtf))
+                let rtfAttr = try #require(NSAttributedString(rtf: rtfData, documentAttributes: nil))
+                let aRange = (rtfAttr.string as NSString).range(of: "\u{0430}")
+                #expect(aRange.location != NSNotFound)
+                #expect(rtfAttr.attribute(.underlineStyle, at: aRange.location, effectiveRange: nil) == nil)
+                let copiedColor = rtfAttr.attribute(.foregroundColor, at: aRange.location, effectiveRange: nil) as? NSColor
+                #expect(copiedColor != .systemRed)
+            }
+
+            // Adjacent chips restore original font and color
+            do {
+                let origFont = NSFont.systemFont(ofSize: 16)
+                let origColor = NSColor.systemBlue
+                let adjacentView = makePreviewTextView(
+                    for: "a\u{200B}\u{200B}b",
+                    attributes: [.font: origFont, .foregroundColor: origColor]
+                )
+                let pboard = NSPasteboard(name: .init(UUID().uuidString))
+                defer { pboard.releaseGlobally() }
+                adjacentView.setSelectedRange(NSRange(location: 0, length: (adjacentView.string as NSString).length))
+                #expect(adjacentView.writeSelection(to: pboard, types: [.string, .rtf]))
+                let rtfData = try #require(pboard.data(forType: .rtf))
+                let rtfAttr = try #require(NSAttributedString(rtf: rtfData, documentAttributes: nil))
+                #expect(rtfAttr.string == "a\u{200B}\u{200B}b")
+                let restoredFont = try #require(rtfAttr.attribute(.font, at: 1, effectiveRange: nil) as? NSFont)
+                #expect(abs(restoredFont.pointSize - 16) < 0.01)
+                let restoredColor = rtfAttr.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor
+                #expect(restoredColor != .systemOrange && restoredColor != .systemRed)
+            }
+
+            // TextKit 2 scrollableTextView and inactive-app tooltips on sheet window
+            let scrollView = ItemPreviewTextView.scrollableTextView()
+            let docTextView = try #require(scrollView.documentView as? ItemPreviewTextView)
+            #expect(docTextView.textLayoutManager != nil)
+
+            let dialogWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            ItemPreviewDialogController.configureWindow(dialogWindow)
+            #expect(dialogWindow.allowsToolTipsWhenApplicationIsInactive)
+        }
+
+        @MainActor
+        @Test
+        func previewDialogTokenizesTextAndRichTextWhileKeepingSecretsMasked() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            // Plain text
+            let textController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([textController]) }
+            _ = textController.view
+            let plainTextView = try #require(allViewDescendants(in: textController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(plainTextView.string == "pay[ZWSP]pal")
+
+            // Rich text RTF
+            let rtfSource = NSAttributedString(string: "x\u{202E}y")
+            let rtfData = try rtfSource.data(
+                from: NSRange(location: 0, length: rtfSource.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+            let richController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .richText, text: "x\u{202E}y", rtfData: rtfData),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([richController]) }
+            _ = richController.view
+            let richTextView = try #require(allViewDescendants(in: richController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(richTextView.string == "x[RLO]y")
+
+            // Explicitly sensitive item
+            let sensitiveController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: "secret\u{200B}value", sensitivity: .sensitive),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([sensitiveController]) }
+            _ = sensitiveController.view
+            let sensitiveTextView = try #require(allViewDescendants(in: sensitiveController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(!sensitiveTextView.string.contains("[ZWSP]"))
+            #expect(!sensitiveTextView.string.contains("secret"))
+
+            // Auto-masked secret
+            let autoSecret = ["sk", "-", "\u{200B}proj-1234567890abcdef1234567890abcdef"].joined()
+            let autoMaskedController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: autoSecret),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([autoMaskedController]) }
+            _ = autoMaskedController.view
+            let autoMaskedTextView = try #require(allViewDescendants(in: autoMaskedController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(!autoMaskedTextView.string.contains("[ZWSP]"))
+            #expect(!autoMaskedTextView.string.contains("proj"))
+        }
+
+        @MainActor
+        @Test
+        func syntaxHighlightingKeepsTokenAndLookalikeForegroundColors() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            // ZWSP inside string literal
+            let zwspCode = "let s = \"a\u{200B}b\"\nvar n = nil"
+            let zwspController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: zwspCode),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            zwspController.highlightsSyntax = true
+            defer { TestSupport.drainDelayedPerforms([zwspController]) }
+            _ = zwspController.view
+            let zwspView = try #require(allViewDescendants(in: zwspController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            let zwspStorage = try #require(zwspView.textStorage)
+            let zwspNS = zwspStorage.string as NSString
+            let chipRange = zwspNS.range(of: "[ZWSP]")
+            #expect(chipRange.location != NSNotFound)
+            let chipColor = zwspStorage.attribute(.foregroundColor, at: chipRange.location, effectiveRange: nil) as? NSColor
+            #expect(chipColor == .systemOrange)
+            let aIndex = zwspNS.range(of: "\"a").location + 1
+            let bIndex = zwspNS.range(of: "b\"").location
+            let letIndex = zwspNS.range(of: "let").location
+            let aColor = try #require(zwspStorage.attribute(.foregroundColor, at: aIndex, effectiveRange: nil) as? NSColor)
+            let bColor = try #require(zwspStorage.attribute(.foregroundColor, at: bIndex, effectiveRange: nil) as? NSColor)
+            let letColor = try #require(zwspStorage.attribute(.foregroundColor, at: letIndex, effectiveRange: nil) as? NSColor)
+            #expect(aColor == bColor)
+            #expect(aColor != letColor)
+
+            // Lookalikes inside string and identifier
+            let lookalikeCode = "let url = \"https://p\u{0430}ypal.com\"\nfunc getUs\u{0435}rName() {}"
+            let lookalikeController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: lookalikeCode),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            lookalikeController.highlightsSyntax = true
+            defer { TestSupport.drainDelayedPerforms([lookalikeController]) }
+            _ = lookalikeController.view
+            let lookalikeView = try #require(allViewDescendants(in: lookalikeController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            let lookalikeStorage = try #require(lookalikeView.textStorage)
+            let lookalikeNS = lookalikeStorage.string as NSString
+
+            #expect(lookalikeStorage.attribute(.foregroundColor, at: 20, effectiveRange: nil) as? NSColor == .systemRed)
+            #expect(lookalikeStorage.attribute(.underlineStyle, at: 20, effectiveRange: nil) as? Int == NSUnderlineStyle.single.rawValue)
+            #expect(lookalikeStorage.attribute(.foregroundColor, at: 41, effectiveRange: nil) as? NSColor == .systemRed)
+            #expect(lookalikeStorage.attribute(.underlineStyle, at: 41, effectiveRange: nil) as? Int == NSUnderlineStyle.single.rawValue)
+
+            let prefixColor = try #require(lookalikeStorage.attribute(.foregroundColor, at: 11, effectiveRange: nil) as? NSColor)
+            let suffixColor = try #require(lookalikeStorage.attribute(.foregroundColor, at: 21, effectiveRange: nil) as? NSColor)
+            let kwLetColor = try #require(lookalikeStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+            let funcIndex = lookalikeNS.range(of: "func").location
+            let kwFuncColor = try #require(lookalikeStorage.attribute(.foregroundColor, at: funcIndex, effectiveRange: nil) as? NSColor)
+            #expect(prefixColor == suffixColor)
+            #expect(kwLetColor == kwFuncColor)
+            #expect(prefixColor != kwLetColor)
+        }
+
+        @MainActor
+        @Test
+        func flaggedLinksFileListsAndToolbarLabelsShowHiddenUnicodeSafely() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            // .sheet flagged link -> ItemPreviewTextView, no WKWebView
+            let flaggedLink = ClipboardItem.fixture(kind: .link, text: "https://p\u{0430}ypal.com")
+            let flaggedSheet = ItemPreviewDialogController(
+                item: flaggedLink,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .sheet,
+                showsPreview: true,
+                loadContent: { item, _ in item },
+                openExternalURL: { _ in }
+            )
+            flaggedSheet.showsWebPages = true
+            defer {
+                flaggedSheet.tearDownContent()
+                TestSupport.drainDelayedPerforms([flaggedSheet])
+            }
+            _ = flaggedSheet.view
+            #expect(!allViewDescendants(in: flaggedSheet.view).contains { $0 is WKWebView })
+            #expect(allViewDescendants(in: flaggedSheet.view).contains { $0 is ItemPreviewTextView })
+
+            // .sheet clean link -> WKWebView
+            let cleanLink = ClipboardItem.fixture(kind: .link, text: "https://example.com")
+            let cleanSheet = ItemPreviewDialogController(
+                item: cleanLink,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .sheet,
+                showsPreview: true,
+                loadContent: { item, _ in item },
+                openExternalURL: { _ in }
+            )
+            cleanSheet.showsWebPages = true
+            defer {
+                cleanSheet.tearDownContent()
+                TestSupport.drainDelayedPerforms([cleanSheet])
+            }
+            _ = cleanSheet.view
+            #expect(allViewDescendants(in: cleanSheet.view).contains { $0 is WKWebView })
+
+            // .pane with linkPreviewDetails for flagged link -> suppresses .linkCard, installs ItemPreviewTextView
+            var flaggedPaneItem = ClipboardItem.fixture(kind: .link, text: "https://p\u{0430}ypal.com")
+            flaggedPaneItem.linkPreviewDetails = LinkPreviewDetails(
+                url: "https://p\u{0430}ypal.com",
+                title: "Suppressed Card Title",
+                description: "Suppressed Card Description",
+                imagePath: nil,
+                faviconPath: nil,
+                fetchedAt: Date()
+            )
+            let flaggedPane = ItemPreviewDialogController(
+                item: flaggedPaneItem,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .pane,
+                showsPreview: true,
+                loadContent: { item, _ in item },
+                openExternalURL: { _ in }
+            )
+            flaggedPane.showsWebPages = true
+            defer {
+                flaggedPane.tearDownContent()
+                TestSupport.drainDelayedPerforms([flaggedPane])
+            }
+            _ = flaggedPane.view
+            #expect(allViewDescendants(in: flaggedPane.view).contains { $0 is ItemPreviewTextView })
+            #expect(!allViewDescendants(in: flaggedPane.view).contains { $0 is WKWebView })
+            let cardTitlePresent = allViewDescendants(in: flaggedPane.view)
+                .compactMap { $0 as? NSTextField }
+                .contains { $0.stringValue == "Suppressed Card Title" }
+            #expect(!cardTitlePresent)
+
+            // .file list shows [RLO] in name field
+            let multiFileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x/a\u{202E}b.txt", "/Users/x/c.txt"]
+            )
+            let fileController = ItemPreviewDialogController(
+                item: multiFileItem,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .pane,
+                showsPreview: true,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([fileController]) }
+            _ = fileController.view
+            let fileNameFields = allViewDescendants(in: fileController.view).compactMap { $0 as? NSTextField }
+            #expect(fileNameFields.contains { $0.attributedStringValue.string == "a[RLO]b.txt" })
+
+            // ItemPreviewToolbar for link with U+FE00 shows [VS1], and updating from .file RLO to .text restores font/color
+            let vsLink = ClipboardItem.fixture(kind: .link, text: "https://example.com/\u{FE00}")
+            let toolbar = ItemPreviewToolbar(
+                item: vsLink,
+                sensitiveContent: SensitiveContentPresentation(isMasked: false, isRevealed: false)
+            )
+            let accessory = toolbar.makeCloseAccessory()
+            let fields = allViewDescendants(in: accessory.view).compactMap { $0 as? NSTextField }
+            let titleField = try #require(fields.first)
+            #expect(titleField.attributedStringValue.string.contains("[VS1]"))
+
+            let rloFile = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x/\u{202E}invoice.pdf"]
+            )
+            toolbar.update(
+                item: rloFile,
+                sensitiveContent: SensitiveContentPresentation(isMasked: false, isRevealed: false)
+            )
+            #expect(titleField.attributedStringValue.string.contains("[RLO]"))
+
+            let plainText = ClipboardItem.fixture(kind: .text, text: "Plain note")
+            toolbar.update(
+                item: plainText,
+                sensitiveContent: SensitiveContentPresentation(isMasked: false, isRevealed: false)
+            )
+            #expect(titleField.font == .systemFont(ofSize: 12, weight: .semibold))
+            #expect(titleField.textColor == .labelColor)
+        }
+    }
 }
 
 @MainActor

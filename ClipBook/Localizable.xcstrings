@@ -119,6 +119,52 @@
         }
       }
     },
+    "%1$@ letter that looks like the Latin “%2$@”." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@-Buchstabe, der wie das lateinische „%2$@“ aussieht."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ letter that looks like the Latin “%2$@”."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letra %1$@ que se parece a la «%2$@» latina."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lettera %1$@ che assomiglia alla «%2$@» latina."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ラテン文字の「%2$@」に似た%1$@文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letra %1$@ que se parece com o “%2$@” latino."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "看起来像拉丁字母“%2$@”的%1$@字母。"
+          }
+        }
+      }
+    },
     "%@ cannot be edited." : {
       "localizations" : {
         "de" : {
@@ -3654,6 +3700,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "11个月"
+          }
+        }
+      }
+    },
+    "A run of invisible characters that can carry hidden data." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Folge unsichtbarer Zeichen, die verborgene Daten enthalten kann."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A run of invisible characters that can carry hidden data."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una secuencia de caracteres invisibles que puede transportar datos ocultos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una sequenza di caratteri invisibili che può contenere dati nascosti."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隠しデータを運ぶことができる不可視文字の連続。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma sequência de caracteres invisíveis que pode carregar dados ocultos."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一串可能携带隐藏数据的不可见字符。"
           }
         }
       }
@@ -7737,6 +7829,52 @@
         }
       }
     },
+    "Control character: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Steuerzeichen: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Control character: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter de control: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere di controllo: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "制御文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere de controle: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "控制字符：%@"
+          }
+        }
+      }
+    },
     "Continue" : {
       "localizations" : {
         "de" : {
@@ -10835,6 +10973,52 @@
     "Encode text to Base64." : {
 
     },
+    "Encoded web address containing lookalike %@ letters." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Codierte Webadresse mit ähnlich aussehenden %@-Buchstaben."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encoded web address containing lookalike %@ letters."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dirección web codificada que contiene letras %@ similares."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indirizzo web codificato contenente lettere %@ simili."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "紛らわしい%@文字を含むエンコードされたWebアドレス。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endereço web codificado contendo letras %@ semelhantes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含外观相似的%@字母的编码网址。"
+          }
+        }
+      }
+    },
     "English" : {
       "comment" : "A language option in the user interface.",
       "isCommentAutoGenerated" : true,
@@ -12720,6 +12904,98 @@
       "comment" : "Title",
       "isCommentAutoGenerated" : true
     },
+    "Hidden tag characters that spell: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verborgene Tag-Zeichen, die Folgendes ergeben: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hidden tag characters that spell: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caracteres de etiqueta ocultos que deletrean: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caratteri tag nascosti che compongono: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "次の文字列を表す隠しタグ文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caracteres de tag ocultos que soletram: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拼写出以下内容的隐藏标签字符：%@"
+          }
+        }
+      }
+    },
+    "Hidden variation selectors that can carry data." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verborgene Variationsselektoren, die Daten enthalten können."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hidden variation selectors that can carry data."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selectores de variación ocultos que pueden transportar datos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selettori di variazione nascosti che possono contenere dati."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データを運ぶことができる隠し異体字セレクタ。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seletores de variação ocultos que podem carregar dados."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可能携带数据的隐藏变体选择符。"
+          }
+        }
+      }
+    },
     "Hide Details" : {
       "localizations" : {
         "de" : {
@@ -13882,6 +14158,144 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "输入光标"
+          }
+        }
+      }
+    },
+    "Invisible character inside a web address." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen in einer Webadresse."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character inside a web address."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible dentro de una dirección web."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile all'interno di un indirizzo web."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Webアドレス内の不可視文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível dentro de um endereço web."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网址中的不可见字符。"
+          }
+        }
+      }
+    },
+    "Invisible character that code can use as a name." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen, das Code als Namen verwenden kann."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character that code can use as a name."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible que el código puede usar como nombre."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile che il codice può usare come nome."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コードで名前として使用できる不可視文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível que o código pode usar como nome."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代码可用作名称的不可见字符。"
+          }
+        }
+      }
+    },
+    "Invisible character: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可視文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可见字符：%@"
           }
         }
       }
@@ -16588,6 +17002,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在此图像中未找到任何文字。"
+          }
+        }
+      }
+    },
+    "No-break space between words, used often enough to be a possible AI-text watermark: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschütztes Leerzeichen zwischen Wörtern, das häufig genug vorkommt, um ein mögliches KI-Text-Wasserzeichen zu sein: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No-break space between words, used often enough to be a possible AI-text watermark: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Espacio duro entre palabras, usado con suficiente frecuencia para ser una posible marca de agua de texto de IA: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spazio unificatore tra parole, usato abbastanza spesso da essere una possibile filigrana di testo AI: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "単語間のノーブレークスペース。AI生成テキストの透かしである可能性がある頻度で使用されています: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Espaço inquebrável entre palavras, usado com frequência suficiente para ser uma possível marca d'água de texto de IA: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单词之间的不换行空格，出现频率足以成为潜在的 AI 文本水印：%@"
           }
         }
       }
@@ -24666,6 +25126,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文字"
+          }
+        }
+      }
+    },
+    "Text direction control: it can change the order text is displayed in." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Textrichtungs-Steuerzeichen: Es kann die Anzeigereihenfolge von Text ändern."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text direction control: it can change the order text is displayed in."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Control de dirección del texto: puede cambiar el orden en que se muestra el texto."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controllo direzione del testo: può cambiare l'ordine in cui il testo viene visualizzato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テキスト方向制御文字: テキストの表示順序を変更できます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controle de direção do texto: pode alterar a ordem de exibição do texto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文本方向控制符：可更改文本的显示顺序。"
           }
         }
       }

@@ -2814,5 +2814,18 @@ extension SharedProcessStateTests {
             harness.coordinator.start()
             #expect(!FileManager.default.fileExists(atPath: preCrashFile.path), "AppCoordinator.start must scrub pre-crash drag copies for its support directory")
         }
+
+        @Test
+        @MainActor
+        func autoLoadsLinkPreviewSkipsFlaggedLookalikes() {
+            let lookalike = ClipboardItem.fixture(kind: .link, text: "https://p\u{0430}ypal.com")
+            let percentEncoded = ClipboardItem.fixture(kind: .link, text: "https://p%D0%B0ypal.com")
+            let clean = ClipboardItem.fixture(kind: .link, text: "https://example.com")
+
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: lookalike, showsPreviews: true))
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: percentEncoded, showsPreviews: true))
+            #expect(AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: true))
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: false))
+        }
     }
 }

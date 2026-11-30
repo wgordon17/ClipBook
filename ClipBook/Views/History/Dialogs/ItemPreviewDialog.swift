@@ -397,6 +397,7 @@ final class ItemPreviewDialogController: NSViewController {
     // scroll pocket, which the separator style alone does not control.
     window.titlebarSeparatorStyle = .none
     window.titlebarAppearsTransparent = true
+    window.allowsToolTipsWhenApplicationIsInactive = true
     // The sheet's corners follow the rounded toolbar controls, as they do on
     // macOS 26; presenting the sheet resets the frame, hence the second call.
     window.applyMacOS26CornerRadiusIfNeeded()
@@ -605,6 +606,18 @@ final class ItemPreviewDialogController: NSViewController {
     } else {
       installContentView(for: content)
     }
+  }
+
+  func refreshLocalization() {
+    toolbar.update(item: resolvedItem, sensitiveContent: sensitiveContent)
+    if presentation == .sheet, isViewLoaded {
+      view.window?.title = dialogTitle
+    }
+    detailsView.update(item: resolvedItem, hidesSensitiveContent: sensitiveContent.hidesContent)
+    if isEditing {
+      editingTextChanged()
+    }
+    reinstallContentView()
   }
 
   // A resize changes how much of the name fits next to the toolbar items, and
@@ -938,7 +951,8 @@ final class ItemPreviewDialogController: NSViewController {
     // content is previewed as text, like the other kinds.
     if item.kind == .richText,
        let rtfData = item.rtfData,
-       let attributedText = NSAttributedString(rtf: rtfData, documentAttributes: nil) {
+       let rawAttributedText = NSAttributedString(rtf: rtfData, documentAttributes: nil) {
+      let attributedText = HiddenUnicodeAttributes.materializingWritingDirectionControls(in: rawAttributedText)
       let maskedAttributed = SensitiveContent.maskedAttributedText(
         attributedText,
         for: item,
@@ -1008,7 +1022,14 @@ final class ItemPreviewDialogController: NSViewController {
       }
       return .text(plainTextContent(item.previewText))
     case .link:
-      guard showsWebPages, let browserURL = item.browserURL, Self.isWebPageURL(browserURL) else {
+      let hasHiddenUnicodeAlert = HiddenUnicodeCache.report(
+        for: item,
+        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+      ).hasAlert
+      guard showsWebPages,
+            !hasHiddenUnicodeAlert,
+            let browserURL = item.browserURL,
+            Self.isWebPageURL(browserURL) else {
         return .text(plainTextContent(item.previewText))
       }
       guard showsLinkCards else {
@@ -1024,7 +1045,7 @@ final class ItemPreviewDialogController: NSViewController {
     case .richText:
       if let rtfData = item.rtfData,
          let attributedText = NSAttributedString(rtf: rtfData, documentAttributes: nil) {
-        return .text(attributedText)
+        return .text(HiddenUnicodeAttributes.materializingWritingDirectionControls(in: attributedText))
       }
       return .text(plainTextContent(item.previewText))
     case .text, .email:
@@ -1290,7 +1311,15 @@ final class ItemPreviewDialogController: NSViewController {
     case .linkCard(let linkPreview):
       return makeLinkCardContentView(linkPreview: linkPreview, frame: frame)
     case .text(let attributedText):
-      return makeTextContentView(attributedText: attributedText, frame: frame)
+      let cachesResult = !resolvedItem.isStoredEncrypted
+        && !SensitiveContent.shouldEncryptAtRest(resolvedItem)
+        && !sensitiveContent.isMasked
+      let tokenizedText = HiddenUnicodeAttributes.tokenized(
+        attributedText,
+        cacheID: "\(resolvedItem.id.uuidString)/preview",
+        cachesResult: cachesResult
+      )
+      return makeTextContentView(attributedText: tokenizedText, frame: frame)
     }
   }
 
@@ -1394,15 +1423,37 @@ final class ItemPreviewDialogController: NSViewController {
       : NSImage(systemSymbolName: "questionmark.square.dashed", accessibilityDescription: nil)
     iconView.imageScaling = .scaleProportionallyUpOrDown
 
-    let nameField = NSTextField(labelWithString: fileURL.lastPathComponent)
-    nameField.font = .systemFont(ofSize: 13, weight: .medium)
-    nameField.textColor = .labelColor
-    nameField.lineBreakMode = .byTruncatingMiddle
+    let cachesResult = !resolvedItem.isStoredEncrypted
+      && !SensitiveContent.shouldEncryptAtRest(resolvedItem)
+      && !sensitiveContent.isMasked
 
-    let pathField = NSTextField(labelWithString: fileURL.deletingLastPathComponent().path)
-    pathField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-    pathField.textColor = .secondaryLabelColor
+    let nameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let nameColor = NSColor.labelColor
+    let nameField = NSTextField(labelWithString: "")
+    nameField.font = nameFont
+    nameField.textColor = nameColor
+    nameField.lineBreakMode = .byTruncatingMiddle
+    nameField.attributedStringValue = HiddenUnicodeAttributes.label(
+      fileURL.lastPathComponent,
+      font: nameFont,
+      color: nameColor,
+      lineBreakMode: .byTruncatingMiddle,
+      cachesResult: cachesResult
+    )
+
+    let pathFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+    let pathColor = NSColor.secondaryLabelColor
+    let pathField = NSTextField(labelWithString: "")
+    pathField.font = pathFont
+    pathField.textColor = pathColor
     pathField.lineBreakMode = .byTruncatingMiddle
+    pathField.attributedStringValue = HiddenUnicodeAttributes.label(
+      fileURL.deletingLastPathComponent().path,
+      font: pathFont,
+      color: pathColor,
+      lineBreakMode: .byTruncatingMiddle,
+      cachesResult: cachesResult
+    )
 
     let labelsStack = NSStackView(views: [nameField, pathField])
     labelsStack.orientation = .vertical
@@ -1651,6 +1702,97 @@ final class ItemPreviewDialogController: NSViewController {
     webMessageField = nil
   }
 
+  private struct TokenOffsetMapping: Sendable {
+    let origStart: Int
+    let origEnd: Int
+    let dispStart: Int
+    let dispEnd: Int
+    let deltaAfter: Int
+  }
+
+  private static func tokenOffsetMappings(in attributedText: NSAttributedString) -> [TokenOffsetMapping] {
+    var mappings: [TokenOffsetMapping] = []
+    var cumulativeDelta = 0
+    attributedText.enumerateAttribute(
+      .hiddenUnicodeOriginal,
+      in: NSRange(location: 0, length: attributedText.length),
+      options: []
+    ) { value, range, _ in
+      guard let original = value as? HiddenUnicodeOriginal else {
+        return
+      }
+      let origLength = original.scalars.utf16.count
+      let dispStart = range.location
+      let dispEnd = NSMaxRange(range)
+      let origStart = dispStart - cumulativeDelta
+      let origEnd = origStart + origLength
+      let deltaAfter = cumulativeDelta + (range.length - origLength)
+      mappings.append(TokenOffsetMapping(
+        origStart: origStart,
+        origEnd: origEnd,
+        dispStart: dispStart,
+        dispEnd: dispEnd,
+        deltaAfter: deltaAfter
+      ))
+      cumulativeDelta = deltaAfter
+    }
+    return mappings
+  }
+
+  private nonisolated static func mappedSyntaxTokens(
+    _ tokens: [SyntaxHighlighter.Token],
+    mappings: [TokenOffsetMapping]
+  ) -> [SyntaxHighlighter.Token] {
+    guard !mappings.isEmpty else {
+      return tokens
+    }
+
+    func mapStart(_ pos: Int) -> Int {
+      var lo = 0
+      var hi = mappings.count
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if mappings[mid].origEnd <= pos {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      if lo < mappings.count, mappings[lo].origStart <= pos {
+        return mappings[lo].dispStart
+      }
+      let delta = lo > 0 ? mappings[lo - 1].deltaAfter : 0
+      return pos + delta
+    }
+
+    func mapEnd(_ pos: Int) -> Int {
+      var lo = 0
+      var hi = mappings.count
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if mappings[mid].origEnd <= pos {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      if lo < mappings.count, mappings[lo].origStart < pos {
+        return mappings[lo].dispEnd
+      }
+      let delta = lo > 0 ? mappings[lo - 1].deltaAfter : 0
+      return pos + delta
+    }
+
+    return tokens.map { token in
+      let start = mapStart(token.range.location)
+      let end = mapEnd(NSMaxRange(token.range))
+      return SyntaxHighlighter.Token(
+        range: NSRange(location: start, length: max(0, end - start)),
+        kind: token.kind
+      )
+    }
+  }
+
   private func makeTextContentView(attributedText: NSAttributedString, frame: NSRect) -> NSView {
     let scrollView = makeTextScrollView(frame: frame)
     let text = presentation == .pane
@@ -1658,7 +1800,9 @@ final class ItemPreviewDialogController: NSViewController {
       : attributedText
     if let textStorage = (scrollView.documentView as? NSTextView)?.textStorage {
       textStorage.setAttributedString(text)
-      highlightSyntax(of: text.string, in: textStorage)
+      let originalText = HiddenUnicodeAttributes.originalString(of: text)
+      let mappings = Self.tokenOffsetMappings(in: text)
+      highlightSyntax(of: originalText, mappings: mappings, in: textStorage)
     }
     return scrollView
   }
@@ -1666,27 +1810,35 @@ final class ItemPreviewDialogController: NSViewController {
   // Only plain text is colored: rich text has colors of its own, and hidden
   // content shows nothing to color. A typical snippet is colored before it is
   // first drawn; longer text shows plain until the background pass is done.
-  private func highlightSyntax(of text: String, in textStorage: NSTextStorage) {
+  private func highlightSyntax(
+    of originalText: String,
+    mappings: [TokenOffsetMapping],
+    in textStorage: NSTextStorage
+  ) {
     syntaxHighlightingGeneration += 1
+    let originalUTF16Count = originalText.utf16.count
     guard highlightsSyntax, item.kind == .text, !sensitiveContent.hidesContent,
-          textStorage.length <= SyntaxHighlighter.characterLimit else {
+          originalUTF16Count <= SyntaxHighlighter.characterLimit else {
       return
     }
 
-    guard textStorage.length > SyntaxHighlighter.synchronousCharacterLimit else {
-      SyntaxHighlighter.apply(SyntaxHighlighter.tokens(in: text), to: textStorage)
+    guard originalUTF16Count > SyntaxHighlighter.synchronousCharacterLimit else {
+      let mapped = Self.mappedSyntaxTokens(SyntaxHighlighter.tokens(in: originalText), mappings: mappings)
+      SyntaxHighlighter.apply(mapped, to: textStorage)
+      HiddenUnicodeAttributes.restoreForegroundColors(in: textStorage)
       return
     }
 
     let generation = syntaxHighlightingGeneration
     Task { [weak self, weak textStorage] in
       let tokens = await Task.detached(priority: .userInitiated) {
-        SyntaxHighlighter.tokens(in: text)
+        Self.mappedSyntaxTokens(SyntaxHighlighter.tokens(in: originalText), mappings: mappings)
       }.value
       guard let self, let textStorage, generation == self.syntaxHighlightingGeneration else {
         return
       }
       SyntaxHighlighter.apply(tokens, to: textStorage)
+      HiddenUnicodeAttributes.restoreForegroundColors(in: textStorage)
     }
   }
 
@@ -1695,7 +1847,7 @@ final class ItemPreviewDialogController: NSViewController {
   private func makeTextScrollView(frame: NSRect) -> NSScrollView {
     // The text view AppKit sets up for scrolling is moved into a scroll view
     // that keeps its scroller hidden while the text is still.
-    let textHost = NSTextView.scrollableTextView()
+    let textHost = ItemPreviewTextView.scrollableTextView()
     let hostedTextView = textHost.documentView
     textHost.documentView = nil
 

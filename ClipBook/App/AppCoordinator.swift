@@ -2905,9 +2905,17 @@ final class AppCoordinator: ObservableObject {
     return true
   }
 
+  static func autoLoadsLinkPreview(for item: ClipboardItem, showsPreviews: Bool) -> Bool {
+    showsPreviews
+      && item.kind == .link
+      && !HiddenUnicodeCache.report(
+        for: item,
+        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+      ).hasAlert
+  }
+
   func loadLinkPreviewIfNeeded(for item: ClipboardItem) {
-    guard model.preferences.showPreviewForLinks,
-          item.kind == .link,
+    guard Self.autoLoadsLinkPreview(for: item, showsPreviews: model.preferences.showPreviewForLinks),
           !SensitiveContent.shouldEncryptAtRest(item),
           item.linkPreviewDetails == nil,
           pendingLinkPreviewModelUpdatesByItemID[item.id] == nil else {
@@ -3015,6 +3023,12 @@ final class AppCoordinator: ObservableObject {
       resolvedItem = loaded
     } else {
       resolvedItem = item
+    }
+    if !force {
+      guard Self.autoLoadsLinkPreview(for: resolvedItem, showsPreviews: model.preferences.showPreviewForLinks),
+            !SensitiveContent.shouldEncryptAtRest(resolvedItem) else {
+        return
+      }
     }
     guard let url = resolvedItem.browserURL else {
       return
