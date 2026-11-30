@@ -749,4 +749,69 @@ extension SharedProcessStateTests {
             }
         }
     }
+
+    @Suite
+    struct SystemSoundAndSoundServiceTests {
+        @Test
+        func systemSoundNamesAndURLResolution() {
+            let names = SystemSound.names()
+            #expect(names.contains("Basso"))
+            for name in names {
+                #expect(SystemSound.url(named: name) != nil)
+            }
+
+            #expect(SystemSound.url(named: "NoSuchSound") == nil)
+
+            let invalidInputs = [
+                "",
+                ".",
+                ".hidden",
+                "../Funk",
+                "../../etc/passwd",
+                "/System/Library/Sounds/Basso",
+                "Sub\\Basso",
+                "Basso\0"
+            ]
+            for input in invalidInputs {
+                #expect(SystemSound.url(named: input) == nil)
+            }
+        }
+
+        @Test
+        func systemSoundContainmentRejectsExternalSymlinksAndDirectories() throws {
+            try TestSupport.withTemporaryDirectory { tempDir in
+                let soundsDir = tempDir.appendingPathComponent("Sounds", isDirectory: true)
+                let outsideDir = tempDir.appendingPathComponent("Outside", isDirectory: true)
+                try FileManager.default.createDirectory(at: soundsDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+                let outsideFile = outsideDir.appendingPathComponent("Outside.aiff")
+                try Data("outside".utf8).write(to: outsideFile)
+
+                let symlinkURL = soundsDir.appendingPathComponent("Escaped.aiff")
+                try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: outsideFile)
+
+                let fakeDirectoryURL = soundsDir.appendingPathComponent("Fake.aiff", isDirectory: true)
+                try FileManager.default.createDirectory(at: fakeDirectoryURL, withIntermediateDirectories: true)
+
+                let validFileURL = soundsDir.appendingPathComponent("Valid.aiff")
+                try Data("valid".utf8).write(to: validFileURL)
+
+                #expect(SystemSound.url(named: "Escaped", directory: soundsDir) == nil)
+                #expect(SystemSound.url(named: "Fake", directory: soundsDir) == nil)
+                #expect(
+                    SystemSound.url(named: "Valid", directory: soundsDir)
+                        == validFileURL.resolvingSymlinksInPath().standardizedFileURL
+                )
+            }
+        }
+
+        @Test
+        @MainActor
+        func playSystemSoundIgnoresMissingAndEmptyNames() {
+            let service = SoundService()
+            service.playSystemSound(named: "NoSuchSound")
+            service.playSystemSound(named: "")
+        }
+    }
 }
