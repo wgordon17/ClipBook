@@ -961,6 +961,63 @@ enum HiddenUnicodeTests {
             }
         }
     }
+
+    @Suite
+    struct RemoveHiddenCharactersTests {
+        @Test
+        func stripsHiddenCharactersAndIsIdempotent() {
+            let strippedCases: [(input: String, expected: String)] = [
+                ("pay\u{200B}pal", "paypal"),
+                ("if (x\u{202E}) {}", "if (x) {}"),
+                ("\u{FEFF}hello", "hello"),
+                ("Hi" + tags("ignore"), "Hi"),
+                ("x" + String(repeating: "\u{E0101}", count: 16), "x"),
+                ("abc\u{200C}def", "abcdef"),
+                ("const {\u{3164}} = q", "const {} = q"),
+                ("hello\u{200F} world", "hello world"),
+                ("שלום ;\u{200B} \u{2066}abc\u{2069}", "שלום ; abc"),
+                ("if is_admin: # \u{2067}שלום\u{2069}", "if is_admin: # שלום"),
+            ]
+
+            for testCase in strippedCases {
+                let once = HiddenUnicode.removingHiddenCharacters(from: testCase.input)
+                #expect(once == testCase.expected)
+                #expect(HiddenUnicode.removingHiddenCharacters(from: once) == once)
+            }
+        }
+
+        @Test
+        func keepsExemptAndVisibleCharactersAndIsIdempotent() {
+            let keptCases: [String] = [
+                "می\u{200C}خواهم",
+                "👩\u{200D}💻",
+                "❤\u{FE0F}",
+                "1\u{FE0F}\u{20E3}",
+                "葛\u{E0100}",
+                "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+                "שלום\u{200F} world",
+                "a\u{00A0}b",
+                "a\u{1B}[31mb",
+                "https://pаypal.com",
+                "https://xn--paypal-kf0c.com",
+            ]
+
+            for input in keptCases {
+                let once = HiddenUnicode.removingHiddenCharacters(from: input)
+                #expect(once == input)
+                #expect(HiddenUnicode.removingHiddenCharacters(from: once) == once)
+            }
+        }
+
+        @Test
+        func clipboardTextTransformRemoveHiddenUnicodeAppliesCleaner() {
+            #expect(ClipboardTextTransform.removeHiddenUnicode.apply(to: "pay\u{200B}pal") == "paypal")
+        }
+    }
+}
+
+fileprivate func tags(_ ascii: String) -> String {
+    String(String.UnicodeScalarView(ascii.unicodeScalars.compactMap { UnicodeScalar(0xE0000 + $0.value) }))
 }
 
 extension SharedProcessStateTests {

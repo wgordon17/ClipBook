@@ -268,6 +268,48 @@ nonisolated enum HiddenUnicode {
         return mergeFindings(findings)
     }
 
+    nonisolated static func removingHiddenCharacters(from text: String) -> String {
+        var current = text
+        for _ in 0..<2 {
+            let report = scan(current, context: .none)
+            let ranges = report.findings
+                .filter { !$0.isSpan && isStrippableRule($0.rule) }
+                .map(\.range)
+                .sorted { $0.location < $1.location }
+            guard !ranges.isEmpty else {
+                break
+            }
+            let mutable = NSMutableString(string: current)
+            for range in ranges.reversed() {
+                mutable.replaceCharacters(in: range, with: "")
+            }
+            current = mutable as String
+        }
+        return current
+    }
+
+    private static func isStrippableRule(_ rule: HiddenUnicodeRule) -> Bool {
+        switch rule {
+        case .bidiOverride,
+             .unbalancedBidi,
+             .bidiOutsideRTLText,
+             .tagPayload,
+             .variationSelectorPayload,
+             .zeroWidthPayload,
+             .hiddenCharacterInHost,
+             .invisibleIdentifier,
+             .invisibleCharacter:
+            return true
+        case .mixedScriptHost,
+             .latinLookalikeInHost,
+             .wholeScriptLookalikeHost,
+             .mixedScriptIdentifier,
+             .spacingWatermark,
+             .controlCharacter:
+            return false
+        }
+    }
+
     private static func fastScanClassification(_ text: String) -> FastScanClassification {
         var hasPercent = false
         var hasSchemeSep = false

@@ -20386,6 +20386,98 @@
         }
       }
     },
+    "Remove Hidden Unicode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verstecktes Unicode entfernen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Hidden Unicode"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar Unicode oculto"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi Unicode nascosto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "非表示のUnicodeを削除"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remover Unicode oculto"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除隐藏的 Unicode"
+          }
+        }
+      }
+    },
+    "Remove invisible characters such as zero-width spaces, text direction overrides and hidden tag text." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbare Zeichen wie Zero-Width-Leerzeichen, Textrichtungs-Overrides und versteckten Tag-Text entfernen."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove invisible characters such as zero-width spaces, text direction overrides and hidden tag text."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elimina caracteres invisibles como espacios de ancho cero, anulaciones de dirección del texto y texto de etiquetas oculto."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuove i caratteri invisibili come spazi a larghezza zero, forzature della direzione del testo e testo di tag nascosto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゼロ幅スペース、文字方向の強制指定、非表示のタグテキストなどの不可視文字を削除します。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove caracteres invisíveis como espaços de largura zero, substituições de direção de texto e texto de tag oculto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除零宽空格、文本方向覆盖字符和隐藏标签文本等不可见字符。"
+          }
+        }
+      }
+    },
     "Remove item from selection" : {
       "localizations" : {
         "de" : {
