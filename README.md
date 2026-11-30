@@ -94,6 +94,14 @@ all seven input SHA-256 digests and embeds them in the generated file header.
 `UnicodeDataTests` pins `UnicodeData.version` (`18.0.0`) so any regeneration is
 an explicit, reviewed change.
 
+The weekly `unicode-data` CI workflow (`.github/workflows/unicode-data.yml`)
+checks whether `unicode.org` has published a newer UCD or UTS #39 security data
+release: exit `1` means newer Unicode data is available to regenerate, while
+exit `2` means the freshness check itself failed to fetch or parse upstream
+metadata. Run `/bin/bash scripts/check-unicode-version.sh` to perform the same
+check locally. Note that GitHub automatically disables scheduled workflows after
+60 days without repository activity.
+
 ## Release
 
 To build a signed and notarized release, run the following command in the root
@@ -116,7 +124,7 @@ This fork (`wgordon17/ClipBook`) builds on upstream `vladimir-ikryanov/ClipBook`
 
 - **`fork` (default protected release trunk):** Carries merged improvements, contract tests, and fork release automation. Protected by an active GitHub Repository Ruleset (`allowed_merge_methods: ["merge"]`) so two-parent merge commits preserve `upstream/main` ancestry.
 - **`main` (pure upstream mirror):** Fast-forwarded to `vladimir-ikryanov/ClipBook:main` without fork-only commits.
-- **Automated upstream sync (`.github/workflows/sync-upstream.yml`):** Runs weekly (Mondays 09:17 UTC) and via `workflow_dispatch` on `ubuntu-latest` with zero repository code or git hook execution. It mirrors `upstream/main` to `main`, checks upstream's appcast for `FORK_UPSTREAM_VERSION` updates, fails closed if upstream modifies `.github/workflows/`, and opens or updates a **draft** PR (`chore/sync-upstream` -> `fork`) using `GITHUB_TOKEN`. Human-opened draft PRs run `ci.yml` (`build-and-test`) directly on open/push; because GitHub Actions suppresses `on: pull_request` runs for `GITHUB_TOKEN`-created PRs, marking the sync draft PR **Ready for review** in GitHub triggers `ci.yml` (`build-and-test`), and merging with a merge commit triggers `release.yml`.
+- **Automated upstream sync (`.github/workflows/sync-upstream.yml`):** Runs weekly (Mondays 09:17 UTC) and via `workflow_dispatch` on `ubuntu-latest` with zero repository code or git hook execution. It mirrors `upstream/main` to `main`, checks upstream's appcast for `FORK_UPSTREAM_VERSION` updates, fails closed if upstream modifies `.github/workflows/`, and opens or updates a **draft** PR (`chore/sync-upstream` -> `fork`) using `GITHUB_TOKEN`. Human-opened draft PRs run `ci.yml` (`build-and-test`) directly on open/push; because GitHub Actions suppresses `on: pull_request` runs for `GITHUB_TOKEN`-created PRs, marking the sync draft PR **Ready for review** in GitHub triggers `ci.yml` (`build-and-test`), and merging with a merge commit triggers `release.yml`. Because `sync-upstream.yml` intentionally fails closed when `vladimir-ikryanov/ClipBook:main` modifies `.github/workflows/*`, if upstream later merges `.github/workflows/unicode-data.yml`, that sync PR is merged manually after inspecting the workflow diff.
 
 ### Initial Install, Secondary-Mac Trust & Sparkle Auto-Updates
 
