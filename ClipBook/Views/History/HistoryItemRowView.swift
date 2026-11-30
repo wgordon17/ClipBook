@@ -193,17 +193,28 @@ enum HistorySearchMatchHighlighter {
     font: NSFont,
     textColor: NSColor,
     searchQuery: String,
-    paragraphStyle: NSParagraphStyle? = nil
+    paragraphStyle: NSParagraphStyle? = nil,
+    excludedRanges: [NSRange] = []
   ) -> NSAttributedString {
     let attributedString = NSMutableAttributedString(
       string: text,
       attributes: makeBaseAttributes(font: font, textColor: textColor, paragraphStyle: paragraphStyle)
     )
-    applyHighlight(to: attributedString, text: text, searchQuery: searchQuery)
+    applyHighlight(
+      to: attributedString,
+      text: text,
+      searchQuery: searchQuery,
+      excludedRanges: excludedRanges
+    )
     return attributedString
   }
 
-  static func applyHighlight(to attributedString: NSMutableAttributedString, text: String, searchQuery: String) {
+  static func applyHighlight(
+    to attributedString: NSMutableAttributedString,
+    text: String,
+    searchQuery: String,
+    excludedRanges: [NSRange] = []
+  ) {
     let terms = HistorySearchTerms(query: searchQuery)
     guard !terms.isEmpty else {
       return
@@ -232,6 +243,14 @@ enum HistorySearchMatchHighlighter {
         )
         guard range.location != NSNotFound, range.length > 0 else {
           break
+        }
+        if let intersected = excludedRanges.first(where: { NSIntersectionRange($0, range).length > 0 }) {
+          let nextLocation = max(NSMaxRange(intersected), NSMaxRange(range))
+          if nextLocation >= fullLength {
+            break
+          }
+          searchRange = NSRange(location: nextLocation, length: fullLength - nextLocation)
+          continue
         }
         if !didBeginEditing {
           didBeginEditing = true
@@ -275,11 +294,14 @@ final class HistoryFixedTextColorLabel: NSTextField {
     let lineBreakMode: NSLineBreakMode
     let appearanceName: NSAppearance.Name
     let hidesSensitiveContent: Bool
+    let cachesUnicodeReport: Bool
+    let unicodeContextSignature: String
   }
 
   private var renderedState: RenderedState?
   private var isUpdating = false
   var hidesSensitiveContent = false
+  private var cachesUnicodeReport = true
 
   /// The text the label shows. `stringValue` can differ from it: hidden content gets a
   /// trailing space in the font of the text.
@@ -320,7 +342,8 @@ final class HistoryFixedTextColorLabel: NSTextField {
     textColor: NSColor,
     searchQuery: String,
     lineBreakMode: NSLineBreakMode,
-    hidesSensitiveContent: Bool
+    hidesSensitiveContent: Bool,
+    cachesUnicodeReport: Bool = true
   ) {
     isUpdating = true
     self.text = text
@@ -330,6 +353,7 @@ final class HistoryFixedTextColorLabel: NSTextField {
     preferredParagraphStyle = nil
     self.lineBreakMode = lineBreakMode
     self.hidesSensitiveContent = hidesSensitiveContent
+    self.cachesUnicodeReport = cachesUnicodeReport
     isUpdating = false
     applyPreferredTextColor()
   }
@@ -355,7 +379,9 @@ final class HistoryFixedTextColorLabel: NSTextField {
       paragraphStyle: preferredParagraphStyle,
       lineBreakMode: lineBreakMode,
       appearanceName: effectiveAppearance.name,
-      hidesSensitiveContent: hidesSensitiveContent
+      hidesSensitiveContent: hidesSensitiveContent,
+      cachesUnicodeReport: cachesUnicodeReport,
+      unicodeContextSignature: HiddenUnicodeCache.context.cacheSignature
     )
     guard state != renderedState else {
       return
@@ -366,19 +392,30 @@ final class HistoryFixedTextColorLabel: NSTextField {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       resolvedColor = preferredTextColor.usingColorSpace(.deviceRGB) ?? preferredTextColor
     }
+    let report = HiddenUnicodeCache.report(forText: text, cachesResult: cachesUnicodeReport)
+    let display = HiddenUnicodeDisplay.make(text: text, report: report)
+    let baseFont = font ?? .systemFont(ofSize: NSFont.systemFontSize)
     let attributedString = NSMutableAttributedString(
       attributedString: HistorySearchMatchHighlighter.attributedString(
-        text: text,
-        font: font ?? .systemFont(ofSize: NSFont.systemFontSize),
+        text: display.text,
+        font: baseFont,
         textColor: resolvedColor,
         searchQuery: searchHighlightQuery,
-        paragraphStyle: preferredParagraphStyle ?? makeLineBreakParagraphStyle()
+        paragraphStyle: preferredParagraphStyle ?? makeLineBreakParagraphStyle(),
+        excludedRanges: display.tokens.map(\.range)
       )
+    )
+    HiddenUnicodeTokenStyle.apply(
+      tokenRanges: display.tokens.map { HiddenUnicodeTokenRange(range: $0.range, severity: $0.severity) },
+      lookalikeRanges: display.lookalikeRanges,
+      baseFont: baseFont,
+      to: attributedString,
+      in: effectiveAppearance
     )
     HistoryPreviewSymbolAppearance.applyMaskStyle(
       to: attributedString,
-      text: text,
-      font: font ?? .systemFont(ofSize: NSFont.systemFontSize),
+      text: display.text,
+      font: baseFont,
       in: self,
       hidesSensitiveContent: hidesSensitiveContent
     )
@@ -416,6 +453,8 @@ enum HistoryTextPreviewFormatter {
   static let tabSymbol = "→"
   static let leadingSpaceSymbol = "·"
   static let layoutCharacterLimit = 2_000
+  private static let maxLeadingWhitespaceSkipUTF16 = 8_388_608
+  private static let lineExtensionUTF16Limit = 4_096
   private static let maskSpanExpression = try! NSRegularExpression(
     pattern: #"\x{25CF}{8,}|\x{25CF}{4} \x{25CF}{4} \x{25CF}{4} \d{4}(?!\d)"#
   )
@@ -425,6 +464,8 @@ enum HistoryTextPreviewFormatter {
   struct Preview {
     fileprivate(set) var text = ""
     fileprivate(set) var symbolRanges: [NSRange] = []
+    fileprivate(set) var tokenRanges: [HiddenUnicodeTokenRange] = []
+    fileprivate(set) var lookalikeRanges: [NSRange] = []
     fileprivate var length = 0
 
     fileprivate mutating func append(_ string: String) {
@@ -438,6 +479,136 @@ enum HistoryTextPreviewFormatter {
     }
   }
 
+  static func previewWindow(
+    of text: String,
+    characterLimit: Int? = layoutCharacterLimit
+  ) -> (slice: Substring, utf16Range: NSRange, isTruncated: Bool) {
+    let scalars = text.unicodeScalars
+    var startIdx = scalars.startIndex
+    var windowStart = 0
+
+    while startIdx < scalars.endIndex, windowStart < maxLeadingWhitespaceSkipUTF16 {
+      let s = scalars[startIdx]
+      let v = s.value
+      let isSkippableWhitespace = v != 0x0B && v != 0x0C && v != 0x85
+        && v <= 0x3000 && s.properties.isWhitespace
+      guard isSkippableWhitespace else {
+        break
+      }
+      windowStart += s.utf16.count
+      startIdx = scalars.index(after: startIdx)
+    }
+
+    if startIdx == scalars.endIndex {
+      startIdx = scalars.startIndex
+      windowStart = 0
+    }
+
+    guard let characterLimit, characterLimit > 0 else {
+      let slice = text[startIdx...]
+      return (slice, NSRange(location: windowStart, length: slice.utf16.count), false)
+    }
+
+    var endIdx = startIdx
+    var utf16Len = 0
+    while endIdx < scalars.endIndex {
+      let scalarLen = scalars[endIdx].utf16.count
+      if utf16Len > 0 && utf16Len + scalarLen > characterLimit {
+        break
+      }
+      utf16Len += scalarLen
+      endIdx = scalars.index(after: endIdx)
+      if utf16Len >= characterLimit {
+        break
+      }
+    }
+
+    var extLen = 0
+    while endIdx < scalars.endIndex && extLen < lineExtensionUTF16Limit {
+      let s = scalars[endIdx]
+      let v = s.value
+      if v == 0x0A || v == 0x0D || v == 0x85 || v == 0x2028 || v == 0x2029 || (0x1C...0x1E).contains(v) {
+        break
+      }
+      let scalarLen = s.utf16.count
+      if extLen + scalarLen > lineExtensionUTF16Limit {
+        break
+      }
+      extLen += scalarLen
+      endIdx = scalars.index(after: endIdx)
+    }
+    utf16Len += extLen
+
+    return (
+      text[startIdx..<endIdx],
+      NSRange(location: windowStart, length: utf16Len),
+      endIdx < scalars.endIndex
+    )
+  }
+
+  static func restrict(_ report: HiddenUnicodeReport, to utf16Range: NSRange) -> HiddenUnicodeReport {
+    guard !report.findings.isEmpty || !report.lookalikes.isEmpty else {
+      return .empty
+    }
+
+    let windowStart = utf16Range.location
+    let windowEnd = NSMaxRange(utf16Range)
+
+    func lowerBound<T>(_ array: [T], location: (T) -> Int) -> Int {
+      var lo = 0
+      var hi = array.count
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if location(array[mid]) < windowStart {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      return lo
+    }
+
+    var restrictedFindings: [HiddenUnicodeFinding] = []
+    let findingStart = lowerBound(report.findings, location: { $0.range.location })
+    for i in findingStart..<report.findings.count {
+      let f = report.findings[i]
+      if f.range.location >= windowEnd {
+        break
+      }
+      if !f.isSpan {
+        let clampedEnd = min(NSMaxRange(f.range), windowEnd)
+        let shifted = NSRange(
+          location: f.range.location - windowStart,
+          length: clampedEnd - f.range.location
+        )
+        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: f.rule, label: f.label))
+      } else if NSMaxRange(f.range) <= windowEnd {
+        let shifted = NSRange(location: f.range.location - windowStart, length: f.range.length)
+        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: f.rule, label: f.label))
+      }
+    }
+
+    var restrictedLookalikes: [HiddenUnicodeLookalike] = []
+    let lookalikeStart = lowerBound(report.lookalikes, location: { $0.range.location })
+    for i in lookalikeStart..<report.lookalikes.count {
+      let l = report.lookalikes[i]
+      if l.range.location >= windowEnd {
+        break
+      }
+      if NSMaxRange(l.range) <= windowEnd {
+        let shifted = NSRange(location: l.range.location - windowStart, length: l.range.length)
+        restrictedLookalikes.append(HiddenUnicodeLookalike(
+          range: shifted,
+          script: l.script,
+          ascii: l.ascii,
+          isEncodedLabel: l.isEncodedLabel
+        ))
+      }
+    }
+
+    return HiddenUnicodeReport(findings: restrictedFindings, lookalikes: restrictedLookalikes)
+  }
+
   // Line breaks are shown as return symbols instead of actual breaks, so multi-line text
   // flows as one compact wrapped paragraph in the row view.
   // Only previews of the row's own length are remembered, and only when `cachesResult`:
@@ -445,27 +616,121 @@ enum HistoryTextPreviewFormatter {
   static func preview(
     from text: String,
     characterLimit: Int? = layoutCharacterLimit,
-    cachesResult: Bool = true
+    cachesResult: Bool = true,
+    hiddenUnicode: HiddenUnicodeReport = .empty,
+    isWindowTruncated: Bool = false
   ) -> Preview {
-    let bounded = boundedString(from: trimmingLeadingWhitespace(text), characterLimit: characterLimit)
-    let usesCache = cachesResult && characterLimit == layoutCharacterLimit
-    if usesCache, let cached = HistoryRowTextCache.preview(for: bounded) {
+    let window = previewWindow(of: text, characterLimit: characterLimit)
+    let windowReport = restrict(hiddenUnicode, to: window.utf16Range)
+    let truncated = isWindowTruncated || window.isTruncated
+    let display = HiddenUnicodeDisplay.make(text: String(window.slice), report: windowReport)
+
+    let boundedResult = boundedSlice(
+      from: display.text,
+      characterLimit: characterLimit,
+      tokenRanges: display.tokens,
+      forceEllipsis: truncated
+    )
+    let bounded = boundedResult.text
+    let boundedUTF16Length = boundedResult.utf16Length
+    let needsEllipsis = boundedResult.needsEllipsis
+
+    let usesCache = cachesResult
+      && characterLimit == layoutCharacterLimit
+      && !truncated
+      && hiddenUnicode.findings.isEmpty
+      && hiddenUnicode.lookalikes.isEmpty
+    let cacheKey = needsEllipsis ? bounded + "..." : bounded
+    if usesCache, let cached = HistoryRowTextCache.preview(for: cacheKey) {
       return cached
     }
-    var preview = Preview()
-    let lines = bounded.split(omittingEmptySubsequences: false) { character in
-      character.isNewline
+
+    let survivingTokens = display.tokens
+      .filter { NSMaxRange($0.range) <= boundedUTF16Length }
+      .map { HiddenUnicodeTokenRange(range: $0.range, severity: $0.severity) }
+    let survivingLookalikes: [NSRange] = display.lookalikeRanges.compactMap { range in
+      guard range.location < boundedUTF16Length else {
+        return nil
+      }
+      let clampedEnd = min(NSMaxRange(range), boundedUTF16Length)
+      return clampedEnd > range.location
+        ? NSRange(location: range.location, length: clampedEnd - range.location)
+        : nil
     }
-    for (lineIndex, line) in lines.enumerated() {
+
+    var preview = Preview()
+    var tokenIdx = 0
+    var lookalikeIdx = 0
+    var lineStartIdx = bounded.startIndex
+    var lineStartUTF16 = 0
+    var lineIndex = 0
+
+    while true {
+      let newlineIdx = bounded[lineStartIdx...].firstIndex(where: \.isNewline) ?? bounded.endIndex
+      let line = bounded[lineStartIdx..<newlineIdx]
+      let lineUTF16Len = line.utf16.count
+      let lineEndUTF16 = lineStartUTF16 + lineUTF16Len
+
       if lineIndex > 0 {
         preview.appendSymbol(returnSymbol)
       }
       if !isBlankLine(line) {
+        let outputLineStart = preview.length
         appendDisplayLine(line, to: &preview)
+        let shift = outputLineStart - lineStartUTF16
+
+        while tokenIdx < survivingTokens.count {
+          let token = survivingTokens[tokenIdx]
+          if token.range.location >= lineEndUTF16 {
+            break
+          }
+          if token.range.location >= lineStartUTF16 && NSMaxRange(token.range) <= lineEndUTF16 {
+            preview.tokenRanges.append(HiddenUnicodeTokenRange(
+              range: NSRange(location: token.range.location + shift, length: token.range.length),
+              severity: token.severity
+            ))
+          }
+          tokenIdx += 1
+        }
+
+        while lookalikeIdx < survivingLookalikes.count {
+          let spanRange = survivingLookalikes[lookalikeIdx]
+          if spanRange.location >= lineEndUTF16 {
+            break
+          }
+          if NSMaxRange(spanRange) > lineStartUTF16 {
+            let clampedStart = max(spanRange.location, lineStartUTF16)
+            let clampedEnd = min(NSMaxRange(spanRange), lineEndUTF16)
+            if clampedEnd > clampedStart {
+              preview.lookalikeRanges.append(NSRange(
+                location: clampedStart + shift,
+                length: clampedEnd - clampedStart
+              ))
+            }
+          }
+          if NSMaxRange(spanRange) <= lineEndUTF16 {
+            lookalikeIdx += 1
+          } else {
+            break
+          }
+        }
       }
+
+      guard newlineIdx < bounded.endIndex else {
+        break
+      }
+      let nextLineIdx = bounded.index(after: newlineIdx)
+      let nlUTF16Len = bounded[newlineIdx..<nextLineIdx].utf16.count
+      lineStartIdx = nextLineIdx
+      lineStartUTF16 = lineEndUTF16 + nlUTF16Len
+      lineIndex += 1
+    }
+
+    if needsEllipsis {
+      preview.append("...")
     }
     if usesCache {
-      HistoryRowTextCache.setPreview(preview, for: bounded)
+      HistoryRowTextCache.setPreview(preview, for: cacheKey)
     }
     return preview
   }
@@ -528,6 +793,19 @@ enum HistoryTextPreviewFormatter {
       return (preview, false)
     }
     index = advancingPastSplitMask(in: text, at: index)
+    if !preview.tokenRanges.isEmpty, index < text.endIndex {
+      let cutUTF16 = text.utf16.distance(
+        from: text.utf16.startIndex,
+        to: index.samePosition(in: text.utf16) ?? text.utf16.endIndex
+      )
+      if let splitToken = preview.tokenRanges.first(where: {
+        $0.range.location < cutUTF16 && cutUTF16 < NSMaxRange($0.range)
+      }) {
+        let tokenEndUTF16 = min(NSMaxRange(splitToken.range), text.utf16.count)
+        let utf16Index = text.utf16.index(text.utf16.startIndex, offsetBy: tokenEndUTF16)
+        index = utf16Index.samePosition(in: text) ?? text.index(after: utf16Index)
+      }
+    }
     guard index < text.endIndex else {
       return (preview, false)
     }
@@ -541,6 +819,14 @@ enum HistoryTextPreviewFormatter {
         return nil
       }
       return NSRange(location: range.location, length: min(range.length, cutLength - range.location))
+    }
+    result.tokenRanges = preview.tokenRanges.filter { NSMaxRange($0.range) <= cutLength }
+    result.lookalikeRanges = preview.lookalikeRanges.compactMap { range in
+      guard range.location < cutLength else {
+        return nil
+      }
+      let end = min(NSMaxRange(range), cutLength)
+      return end > range.location ? NSRange(location: range.location, length: end - range.location) : nil
     }
     return (result, true)
   }
@@ -579,28 +865,39 @@ enum HistoryTextPreviewFormatter {
     return text.index(index, offsetBy: delta)
   }
 
-  // Leading spaces and line breaks are left out of the preview. Text made only of
-  // whitespace is kept as is, so its row still shows what it holds.
-  private static func trimmingLeadingWhitespace(_ text: String) -> Substring {
-    guard let firstVisibleIndex = text.firstIndex(where: { !$0.isWhitespace }) else {
-      return text[...]
-    }
-
-    return text[firstVisibleIndex...]
-  }
-
-  private static func boundedString(from text: Substring, characterLimit: Int?) -> String {
+  private static func boundedSlice(
+    from text: String,
+    characterLimit: Int?,
+    tokenRanges: [HiddenUnicodeDisplay.Token],
+    forceEllipsis: Bool
+  ) -> (text: String, utf16Length: Int, needsEllipsis: Bool) {
     guard let characterLimit, characterLimit > 0,
           var limitIndex = text.index(text.startIndex, offsetBy: characterLimit, limitedBy: text.endIndex),
           limitIndex < text.endIndex else {
-      return String(text)
+      return (text, text.utf16.count, forceEllipsis)
     }
     limitIndex = advancingPastSplitMask(in: text, at: limitIndex)
-    guard limitIndex < text.endIndex else {
-      return String(text)
+    if !tokenRanges.isEmpty, limitIndex < text.endIndex {
+      let limitUTF16 = text.utf16.distance(
+        from: text.utf16.startIndex,
+        to: limitIndex.samePosition(in: text.utf16) ?? text.utf16.endIndex
+      )
+      if let splitToken = tokenRanges.first(where: {
+        $0.range.location < limitUTF16 && limitUTF16 < NSMaxRange($0.range)
+      }) {
+        let tokenEndUTF16 = min(NSMaxRange(splitToken.range), text.utf16.count)
+        let utf16Index = text.utf16.index(text.utf16.startIndex, offsetBy: tokenEndUTF16)
+        limitIndex = utf16Index.samePosition(in: text) ?? text.index(after: utf16Index)
+      }
     }
-
-    return String(text[..<limitIndex]) + "..."
+    guard limitIndex < text.endIndex else {
+      return (text, text.utf16.count, forceEllipsis)
+    }
+    let boundedUTF16 = text.utf16.distance(
+      from: text.utf16.startIndex,
+      to: limitIndex.samePosition(in: text.utf16) ?? text.utf16.endIndex
+    )
+    return (String(text[..<limitIndex]), boundedUTF16, true)
   }
 
   private static func isBlankLine(_ line: Substring) -> Bool {
@@ -641,6 +938,8 @@ final class HistoryTextPreviewField: NSTextField {
   private struct RenderedState: Equatable {
     let displayText: String
     let symbolRanges: [NSRange]
+    let tokenRanges: [HiddenUnicodeTokenRange]
+    let lookalikeRanges: [NSRange]
     let searchQuery: String
     let font: NSFont
     let textColor: NSColor
@@ -652,9 +951,13 @@ final class HistoryTextPreviewField: NSTextField {
   private static let defaultPrimaryFont = HistoryRow.makePrimaryFont()
   private var renderedState: RenderedState?
   private var previewText = ""
+  private var hiddenUnicode: HiddenUnicodeReport = .empty
+  private var isWindowTruncated = false
   private var fullPreview = HistoryTextPreviewFormatter.Preview()
   private var displayText = ""
   private var symbolRanges: [NSRange] = []
+  private var tokenRanges: [HiddenUnicodeTokenRange] = []
+  private var lookalikeRanges: [NSRange] = []
   // The width the field is known to be at most, and the width its cut preview still fills
   // (unlimited while it shows the whole preview).
   private var widthHint: CGFloat?
@@ -714,12 +1017,21 @@ final class HistoryTextPreviewField: NSTextField {
     wrappingMode: NSLineBreakMode,
     hidesSensitiveContent: Bool,
     widthHint: CGFloat? = nil,
-    cachesPreview: Bool = true
+    cachesPreview: Bool = true,
+    hiddenUnicode: HiddenUnicodeReport = .empty,
+    isWindowTruncated: Bool = false
   ) {
     isUpdating = true
-    if previewText != self.previewText {
+    if previewText != self.previewText || hiddenUnicode != self.hiddenUnicode || isWindowTruncated != self.isWindowTruncated {
       self.previewText = previewText
-      fullPreview = HistoryTextPreviewFormatter.preview(from: previewText, cachesResult: cachesPreview)
+      self.hiddenUnicode = hiddenUnicode
+      self.isWindowTruncated = isWindowTruncated
+      fullPreview = HistoryTextPreviewFormatter.preview(
+        from: previewText,
+        cachesResult: cachesPreview,
+        hiddenUnicode: hiddenUnicode,
+        isWindowTruncated: isWindowTruncated
+      )
     }
     self.widthHint = widthHint
     self.searchQuery = searchQuery
@@ -753,6 +1065,8 @@ final class HistoryTextPreviewField: NSTextField {
     guard width > 0 else {
       displayText = fullPreview.text
       symbolRanges = fullPreview.symbolRanges
+      tokenRanges = fullPreview.tokenRanges
+      lookalikeRanges = fullPreview.lookalikeRanges
       coveredWidth = .infinity
       return
     }
@@ -766,6 +1080,8 @@ final class HistoryTextPreviewField: NSTextField {
     let (preview, isCut) = HistoryTextPreviewFormatter.cut(fullPreview, toVisibleCharacters: budget)
     displayText = preview.text
     symbolRanges = preview.symbolRanges
+    tokenRanges = preview.tokenRanges
+    lookalikeRanges = preview.lookalikeRanges
     coveredWidth = isCut ? roundedWidth : .infinity
   }
 
@@ -791,6 +1107,8 @@ final class HistoryTextPreviewField: NSTextField {
     let state = RenderedState(
       displayText: displayText,
       symbolRanges: symbolRanges,
+      tokenRanges: tokenRanges,
+      lookalikeRanges: lookalikeRanges,
       searchQuery: searchQuery,
       font: textFont,
       textColor: preferredTextColor,
@@ -825,7 +1143,8 @@ final class HistoryTextPreviewField: NSTextField {
     HistorySearchMatchHighlighter.applyHighlight(
       to: attributedString,
       text: displayText,
-      searchQuery: searchQuery
+      searchQuery: searchQuery,
+      excludedRanges: tokenRanges.map(\.range)
     )
 
     if !symbolRanges.isEmpty {
@@ -834,6 +1153,13 @@ final class HistoryTextPreviewField: NSTextField {
         attributedString.addAttribute(.foregroundColor, value: symbolColor, range: range)
       }
     }
+    HiddenUnicodeTokenStyle.apply(
+      tokenRanges: tokenRanges,
+      lookalikeRanges: lookalikeRanges,
+      baseFont: textFont,
+      to: attributedString,
+      in: effectiveAppearance
+    )
     HistoryPreviewSymbolAppearance.applyMaskStyle(
       to: attributedString,
       text: displayText,
@@ -902,6 +1228,8 @@ class HistoryItemRowView: NSTableCellView {
   /// True while the row shows sensitive content the user asked to see, which is then
   /// kept out of the shared text caches.
   private var showsRevealedSensitiveContent = false
+  /// True when the row's hidden-Unicode report and rendered previews may be cached.
+  private var cachesUnicodeReport = true
   /// True while the row shows the item on one short line: the type box, smaller, and the
   /// item's name or the first line of its content, with no details or preview next to it.
   private(set) var isCompact = false
@@ -1014,11 +1342,18 @@ class HistoryItemRowView: NSTableCellView {
     let isMasked = SensitiveContent.isMasked(item, detectsAutomatically: detectsSensitiveContent)
     hidesSensitiveContent = isMasked && !revealsSensitiveContent
     showsRevealedSensitiveContent = isMasked && revealsSensitiveContent
+    cachesUnicodeReport = !showsRevealedSensitiveContent
+      && !item.isStoredEncrypted
+      && !SensitiveContent.shouldEncryptAtRest(item)
     setCompact(isCompact)
 
     configureAccessoryControls(item: item, quickPasteIndex: quickPasteIndex, isMasked: isMasked)
     typeIconView.configure(kind: item.kind, systemImageName: typeIconSystemImageName(for: item))
     typeIconView.showsLockBadge = isMasked
+    typeIconView.showsWarningBadge = HiddenUnicodeCache.report(
+      for: item,
+      cachesResult: cachesUnicodeReport
+    ).hasAlert
     configureContent(item: item, quickPasteIndex: quickPasteIndex)
     applyPendingLines()
     applyPendingTrailingView()
@@ -1205,8 +1540,20 @@ class HistoryItemRowView: NSTableCellView {
     }
     let field = textPreviewFields[nextTextPreviewFieldIndex]
     nextTextPreviewFieldIndex += 1
+    let window = HistoryTextPreviewFormatter.previewWindow(of: text)
+    let rawSlice = String(window.slice)
+    let previewText: String
+    let windowReport: HiddenUnicodeReport
+    if !hidesSensitiveContent, let configuredItem, text == configuredItem.previewText {
+      previewText = rawSlice
+      let fullReport = HiddenUnicodeCache.report(for: configuredItem, cachesResult: cachesUnicodeReport)
+      windowReport = HistoryTextPreviewFormatter.restrict(fullReport, to: window.utf16Range)
+    } else {
+      previewText = contentText(rawSlice)
+      windowReport = HiddenUnicodeCache.report(forText: previewText, cachesResult: cachesUnicodeReport)
+    }
     field.update(
-      previewText: contentText(Self.boundedRowPreviewInput(text)),
+      previewText: previewText,
       searchQuery: searchQuery,
       font: font,
       textColor: textColor,
@@ -1214,30 +1561,11 @@ class HistoryItemRowView: NSTableCellView {
       wrappingMode: wrappingMode,
       hidesSensitiveContent: hidesSensitiveContent,
       widthHint: rowTableWidth,
-      cachesPreview: !showsRevealedSensitiveContent
+      cachesPreview: cachesUnicodeReport,
+      hiddenUnicode: windowReport,
+      isWindowTruncated: window.isTruncated && !(hidesSensitiveContent && configuredItem?.sensitivity == .sensitive)
     )
     return field
-  }
-
-  // Covers SensitiveContent's row secret scan window plus enough trailing text
-  // for layoutCharacterLimit ellipsis truncation even when a long secret shrinks
-  // to an inline mask, avoiding full-string copies of oversized items.
-  private static let rowPreviewInputWindow = 10_240
-
-  private static func boundedRowPreviewInput(_ text: String) -> String {
-    guard text.utf8.count > rowPreviewInputWindow else {
-      return text
-    }
-    guard let firstVisibleIndex = text.firstIndex(where: { !$0.isWhitespace }) else {
-      guard let end = text.index(text.startIndex, offsetBy: rowPreviewInputWindow, limitedBy: text.endIndex) else {
-        return text
-      }
-      return String(text[..<end])
-    }
-    guard let end = text.index(firstVisibleIndex, offsetBy: rowPreviewInputWindow, limitedBy: text.endIndex) else {
-      return text
-    }
-    return String(text[..<end])
   }
 
   /// The item's content as the row shows it: with its sensitive parts replaced by dots
@@ -1274,7 +1602,8 @@ class HistoryItemRowView: NSTableCellView {
       textColor: textColor,
       searchQuery: searchQuery,
       lineBreakMode: lineBreakMode,
-      hidesSensitiveContent: hidesSensitiveContent ?? self.hidesSensitiveContent
+      hidesSensitiveContent: hidesSensitiveContent ?? self.hidesSensitiveContent,
+      cachesUnicodeReport: cachesUnicodeReport
     )
     field.maximumNumberOfLines = 1
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1392,6 +1721,16 @@ class HistoryItemRowView: NSTableCellView {
   func isConfigured(for item: ClipboardItem) -> Bool {
     configuredItem?.id == item.id
   }
+
+  #if DEBUG
+  var typeIconBadgesForTesting: (lock: Bool, warning: Bool) {
+    (typeIconView.showsLockBadge, typeIconView.showsWarningBadge)
+  }
+
+  var typeIconBadgeFramesForTesting: (lock: NSRect?, warning: NSRect?) {
+    typeIconView.badgeFramesForTesting
+  }
+  #endif
 
   /// The preview of a file at the given size: an image thumbnail for a picture, the
   /// file icon otherwise. The cache calls `completion` once a thumbnail is generated.
@@ -2099,6 +2438,9 @@ private final class HistoryItemTypeIconView: NSView {
     let lockBadgeSize: CGFloat
     let lockBadgeInset: CGFloat
     let lockBadgeSymbolSize: CGFloat
+    let warningBadgeSize: CGFloat
+    let warningBadgeInset: CGFloat
+    let warningBadgeSymbolSize: CGFloat
 
     static let regular = Metrics(
       boxInset: 2,
@@ -2108,7 +2450,10 @@ private final class HistoryItemTypeIconView: NSView {
       backdropPadding: 4,
       lockBadgeSize: 14,
       lockBadgeInset: 5,
-      lockBadgeSymbolSize: 12.5
+      lockBadgeSymbolSize: 12.5,
+      warningBadgeSize: 12,
+      warningBadgeInset: 2,
+      warningBadgeSymbolSize: 10.5
     )
 
     static let compact = Metrics(
@@ -2119,7 +2464,10 @@ private final class HistoryItemTypeIconView: NSView {
       backdropPadding: 2,
       lockBadgeSize: 11,
       lockBadgeInset: 0,
-      lockBadgeSymbolSize: 10
+      lockBadgeSymbolSize: 10,
+      warningBadgeSize: 10,
+      warningBadgeInset: 0,
+      warningBadgeSymbolSize: 8.5
     )
   }
 
@@ -2139,6 +2487,7 @@ private final class HistoryItemTypeIconView: NSView {
 
   private let symbolImageView = NSImageView()
   private var lockBadgeView: NSImageView?
+  private var warningBadgeView: NSImageView?
   private var content: Content?
   private var metrics = Metrics.regular
 
@@ -2150,6 +2499,7 @@ private final class HistoryItemTypeIconView: NSView {
 
       metrics = isCompact ? .compact : .regular
       configureLockBadgeImage()
+      configureWarningBadgeImage()
       configureKindIconImage()
       layoutSubviewFrames()
       needsDisplay = true
@@ -2168,6 +2518,29 @@ private final class HistoryItemTypeIconView: NSView {
       }
     }
   }
+
+  var showsWarningBadge = false {
+    didSet {
+      if showsWarningBadge {
+        let badge = ensureWarningBadgeView()
+        let description = L10n.string("Contains hidden or lookalike characters")
+        badge.toolTip = description
+        badge.setAccessibilityLabel(description)
+        badge.isHidden = false
+      } else if showsWarningBadge != oldValue {
+        warningBadgeView?.isHidden = true
+      }
+    }
+  }
+
+  #if DEBUG
+  var badgeFramesForTesting: (lock: NSRect?, warning: NSRect?) {
+    (
+      lockBadgeView.flatMap { $0.isHidden ? nil : $0.frame },
+      warningBadgeView.flatMap { $0.isHidden ? nil : $0.frame }
+    )
+  }
+  #endif
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -2197,6 +2570,14 @@ private final class HistoryItemTypeIconView: NSView {
         y: metrics.lockBadgeInset,
         width: metrics.lockBadgeSize,
         height: metrics.lockBadgeSize
+      )
+    }
+    if let warningBadgeView {
+      warningBadgeView.frame = NSRect(
+        x: size.width - metrics.warningBadgeSize - metrics.warningBadgeInset,
+        y: size.height - metrics.warningBadgeSize - metrics.warningBadgeInset,
+        width: metrics.warningBadgeSize,
+        height: metrics.warningBadgeSize
       )
     }
   }
@@ -2300,6 +2681,41 @@ private final class HistoryItemTypeIconView: NSView {
       systemName: "lock.circle.fill",
       paletteColors: [.white, .systemGreen],
       pointSize: metrics.lockBadgeSymbolSize,
+      weight: .regular
+    )
+  }
+
+  private func ensureWarningBadgeView() -> NSImageView {
+    if let warningBadgeView {
+      return warningBadgeView
+    }
+    let badge = NSImageView()
+    badge.imageScaling = .scaleNone
+    badge.imageAlignment = .alignCenter
+    badge.translatesAutoresizingMaskIntoConstraints = true
+    badge.frame = NSRect(
+      x: bounds.width - metrics.warningBadgeSize - metrics.warningBadgeInset,
+      y: bounds.height - metrics.warningBadgeSize - metrics.warningBadgeInset,
+      width: metrics.warningBadgeSize,
+      height: metrics.warningBadgeSize
+    )
+    let description = L10n.string("Contains hidden or lookalike characters")
+    badge.toolTip = description
+    badge.setAccessibilityLabel(description)
+    addSubview(badge)
+    warningBadgeView = badge
+    configureWarningBadgeImage()
+    return badge
+  }
+
+  private func configureWarningBadgeImage() {
+    guard let warningBadgeView else {
+      return
+    }
+    warningBadgeView.image = HistorySymbolIcon.make(
+      systemName: "exclamationmark.triangle.fill",
+      paletteColors: [.white, .systemRed],
+      pointSize: metrics.warningBadgeSymbolSize,
       weight: .regular
     )
   }

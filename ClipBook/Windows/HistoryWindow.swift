@@ -221,6 +221,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
     applyPreferences()
     window.isReleasedWhenClosed = false
     window.isMovableByWindowBackground = true
+    window.allowsToolTipsWhenApplicationIsInactive = true
     window.minSize = Self.minimumWindowSize
     // Disable window animation.
     window.animationBehavior = .none
