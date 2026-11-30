@@ -479,7 +479,22 @@ struct UpstreamInteropContractTests {
             #expect(store.loadForkPreferences() == ForkPreferences())
 
             defaults.set(Data("{}".utf8), forKey: ForkPreferences.userDefaultsKey)
-            #expect(store.loadForkPreferences() == ForkPreferences())
+            let decodedEmpty = store.loadForkPreferences()
+            #expect(decodedEmpty == ForkPreferences())
+            #expect(decodedEmpty.warnsAboutSuspiciousUnicode == false)
+            #expect(decodedEmpty.suspiciousUnicodeAlertSound == "Basso")
+
+            let directEmpty = try JSONDecoder().decode(ForkPreferences.self, from: Data("{}".utf8))
+            #expect(directEmpty.warnsAboutSuspiciousUnicode == false)
+            #expect(directEmpty.suspiciousUnicodeAlertSound == "Basso")
+
+            var customForkPrefs = ForkPreferences()
+            customForkPrefs.warnsAboutSuspiciousUnicode = true
+            customForkPrefs.suspiciousUnicodeAlertSound = "Funk"
+            store.saveForkPreferences(customForkPrefs)
+            let reloadedCustom = store.loadForkPreferences()
+            #expect(reloadedCustom.warnsAboutSuspiciousUnicode == true)
+            #expect(reloadedCustom.suspiciousUnicodeAlertSound == "Funk")
 
             defaults.set(Data("{\"schemaVersion\": 2, \"futureFlag\": true}".utf8), forKey: ForkPreferences.userDefaultsKey)
             #expect(store.loadForkPreferences() == ForkPreferences(schemaVersion: 2))
@@ -495,7 +510,11 @@ struct UpstreamInteropContractTests {
         let harness = try TestSupport.makeTestCoordinator()
         defer { harness.cleanup() }
 
-        harness.model.forkPreferences = ForkPreferences(schemaVersion: 2)
+        harness.model.forkPreferences = ForkPreferences(
+            schemaVersion: 2,
+            warnsAboutSuspiciousUnicode: true,
+            suspiciousUnicodeAlertSound: "Funk"
+        )
         harness.coordinator.persistPreferences()
 
         let rawMainPrefs = try #require(harness.preferencesStore.userDefaults.data(forKey: "ClipBookPreferencesV2"))
@@ -515,6 +534,11 @@ struct UpstreamInteropContractTests {
 
         #expect(harness.model.preferences.compactHistory == true)
         #expect(harness.model.forkPreferences.schemaVersion == 2)
+        #expect(harness.model.forkPreferences.warnsAboutSuspiciousUnicode == true)
+        #expect(harness.model.forkPreferences.suspiciousUnicodeAlertSound == "Funk")
+        let storedForkPrefs = harness.preferencesStore.loadForkPreferences()
+        #expect(storedForkPrefs.warnsAboutSuspiciousUnicode == true)
+        #expect(storedForkPrefs.suspiciousUnicodeAlertSound == "Funk")
     }
 
     @Test

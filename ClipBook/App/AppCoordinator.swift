@@ -4018,6 +4018,10 @@ final class AppCoordinator: ObservableObject {
   func previewSound(_ effect: SoundEffect) {
     soundService.play(effect)
   }
+
+  func previewSuspiciousUnicodeAlertSound(_ name: String) {
+    soundService.playSystemSound(named: name)
+  }
 }
 
 private extension NSColor {

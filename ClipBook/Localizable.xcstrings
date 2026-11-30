@@ -4549,6 +4549,52 @@
         }
       }
     },
+    "Alert sound" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warnton"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alert sound"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sonido de alerta"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suono di avviso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "警告音"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Som de alerta"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示音"
+          }
+        }
+      }
+    },
     "All Apps" : {
       "localizations" : {
         "de" : {
@@ -17052,6 +17098,52 @@
         }
       }
     },
+    "None" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keiner"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "None"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ninguno"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessuno"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "なし"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nenhum"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无"
+          }
+        }
+      }
+    },
     "Normalize Whitespace" : {
       "localizations" : {
         "de" : {
@@ -19749,6 +19841,52 @@
         }
       }
     },
+    "Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spielt einen Ton ab und markiert das Menüleisten-Symbol, wenn du Text kopierst, der seine Leserichtung verbirgt, Text in unsichtbaren Zeichen versteckt oder eine täuschend ähnliche Webadresse oder einen Namen im Code enthält. Verborgene Zeichen werden im Verlauf immer angezeigt."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduce un sonido y marca el icono de la barra de menús al copiar texto que oculta su dirección, oculta texto en caracteres invisibles o contiene una dirección web o un nombre en código con caracteres similares. Los caracteres ocultos siempre se muestran en el historial."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riproduce un suono e contrassegna l'icona nella barra dei menu quando copi testo che nasconde la direzione, cela testo in caratteri invisibili o contiene un indirizzo web o un nome nel codice con caratteri simili. I caratteri nascosti sono sempre mostrati nella cronologia."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "方向を隠すテキスト、見えない文字に隠されたテキスト、または紛らわしいWebアドレスやコード内の名前を含むテキストをコピーしたときに、サウンドを再生してメニューバーアイコンにマークを付けます。隠し文字は履歴に常に表示されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduz um som e marca o ícone da barra de menus quando você copia texto que oculta sua direção, esconde texto em caracteres invisíveis ou contém um endereço web ou nome em código parecido. Caracteres ocultos são sempre exibidos no histórico."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当你复制隐藏文字方向、在不可见字符中隐藏文本，或包含形似网址或代码名称的文本时，播放声音并标记菜单栏图标。隐藏字符始终会在历史记录中显示。"
+          }
+        }
+      }
+    },
     "Play sound on copy" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -19792,6 +19930,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在副本上播放声音"
+          }
+        }
+      }
+    },
+    "Played instead of the copy sound, even when sound effects are off." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird anstelle des Kopiertons abgespielt, auch wenn Toneffekte ausgeschaltet sind."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Played instead of the copy sound, even when sound effects are off."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se reproduce en lugar del sonido de copia, incluso cuando los efectos de sonido están desactivados."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Viene riprodotto al posto del suono di copia, anche quando gli effetti sonori sono disattivati."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "効果音がオフの場合でも、コピー音の代わりに再生されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduzido em vez do som de cópia, mesmo quando os efeitos sonoros estiverem desativados."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即使关闭了音效，也会替代复制提示音播放。"
           }
         }
       }
@@ -27136,6 +27320,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在等待你按下…"
+          }
+        }
+      }
+    },
+    "Warn about suspicious hidden characters" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vor verdächtigen verborgenen Zeichen warnen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warn about suspicious hidden characters"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advertir sobre caracteres ocultos sospechosos"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avvisa per caratteri nascosti sospetti"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不審な隠し文字について警告"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avisar sobre caracteres ocultos suspeitos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "警告可疑的隐藏字符"
           }
         }
       }
