@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 @testable import ClipBook
 import Testing
@@ -1014,6 +1015,243 @@ enum HiddenUnicodeTests {
             #expect(ClipboardTextTransform.removeHiddenUnicode.apply(to: "pay\u{200B}pal") == "paypal")
         }
     }
+
+    @Suite
+    struct DisplayTests {
+        @Test
+        func hiddenUnicodeDisplayMakeBuildsTokensAndSpans() {
+            let zwspText = "a\u{200B}b"
+            let zwspDisplay = HiddenUnicodeDisplay.make(
+                text: zwspText,
+                report: HiddenUnicode.scan(zwspText, context: .none)
+            )
+            #expect(zwspDisplay.text == "a[ZWSP]b")
+            #expect(zwspDisplay.tokens == [
+                HiddenUnicodeDisplay.Token(
+                    range: NSRange(location: 1, length: 6),
+                    severity: .visible,
+                    original: "\u{200B}",
+                    rule: .invisibleCharacter
+                )
+            ])
+            #expect(zwspDisplay.spans.isEmpty)
+
+            let rloText = "x\u{202E}y"
+            let rloDisplay = HiddenUnicodeDisplay.make(
+                text: rloText,
+                report: HiddenUnicode.scan(rloText, context: .none)
+            )
+            #expect(rloDisplay.text == "x[RLO]y")
+            #expect(rloDisplay.tokens.count == 1)
+            #expect(rloDisplay.tokens.first?.severity == .alert)
+
+            let lookalikeURL = "https://pаypal.com"
+            let lookalikeDisplay = HiddenUnicodeDisplay.make(
+                text: lookalikeURL,
+                report: HiddenUnicode.scan(lookalikeURL, context: .none)
+            )
+            #expect(lookalikeDisplay.text == lookalikeURL)
+            #expect(lookalikeDisplay.tokens.isEmpty)
+            #expect(lookalikeDisplay.spans == [
+                HiddenUnicodeDisplay.Span(
+                    range: NSRange(location: 9, length: 1),
+                    kind: .lookalike(script: .cyrillic, ascii: "a")
+                )
+            ])
+
+            let punycodeLookalike = "https://xn--80ak6aa92e.com"
+            let punycodeDisplay = HiddenUnicodeDisplay.make(
+                text: punycodeLookalike,
+                report: HiddenUnicode.scan(punycodeLookalike, context: .none)
+            )
+            #expect(punycodeDisplay.spans == [
+                HiddenUnicodeDisplay.Span(
+                    range: NSRange(location: 8, length: 14),
+                    kind: .encodedLookalike(script: .cyrillic)
+                )
+            ])
+
+            let encodedHiddenHost = "https://xn--paypal-kf0c.com"
+            let encodedHiddenDisplay = HiddenUnicodeDisplay.make(
+                text: encodedHiddenHost,
+                report: HiddenUnicode.scan(encodedHiddenHost, context: .none)
+            )
+            #expect(encodedHiddenDisplay.text == encodedHiddenHost)
+            #expect(encodedHiddenDisplay.lookalikeRanges == [NSRange(location: 8, length: 15)])
+            #expect(encodedHiddenDisplay.spans == [
+                HiddenUnicodeDisplay.Span(
+                    range: NSRange(location: 8, length: 15),
+                    kind: .hiddenCharacterInHost
+                )
+            ])
+
+            let flagEmoji = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"
+            let flagDisplay = HiddenUnicodeDisplay.make(
+                text: flagEmoji,
+                report: HiddenUnicode.scan(flagEmoji, context: .none)
+            )
+            #expect(flagDisplay.text == flagEmoji)
+            #expect(flagDisplay.tokens.isEmpty)
+            #expect(flagDisplay.spans.isEmpty)
+
+            let tagRun = "a\u{E0069}\u{E0067}\u{E006E}b"
+            let tagDisplay = HiddenUnicodeDisplay.make(
+                text: tagRun,
+                report: HiddenUnicode.scan(tagRun, context: .none)
+            )
+            #expect(tagDisplay.text == "a[TAG \u{00D7}3]b")
+        }
+
+        @MainActor
+        @Test
+        func previewFormatterCarriesTokensWindowingAndCutting() {
+            let newlinePreview = HistoryTextPreviewFormatter.preview(from: "hello\nworld", cachesResult: false)
+            #expect(newlinePreview.text == "hello ⏎ world")
+            #expect(newlinePreview.symbolRanges.count == 1)
+
+            let leadingZWSP = "\u{200B}hi"
+            let leadingPreview = HistoryTextPreviewFormatter.preview(
+                from: leadingZWSP,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(leadingZWSP, context: .none)
+            )
+            #expect(leadingPreview.text == "[ZWSP]hi")
+            #expect(leadingPreview.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 0, length: 6), severity: .visible)
+            ])
+
+            let lineSepText = "a\u{2028}b\u{200B}"
+            let lineSepPreview = HistoryTextPreviewFormatter.preview(
+                from: lineSepText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(lineSepText, context: .none)
+            )
+            #expect(lineSepPreview.text == "a ⏎ b[ZWSP]")
+            #expect(lineSepPreview.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 5, length: 6), severity: .visible)
+            ])
+
+            let nbspText = "\u{00A0}hi"
+            let nbspWithReport = HistoryTextPreviewFormatter.preview(
+                from: nbspText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(nbspText, context: .none)
+            )
+            let nbspPlain = HistoryTextPreviewFormatter.preview(from: nbspText, cachesResult: false)
+            #expect(nbspWithReport.text == nbspPlain.text)
+            #expect(nbspWithReport.symbolRanges == nbspPlain.symbolRanges)
+            #expect(nbspWithReport.tokenRanges == nbspPlain.tokenRanges)
+            #expect(nbspWithReport.lookalikeRanges == nbspPlain.lookalikeRanges)
+
+            let tabText = "x\ty\u{200B}"
+            let tabPreview = HistoryTextPreviewFormatter.preview(
+                from: tabText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(tabText, context: .none)
+            )
+            #expect(tabPreview.text == "x→y[ZWSP]")
+            #expect(tabPreview.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 3, length: 6), severity: .visible)
+            ])
+            #expect(tabPreview.symbolRanges == [NSRange(location: 1, length: 1)])
+
+            let crlfText = "a\r\nb\u{200B}"
+            let crlfPreview = HistoryTextPreviewFormatter.preview(
+                from: crlfText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(crlfText, context: .none)
+            )
+            #expect(crlfPreview.text == "a ⏎ b[ZWSP]")
+            #expect(crlfPreview.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 5, length: 6), severity: .visible)
+            ])
+
+            let beyondLimitText = String(repeating: "a", count: 2_050) + "\u{200B}" + String(repeating: "b", count: 49)
+            let beyondLimitPreview = HistoryTextPreviewFormatter.preview(
+                from: beyondLimitText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(beyondLimitText, context: .none)
+            )
+            #expect(beyondLimitPreview.tokenRanges.isEmpty)
+
+            let boundaryTokenText = String(repeating: "a", count: 1_998) + "\u{200B}bc"
+            let boundaryTokenPreview = HistoryTextPreviewFormatter.preview(
+                from: boundaryTokenText,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(boundaryTokenText, context: .none)
+            )
+            #expect(boundaryTokenPreview.text.contains("[ZWSP]..."))
+
+            let largeZWRun = "hello " + String(repeating: "\u{200B}", count: 7_000)
+            let largeZWPreview = HistoryTextPreviewFormatter.preview(
+                from: largeZWRun,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(largeZWRun, context: .none)
+            )
+            #expect(largeZWPreview.text == "hello [ZW \u{00D7}7000]...")
+            #expect(largeZWPreview.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 6, length: 10), severity: .alert)
+            ])
+
+            let combiningAfterChip = "hello\u{200B}\u{0301}" + String(repeating: "a", count: 2_000)
+            let combiningPreview = HistoryTextPreviewFormatter.preview(
+                from: combiningAfterChip,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(combiningAfterChip, context: .none)
+            )
+            #expect(combiningPreview.text.hasPrefix("hello[ZWSP]\u{0301}"))
+
+            let vsPayload = "a" + String(repeating: "\u{E0100}", count: 4_000_000)
+            let syntheticVSReport = HiddenUnicodeReport(
+                findings: [
+                    HiddenUnicodeFinding(
+                        range: NSRange(location: 1, length: 8_000_000),
+                        rule: .variationSelectorPayload(count: 4_000_000),
+                        label: "VS \u{00D7}4000000"
+                    )
+                ],
+                lookalikes: []
+            )
+            let startTime = CFAbsoluteTimeGetCurrent()
+            let vsPreview = HistoryTextPreviewFormatter.preview(
+                from: vsPayload,
+                cachesResult: false,
+                hiddenUnicode: syntheticVSReport
+            )
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
+            #expect(vsPreview.text == "a[VS \u{00D7}4000000]...")
+            #expect(elapsedMs < 50)
+
+            let cutInput = "ab\u{200B}cd"
+            let cutSource = HistoryTextPreviewFormatter.preview(
+                from: cutInput,
+                cachesResult: false,
+                hiddenUnicode: HiddenUnicode.scan(cutInput, context: .none)
+            )
+            let (cutResult, isCut) = HistoryTextPreviewFormatter.cut(cutSource, toVisibleCharacters: 5)
+            #expect(isCut)
+            #expect(cutResult.text == "ab[ZWSP]...")
+            #expect(cutResult.tokenRanges == [
+                HiddenUnicodeTokenRange(range: NSRange(location: 2, length: 6), severity: .visible)
+            ])
+
+            let cyrillicHost = "https://сосо.рф"
+            let ruPreview = HistoryTextPreviewFormatter.preview(
+                from: cyrillicHost,
+                hiddenUnicode: .empty
+            )
+            #expect(ruPreview.lookalikeRanges.isEmpty)
+            let enReport = HiddenUnicode.scan(
+                cyrillicHost,
+                context: HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            )
+            let enPreview = HistoryTextPreviewFormatter.preview(
+                from: cyrillicHost,
+                hiddenUnicode: enReport
+            )
+            #expect(!enPreview.lookalikeRanges.isEmpty)
+        }
+    }
 }
 
 fileprivate func tags(_ ascii: String) -> String {
@@ -1050,6 +1288,127 @@ extension SharedProcessStateTests {
 
             let repeated = harness.coordinator.refreshHiddenUnicodeContext(preferredLanguages: ["ru-RU"])
             #expect(!repeated)
+        }
+
+        @MainActor
+        @Test
+        func reconfiguringLinkRowAcrossContextChangesAddsLookalikeStyle() throws {
+            TestSupport.ensureAppKitInitialized()
+            let originalContext = HiddenUnicodeCache.context
+            defer {
+                HiddenUnicodeCache.context = originalContext
+                HiddenUnicodeCache.removeAll()
+            }
+
+            HiddenUnicodeCache.removeAll()
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+
+            let row = HistoryItemRowLinkView(frame: NSRect(x: 0, y: 0, width: 480, height: HistoryRow.height))
+            let item = ClipboardItem.fixture(kind: .link, text: "https://сосо.рф")
+            row.configureForTest(item: item)
+            row.layoutSubtreeIfNeeded()
+
+            let previewField = try #require(
+                allViewDescendants(in: row).compactMap { $0 as? HistoryTextPreviewField }.first
+            )
+            let hostRange = (previewField.attributedStringValue.string as NSString).range(of: "сосо")
+            #expect(hostRange.location != NSNotFound)
+            let ruUnderline = previewField.attributedStringValue.attribute(.underlineStyle, at: hostRange.location, effectiveRange: nil) as? Int
+            #expect(ruUnderline == nil)
+
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            row.configureForTest(item: item)
+            row.layoutSubtreeIfNeeded()
+
+            let attr = previewField.attributedStringValue
+            let enColor = try #require(attr.attribute(.foregroundColor, at: hostRange.location, effectiveRange: nil) as? NSColor)
+            let enUnderline = attr.attribute(.underlineStyle, at: hostRange.location, effectiveRange: nil) as? Int
+            var expectedRed = NSColor.systemRed
+            var actualRGB = enColor
+            previewField.effectiveAppearance.performAsCurrentDrawingAppearance {
+                expectedRed = NSColor.systemRed.usingColorSpace(.deviceRGB) ?? NSColor.systemRed
+                actualRGB = enColor.usingColorSpace(.deviceRGB) ?? enColor
+            }
+            #expect(actualRGB == expectedRed)
+            #expect(enUnderline == NSUnderlineStyle.single.rawValue)
+        }
+
+        @MainActor
+        @Test
+        func reconfiguringLargeItemReusesCachedReportWithoutRescanning() {
+            TestSupport.ensureAppKitInitialized()
+            let originalContext = HiddenUnicodeCache.context
+            defer {
+                HiddenUnicodeCache.context = originalContext
+                HiddenUnicodeCache.removeAll()
+            }
+
+            HiddenUnicodeCache.removeAll()
+            let row = HistoryItemRowTextView(frame: NSRect(x: 0, y: 0, width: 480, height: HistoryRow.height))
+
+            let threeMillionText = String(repeating: "a", count: 2_500_000) + "\u{200B}" + String(repeating: "b", count: 499_999)
+            let threeMillionItem = ClipboardItem.fixture(kind: .text, text: threeMillionText)
+            row.configureForTest(item: threeMillionItem)
+            let afterFirstThreeMillion = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            row.configureForTest(item: threeMillionItem)
+            #expect(HiddenUnicodeCache.scannedUTF16UnitsForTesting == afterFirstThreeMillion)
+
+            let vsItem = ClipboardItem.fixture(
+                kind: .text,
+                text: "a" + String(repeating: "\u{E0100}", count: 4_000_000)
+            )
+            row.configureForTest(item: vsItem)
+            let afterFirstVS = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            row.configureForTest(item: vsItem)
+            #expect(HiddenUnicodeCache.scannedUTF16UnitsForTesting == afterFirstVS)
+        }
+
+        @MainActor
+        @Test
+        func fileRowFolderLabelParityAcrossLanguageContext() throws {
+            TestSupport.ensureAppKitInitialized()
+            let originalContext = HiddenUnicodeCache.context
+            defer {
+                HiddenUnicodeCache.context = originalContext
+                HiddenUnicodeCache.removeAll()
+            }
+
+            let filePath = NSHomeDirectory() + "/Сосо/notes.txt"
+            let item = ClipboardItem.fixture(kind: .file, text: nil, filePaths: [filePath], byteSize: 42)
+            let fileRow = HistoryItemRowFileView(frame: NSRect(x: 0, y: 0, width: 480, height: HistoryRow.height))
+
+            HiddenUnicodeCache.removeAll()
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let enReport = HiddenUnicodeCache.report(forText: "~/Сосо")
+            #expect(enReport.hasAlert)
+            fileRow.configureForTest(item: item)
+            fileRow.layoutSubtreeIfNeeded()
+
+            let enLabel = try #require(
+                allViewDescendants(in: fileRow)
+                    .compactMap { $0 as? HistoryFixedTextColorLabel }
+                    .first { $0.text.contains("~/Сосо") }
+            )
+            let enHostRange = (enLabel.attributedStringValue.string as NSString).range(of: "Сосо")
+            #expect(enHostRange.location != NSNotFound)
+            let enUnderline = enLabel.attributedStringValue.attribute(.underlineStyle, at: enHostRange.location, effectiveRange: nil) as? Int
+            #expect(enUnderline == NSUnderlineStyle.single.rawValue)
+
+            HiddenUnicodeCache.context = HiddenUnicodeContext.make(languageIdentifiers: ["ru"])
+            let ruReport = HiddenUnicodeCache.report(forText: "~/Сосо")
+            #expect(!ruReport.hasAlert)
+            fileRow.configureForTest(item: item)
+            fileRow.layoutSubtreeIfNeeded()
+
+            let ruLabel = try #require(
+                allViewDescendants(in: fileRow)
+                    .compactMap { $0 as? HistoryFixedTextColorLabel }
+                    .first { $0.text.contains("~/Сосо") }
+            )
+            let ruHostRange = (ruLabel.attributedStringValue.string as NSString).range(of: "Сосо")
+            #expect(ruHostRange.location != NSNotFound)
+            let ruUnderline = ruLabel.attributedStringValue.attribute(.underlineStyle, at: ruHostRange.location, effectiveRange: nil) as? Int
+            #expect(ruUnderline == nil)
         }
     }
 }

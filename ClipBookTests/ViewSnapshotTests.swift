@@ -20,6 +20,7 @@ enum SnapshotAppearance: String, CaseIterable, Sendable {
 /// Views with a reference image in `ClipBookTests/Snapshots/macOS-<major>`.
 enum SnapshotScenario: String, CaseIterable, Sendable {
     case textRow = "HistoryItemRowTextView"
+    case hiddenUnicodeRow = "HistoryItemRowTextView-hidden-unicode"
     case linkRow = "HistoryItemRowLinkView-normal"
     case maskedLinkRow = "HistoryItemRowLinkView-masked"
     case colorRow = "HistoryItemRowColorView"
@@ -42,6 +43,14 @@ enum SnapshotScenario: String, CaseIterable, Sendable {
             )
             return try Self.renderRow({ HistoryItemRowTextView(frame: $0) }, appearance: appearance) { row in
                 row.configureForTest(item: item, searchQuery: "Snapshot", itemTags: [tag])
+            }
+        case .hiddenUnicodeRow:
+            let item = ClipboardItem.fixture(
+                kind: .text,
+                text: "pay\u{200B}pal \u{202E}gpj.exe"
+            )
+            return try Self.renderRow({ HistoryItemRowTextView(frame: $0) }, appearance: appearance) { row in
+                row.configureForTest(item: item)
             }
         case .linkRow:
             let url = try #require(URL(string: "https://clipbook.app/docs/getting-started"))

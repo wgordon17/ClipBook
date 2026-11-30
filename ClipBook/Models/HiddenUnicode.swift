@@ -120,6 +120,187 @@ nonisolated struct HiddenUnicodeReport: Equatable, Sendable {
     static let empty = HiddenUnicodeReport(findings: [], lookalikes: [])
 }
 
+nonisolated struct HiddenUnicodeDisplay: Equatable {
+    struct Token: Equatable {
+        let range: NSRange
+        let severity: HiddenUnicodeSeverity
+        let original: String
+        let rule: HiddenUnicodeRule
+    }
+
+    struct Span: Equatable {
+        enum Kind: Equatable {
+            case lookalike(script: UnicodeScript, ascii: Character)
+            case encodedLookalike(script: UnicodeScript)
+            case hiddenCharacterInHost
+        }
+
+        let range: NSRange
+        let kind: Kind
+    }
+
+    let text: String
+    let tokens: [Token]
+    let spans: [Span]
+
+    var lookalikeRanges: [NSRange] {
+        spans.map(\.range)
+    }
+
+    static func make(text: String, report: HiddenUnicodeReport) -> HiddenUnicodeDisplay {
+        if report.findings.isEmpty && report.lookalikes.isEmpty {
+            return HiddenUnicodeDisplay(text: text, tokens: [], spans: [])
+        }
+
+        let charFindings = report.characterFindings.sorted { $0.range.location < $1.range.location }
+        let encodedHostSpans = report.findings.filter { $0.isSpan && $0.rule == .hiddenCharacterInHost }
+
+        if charFindings.isEmpty && report.lookalikes.isEmpty && encodedHostSpans.isEmpty {
+            return HiddenUnicodeDisplay(text: text, tokens: [], spans: [])
+        }
+
+        let nsText = text as NSString
+        let fullLength = nsText.length
+        var output = ""
+        var cursor = 0
+        var cumulativeDelta = 0
+        var tokens: [Token] = []
+        var tokenMappings: [(origStart: Int, origEnd: Int, deltaBefore: Int, deltaAfter: Int)] = []
+
+        if !charFindings.isEmpty {
+            tokens.reserveCapacity(charFindings.count)
+            tokenMappings.reserveCapacity(charFindings.count)
+
+            for finding in charFindings {
+                let start = max(cursor, min(finding.range.location, fullLength))
+                let end = max(start, min(NSMaxRange(finding.range), fullLength))
+                if start > cursor {
+                    output += nsText.substring(with: NSRange(location: cursor, length: start - cursor))
+                }
+                let original = nsText.substring(with: NSRange(location: start, length: end - start))
+                let replacement = "[\(finding.label)]"
+                let displayLocation = start + cumulativeDelta
+                let replacementLength = replacement.utf16.count
+                let deltaAfter = cumulativeDelta + (replacementLength - (end - start))
+
+                output += replacement
+                tokens.append(Token(
+                    range: NSRange(location: displayLocation, length: replacementLength),
+                    severity: finding.rule.severity,
+                    original: original,
+                    rule: finding.rule
+                ))
+                tokenMappings.append((
+                    origStart: start,
+                    origEnd: end,
+                    deltaBefore: cumulativeDelta,
+                    deltaAfter: deltaAfter
+                ))
+                cumulativeDelta = deltaAfter
+                cursor = end
+            }
+
+            if cursor < fullLength {
+                output += nsText.substring(with: NSRange(location: cursor, length: fullLength - cursor))
+            }
+        } else {
+            output = text
+        }
+
+        func mapStart(_ pos: Int) -> Int {
+            guard !tokenMappings.isEmpty else { return pos }
+            var lo = 0
+            var hi = tokenMappings.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if tokenMappings[mid].origEnd <= pos {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < tokenMappings.count, tokenMappings[lo].origStart < pos {
+                return tokenMappings[lo].origStart + tokenMappings[lo].deltaBefore
+            }
+            let delta = lo > 0 ? tokenMappings[lo - 1].deltaAfter : 0
+            return pos + delta
+        }
+
+        func mapEnd(_ pos: Int) -> Int {
+            guard !tokenMappings.isEmpty else { return pos }
+            var lo = 0
+            var hi = tokenMappings.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if tokenMappings[mid].origEnd <= pos {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < tokenMappings.count, tokenMappings[lo].origStart < pos {
+                return tokenMappings[lo].origEnd + tokenMappings[lo].deltaAfter
+            }
+            let delta = lo > 0 ? tokenMappings[lo - 1].deltaAfter : 0
+            return pos + delta
+        }
+
+        struct RawSpanCandidate {
+            let range: NSRange
+            let kind: Span.Kind
+            let priority: Int
+        }
+
+        var rawCandidates: [RawSpanCandidate] = []
+        rawCandidates.reserveCapacity(encodedHostSpans.count + report.lookalikes.count)
+
+        for finding in encodedHostSpans {
+            rawCandidates.append(RawSpanCandidate(
+                range: finding.range,
+                kind: .hiddenCharacterInHost,
+                priority: 0
+            ))
+        }
+        for lookalike in report.lookalikes {
+            let kind: Span.Kind = lookalike.isEncodedLabel
+                ? .encodedLookalike(script: lookalike.script)
+                : .lookalike(script: lookalike.script, ascii: lookalike.ascii)
+            rawCandidates.append(RawSpanCandidate(
+                range: lookalike.range,
+                kind: kind,
+                priority: 1
+            ))
+        }
+
+        rawCandidates.sort { lhs, rhs in
+            if lhs.range.location != rhs.range.location {
+                return lhs.range.location < rhs.range.location
+            }
+            if lhs.range.length != rhs.range.length {
+                return lhs.range.length < rhs.range.length
+            }
+            return lhs.priority < rhs.priority
+        }
+
+        var spans: [Span] = []
+        spans.reserveCapacity(rawCandidates.count)
+        var lastMappedRange: NSRange?
+
+        for candidate in rawCandidates {
+            let mappedStart = mapStart(candidate.range.location)
+            let mappedEnd = mapEnd(NSMaxRange(candidate.range))
+            let mappedRange = NSRange(location: mappedStart, length: max(0, mappedEnd - mappedStart))
+            if mappedRange == lastMappedRange {
+                continue
+            }
+            spans.append(Span(range: mappedRange, kind: candidate.kind))
+            lastMappedRange = mappedRange
+        }
+
+        return HiddenUnicodeDisplay(text: output, tokens: tokens, spans: spans)
+    }
+}
+
 nonisolated struct HiddenUnicodeContext: Hashable, Sendable {
     var expectedScripts: Set<UnicodeScript>
     var languageCodes: Set<String>

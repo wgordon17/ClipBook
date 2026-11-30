@@ -7691,6 +7691,52 @@
         }
       }
     },
+    "Contains hidden or lookalike characters" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enthält versteckte oder ähnlich aussehende Zeichen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contains hidden or lookalike characters"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contiene caracteres ocultos o visualmente similares"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contiene caratteri nascosti o simili nell’aspetto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "非表示文字または見た目が似た文字が含まれています"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contém caracteres ocultos ou visualmente semelhantes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含隐藏字符或外观相似的字符"
+          }
+        }
+      }
+    },
     "Continue" : {
       "localizations" : {
         "de" : {

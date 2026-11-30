@@ -1120,6 +1120,197 @@ extension SharedProcessStateTests {
         }
 
         @MainActor
+        private static func resolvedRGBColor(_ color: NSColor, in view: NSView) -> NSColor {
+            var resolved = color
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.deviceRGB) ?? color
+            }
+            return resolved
+        }
+
+        @Test
+        @MainActor
+        func textRichTextAndLinkRowsRenderHiddenUnicodeTokensAndLookalikes() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            func previewField(in row: NSView) throws -> HistoryTextPreviewField {
+                row.layoutSubtreeIfNeeded()
+                return try #require(
+                    allViewDescendants(in: row).compactMap { $0 as? HistoryTextPreviewField }.first
+                )
+            }
+
+            let textRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            textRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"))
+            let zwspField = try previewField(in: textRow)
+            let zwspAttr = zwspField.attributedStringValue
+            let zwspRange = (zwspAttr.string as NSString).range(of: "[ZWSP]")
+            #expect(zwspRange.location != NSNotFound)
+            let zwspColor = try #require(zwspAttr.attribute(.foregroundColor, at: zwspRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(zwspColor, in: zwspField) == Self.resolvedRGBColor(.systemOrange, in: zwspField))
+
+            textRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "if (x\u{202E}) {}"))
+            let rloField = try previewField(in: textRow)
+            let rloAttr = rloField.attributedStringValue
+            let rloRange = (rloAttr.string as NSString).range(of: "[RLO]")
+            #expect(rloRange.location != NSNotFound)
+            let rloColor = try #require(rloAttr.attribute(.foregroundColor, at: rloRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(rloColor, in: rloField) == Self.resolvedRGBColor(.systemRed, in: rloField))
+
+            textRow.configureForTest(
+                item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"),
+                searchQuery: "ZW"
+            )
+            let queryZWField = try previewField(in: textRow)
+            let queryZWAttr = queryZWField.attributedStringValue
+            let queryZWRange = (queryZWAttr.string as NSString).range(of: "[ZWSP]")
+            let queryZWColor = try #require(queryZWAttr.attribute(.foregroundColor, at: queryZWRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(queryZWColor, in: queryZWField) == Self.resolvedRGBColor(.systemOrange, in: queryZWField))
+
+            textRow.configureForTest(
+                item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"),
+                searchQuery: "y[ZW"
+            )
+            let boundaryField = try previewField(in: textRow)
+            let boundaryAttr = boundaryField.attributedStringValue
+            let yColor = try #require(boundaryAttr.attribute(.foregroundColor, at: 2, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(yColor, in: boundaryField) != Self.resolvedRGBColor(HistorySearchMatchHighlighter.highlightColor, in: boundaryField))
+
+            let richRow = HistoryItemRowRichTextView(frame: Self.rowFrame)
+            richRow.configureForTest(item: ClipboardItem.fixture(kind: .richText, text: "x\u{202E}y"))
+            let richField = try previewField(in: richRow)
+            let richAttr = richField.attributedStringValue
+            let richRLORange = (richAttr.string as NSString).range(of: "[RLO]")
+            #expect(richRLORange.location != NSNotFound)
+            let richRLOColor = try #require(richAttr.attribute(.foregroundColor, at: richRLORange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(richRLOColor, in: richField) == Self.resolvedRGBColor(.systemRed, in: richField))
+
+            for rawURL in ["https://pаypal.com", "https://pаypal.com\n"] {
+                let linkRow = HistoryItemRowLinkView(frame: Self.rowFrame)
+                linkRow.configureForTest(item: ClipboardItem.fixture(kind: .link, text: rawURL))
+                let linkField = try previewField(in: linkRow)
+                let linkAttr = linkField.attributedStringValue
+                let cyrillicARange = (linkAttr.string as NSString).range(of: "\u{0430}")
+                #expect(cyrillicARange.location != NSNotFound)
+                let linkColor = try #require(linkAttr.attribute(.foregroundColor, at: cyrillicARange.location, effectiveRange: nil) as? NSColor)
+                let underline = linkAttr.attribute(.underlineStyle, at: cyrillicARange.location, effectiveRange: nil) as? Int
+                #expect(Self.resolvedRGBColor(linkColor, in: linkField) == Self.resolvedRGBColor(.systemRed, in: linkField))
+                #expect(underline == NSUnderlineStyle.single.rawValue)
+            }
+
+            let reuseRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            reuseRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"))
+            reuseRow.prepareForReuse()
+            reuseRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "pay[ZWSP]pal"))
+            let literalField = try previewField(in: reuseRow)
+            let literalAttr = literalField.attributedStringValue
+            let literalRange = (literalAttr.string as NSString).range(of: "[ZWSP]")
+            let literalColor = try #require(literalAttr.attribute(.foregroundColor, at: literalRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(literalColor, in: literalField) != Self.resolvedRGBColor(.systemOrange, in: literalField))
+
+            reuseRow.prepareForReuse()
+            reuseRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"))
+            let restoredField = try previewField(in: reuseRow)
+            let restoredAttr = restoredField.attributedStringValue
+            let restoredRange = (restoredAttr.string as NSString).range(of: "[ZWSP]")
+            let restoredColor = try #require(restoredAttr.attribute(.foregroundColor, at: restoredRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(restoredColor, in: restoredField) == Self.resolvedRGBColor(.systemOrange, in: restoredField))
+
+            let leadingNewlinesRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            leadingNewlinesRow.configureForTest(
+                item: ClipboardItem.fixture(kind: .text, text: String(repeating: "\n", count: 3_000) + "pay\u{200B}pal")
+            )
+            let leadingNewlinesField = try previewField(in: leadingNewlinesRow)
+            #expect(leadingNewlinesField.attributedStringValue.string == "pay[ZWSP]pal")
+
+            let payloadRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            payloadRow.configureForTest(
+                item: ClipboardItem.fixture(kind: .text, text: "hello " + String(repeating: "\u{200B}", count: 7_000))
+            )
+            let payloadField = try previewField(in: payloadRow)
+            let payloadAttr = payloadField.attributedStringValue
+            #expect(payloadAttr.string == "hello [ZW \u{00D7}7000]...")
+            let payloadChipRange = (payloadAttr.string as NSString).range(of: "[ZW \u{00D7}7000]")
+            #expect(payloadChipRange.location != NSNotFound)
+            let payloadColor = try #require(payloadAttr.attribute(.foregroundColor, at: payloadChipRange.location, effectiveRange: nil) as? NSColor)
+            #expect(Self.resolvedRGBColor(payloadColor, in: payloadField) == Self.resolvedRGBColor(.systemRed, in: payloadField))
+        }
+
+        @Test
+        @MainActor
+        func fileRowAndTileViewRenderHiddenUnicodeTokensAndRestoreTileFont() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let fileRow = HistoryItemRowFileView(frame: Self.rowFrame)
+            let fileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x/invoice\u{202E}fdp.exe"],
+                byteSize: 128
+            )
+            fileRow.configureForTest(item: fileItem)
+            let fileLabels = Self.labels(of: fileRow)
+            let primaryFileLabel = try #require(fileLabels.first { $0.text == "invoice\u{202E}fdp.exe" })
+            #expect(primaryFileLabel.attributedStringValue.string == "invoice[RLO]fdp.exe")
+
+            let tileView = HistoryTileView(frame: NSRect(x: 0, y: 0, width: 180, height: 150))
+            let rloImageItem = ClipboardItem.fixture(
+                kind: .image,
+                title: "\u{202E}gpj.exe",
+                text: nil
+            )
+            tileView.configure(item: rloImageItem, quickPasteIndex: 1)
+            #expect(tileView.captionForTesting.string == "[RLO]gpj.exe")
+
+            let plainImageItem = ClipboardItem.fixture(
+                kind: .image,
+                title: "photo.png",
+                text: nil
+            )
+            tileView.configure(item: plainImageItem, quickPasteIndex: 1)
+            let captionField = try #require(
+                allViewDescendants(in: tileView)
+                    .compactMap { $0 as? NSTextField }
+                    .first { $0.stringValue == "photo.png" }
+            )
+            #expect(captionField.font == HistoryTile.makeCaptionFont())
+            #expect(captionField.textColor == .labelColor)
+        }
+
+        @Test
+        @MainActor
+        func rowTypeIconWarningBadgeAndInactivePanelTooltips() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let lookalikeRow = HistoryItemRowLinkView(frame: Self.rowFrame)
+            lookalikeRow.configureForTest(item: ClipboardItem.fixture(kind: .link, text: "https://pаypal.com"))
+            #expect(lookalikeRow.typeIconBadgesForTesting.warning)
+
+            let zwspRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            zwspRow.configureForTest(item: ClipboardItem.fixture(kind: .text, text: "pay\u{200B}pal"))
+            #expect(!zwspRow.typeIconBadgesForTesting.warning)
+
+            let sensitiveAlertRow = HistoryItemRowTextView(frame: Self.rowFrame)
+            sensitiveAlertRow.configureForTest(
+                item: ClipboardItem.fixture(kind: .text, text: "secret\u{202E}token", sensitivity: .sensitive)
+            )
+            sensitiveAlertRow.layoutSubtreeIfNeeded()
+            let badges = sensitiveAlertRow.typeIconBadgesForTesting
+            #expect(badges.lock)
+            #expect(badges.warning)
+            let frames = sensitiveAlertRow.typeIconBadgeFramesForTesting
+            let lockFrame = try #require(frames.lock)
+            let warningFrame = try #require(frames.warning)
+            #expect(!NSIntersectsRect(lockFrame, warningFrame))
+
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+            defer { TestSupport.tearDownHistoryWindow(historyWindow) }
+            #expect(historyWindow.window.allowsToolTipsWhenApplicationIsInactive)
+        }
+
+        @MainActor
         private static func collectLabels(in root: NSView) -> [HistoryFixedTextColorLabel] {
             var results: [HistoryFixedTextColorLabel] = []
             if let label = root as? HistoryFixedTextColorLabel, !label.isHidden, label.superview != nil {
@@ -3853,7 +4044,7 @@ private final class ToolbarDelegateSpy: HistoryToolbarDelegate {
 }
 
 @MainActor
-private func allViewDescendants(in root: NSView, includeGlassContentView: Bool = true) -> [NSView] {
+func allViewDescendants(in root: NSView, includeGlassContentView: Bool = true) -> [NSView] {
     var visited = Set<ObjectIdentifier>()
     var ordered: [NSView] = []
     func walk(_ view: NSView) {
