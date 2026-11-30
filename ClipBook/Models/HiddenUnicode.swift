@@ -231,26 +231,105 @@ nonisolated enum HiddenUnicode {
         return result
     }
 
-    static func scan(_ text: String, context: HiddenUnicodeContext) -> HiddenUnicodeReport {
-        if isSafeASCIIWithinCap(text) {
-            return .empty
-        }
-
-        var state = ScannerState()
-        state.scan(text)
-        return HiddenUnicodeReport(findings: mergeFindings(state.finish()), lookalikes: [])
+    private enum FastScanClassification {
+        case safeASCIIPlain
+        case safeASCIIWithHostsOrPercent
+        case needsFullScan
     }
 
-    private static func isSafeASCIIWithinCap(_ text: String) -> Bool {
-        let fastResult: Bool? = text.utf8.withContiguousStorageIfAvailable { buffer in
-            let limit = min(buffer.count, maxScanUTF16Units)
-            for i in 0..<limit {
-                let b = buffer[i]
-                if !isSafeASCIIByte(b) {
-                    return false
+    static func scan(_ text: String, context: HiddenUnicodeContext) -> HiddenUnicodeReport {
+        switch fastScanClassification(text) {
+        case .safeASCIIPlain:
+            return .empty
+        case .safeASCIIWithHostsOrPercent:
+            let (findings, lookalikes) = HiddenUnicodeHomoglyphs.scan(
+                text,
+                context: context,
+                phase1Findings: []
+            )
+            return HiddenUnicodeReport(findings: mergeFindings(findings), lookalikes: lookalikes)
+        case .needsFullScan:
+            var state = ScannerState()
+            state.scan(text)
+            let phase1Findings = state.finish()
+            let (findings, lookalikes) = HiddenUnicodeHomoglyphs.scan(
+                text,
+                context: context,
+                phase1Findings: phase1Findings
+            )
+            return HiddenUnicodeReport(findings: mergeFindings(findings), lookalikes: lookalikes)
+        }
+    }
+
+    static func scanScalarsOnly(_ text: String) -> [HiddenUnicodeFinding] {
+        var state = ScannerState()
+        state.scan(text)
+        let findings = state.finish().filter { $0.rule != .spacingWatermark }
+        return mergeFindings(findings)
+    }
+
+    private static func fastScanClassification(_ text: String) -> FastScanClassification {
+        var hasPercent = false
+        var hasSchemeSep = false
+        var hasXN = false
+        var schemeState = 0
+        var xnState = 0
+
+        @inline(__always)
+        func step(_ b: UInt8) -> Bool {
+            if !isSafeASCIIByte(b) {
+                return false
+            }
+            if b == 0x25 {
+                hasPercent = true
+            }
+            if !hasSchemeSep {
+                if b == 0x3A {
+                    schemeState = 1
+                } else if b == 0x2F {
+                    if schemeState == 1 {
+                        schemeState = 2
+                    } else if schemeState == 2 {
+                        hasSchemeSep = true
+                        schemeState = 0
+                    } else {
+                        schemeState = 0
+                    }
+                } else {
+                    schemeState = 0
+                }
+            }
+            if !hasXN {
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b + 0x20) : b
+                switch xnState {
+                case 0:
+                    xnState = (lower == 0x78) ? 1 : 0
+                case 1:
+                    xnState = (lower == 0x6E) ? 2 : ((lower == 0x78) ? 1 : 0)
+                case 2:
+                    xnState = (lower == 0x2D) ? 3 : ((lower == 0x78) ? 1 : 0)
+                case 3:
+                    if lower == 0x2D {
+                        hasXN = true
+                        xnState = 0
+                    } else {
+                        xnState = (lower == 0x78) ? 1 : 0
+                    }
+                default:
+                    xnState = 0
                 }
             }
             return true
+        }
+
+        let fastResult: FastScanClassification? = text.utf8.withContiguousStorageIfAvailable { buffer in
+            let limit = min(buffer.count, maxScanUTF16Units)
+            for i in 0..<limit {
+                if !step(buffer[i]) {
+                    return .needsFullScan
+                }
+            }
+            return (hasXN || (hasSchemeSep && hasPercent)) ? .safeASCIIWithHostsOrPercent : .safeASCIIPlain
         }
         if let fastResult {
             return fastResult
@@ -259,14 +338,14 @@ nonisolated enum HiddenUnicode {
         var count = 0
         for b in text.utf8 {
             if count >= maxScanUTF16Units {
-                return true
+                break
             }
-            if !isSafeASCIIByte(b) {
-                return false
+            if !step(b) {
+                return .needsFullScan
             }
             count += 1
         }
-        return true
+        return (hasXN || (hasSchemeSep && hasPercent)) ? .safeASCIIWithHostsOrPercent : .safeASCIIPlain
     }
 
     @inline(__always)
