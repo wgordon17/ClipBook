@@ -1,5 +1,6 @@
 @testable import ClipBook
 import AppKit
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -2826,6 +2827,128 @@ extension SharedProcessStateTests {
             #expect(!AppCoordinator.autoLoadsLinkPreview(for: percentEncoded, showsPreviews: true))
             #expect(AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: true))
             #expect(!AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: false))
+        }
+    }
+
+    @Suite
+    struct SuspiciousUnicodeAlertTests {
+        @Test
+        @MainActor
+        func capturingSuspiciousUnicodeSetsWarningAndHighlightsIcon() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+        }
+
+        @Test
+        @MainActor
+        func capturingVisibleOnlyZeroWidthDoesNotAlertOrHighlight() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let zeroWidthItem = ClipboardItem.fixture(text: "pay\u{200B}pal")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: zeroWidthItem,
+                updatedItems: []
+            )
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func capturingSuspiciousUnicodeWithWarningDisabledDoesNotAlert() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func historyPanelDidShowSynchronouslyClearsWarning() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+
+            harness.coordinator.historyPanelDidShow.send()
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+        }
+
+        @Test
+        @MainActor
+        func disablingWarningInPreferencesAndSavingClearsWarning() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.coordinator.savePreferences()
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+        }
+
+        @Test
+        @MainActor
+        func statusBarImageNamePrioritizesWarningAndAssetExistsInTestHost() {
+            #expect(AppDelegate.statusBarImageName(isPaused: false, hasWarning: true) == "WarningStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: true, hasWarning: true) == "WarningStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: true, hasWarning: false) == "PausedStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: false, hasWarning: false) == "StatusBarIcon")
+            #expect(NSImage(named: "WarningStatusBarIcon") != nil)
         }
     }
 }

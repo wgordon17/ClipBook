@@ -136,6 +136,11 @@ final class AppCoordinator: ObservableObject {
         self?.updateTrialNotice()
       }
       .store(in: &cancellables)
+    historyPanelDidShow
+      .sink { [weak self] in
+        self?.model.hasSuspiciousUnicodeWarning = false
+      }
+      .store(in: &cancellables)
   }
   
   func loadAndReconcilePreferences() {
@@ -309,6 +314,7 @@ final class AppCoordinator: ObservableObject {
     let current = historyStore.lockState
     if current != .unlocked {
       HiddenUnicodeCache.removeAll()
+      model.hasSuspiciousUnicodeWarning = false
     }
     if model.storeLockState != current {
       model.storeLockState = current
@@ -848,6 +854,9 @@ final class AppCoordinator: ObservableObject {
 
     preferencesStore.save(current)
     preferencesStore.saveForkPreferences(model.forkPreferences)
+    if !model.forkPreferences.warnsAboutSuspiciousUnicode {
+      model.hasSuspiciousUnicodeWarning = false
+    }
     if changes.appearance {
       applyAppearance()
     }
@@ -4070,7 +4079,20 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       deleteExpiredItems()
     }
     resetPasteNextPointer()
-    playSound(.copy)
+    let isSuspicious = model.forkPreferences.warnsAboutSuspiciousUnicode
+      && HiddenUnicodeCache.report(
+        for: item,
+        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+      ).hasAlert
+    if isSuspicious {
+      soundService.playSystemSound(named: model.forkPreferences.suspiciousUnicodeAlertSound)
+      highlightMenuBarIcon?()
+      if historyWindow?.isVisible != true {
+        model.hasSuspiciousUnicodeWarning = true
+      }
+    } else {
+      playSound(.copy)
+    }
     capturedClipboardItems.send(item)
   }
 
