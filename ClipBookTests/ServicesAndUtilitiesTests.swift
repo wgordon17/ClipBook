@@ -85,6 +85,48 @@ enum ServicesAndUtilitiesTests {
     }
 
     @Suite
+    struct AccessibilityPermissionTests {
+        @Test
+        func openSettingsPromptsBeforeOpeningAccessibilityPane() {
+            var events: [String] = []
+            var openedURL: URL?
+
+            AccessibilityPermission.openSettings(
+                promptForAccess: {
+                    events.append("prompt")
+                    return false
+                },
+                openURL: { url in
+                    events.append("open")
+                    openedURL = url
+                    return true
+                }
+            )
+
+            #expect(events == ["prompt", "open"])
+            #expect(openedURL == AccessibilityPermission.settingsURL)
+        }
+
+        @Test
+        func openSettingsOpensAccessibilityPaneEvenWhenAlreadyTrusted() {
+            var events: [String] = []
+
+            AccessibilityPermission.openSettings(
+                promptForAccess: {
+                    events.append("prompt")
+                    return true
+                },
+                openURL: { url in
+                    events.append("open:\(url.absoluteString)")
+                    return true
+                }
+            )
+
+            #expect(events == ["prompt", "open:\(AccessibilityPermission.settingsURL.absoluteString)"])
+        }
+    }
+
+    @Suite
     struct PreviewCachesSVGRendererAndLicensingTests {
         @Test(.timeLimit(.minutes(1)))
         func previewCacheReportsTheDisplaySizeOfAnImageFileAndRemovesItsDirectory() async throws {

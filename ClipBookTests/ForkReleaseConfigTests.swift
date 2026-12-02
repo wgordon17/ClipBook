@@ -114,6 +114,26 @@ import Testing
         #expect(expandedDefaultsDomain == "com.ikryanov.clipbook.v2.debug.fork.sparkle")
     }
 
+    @Test func debugBuildUsesDistinctDisplayNameWhileReleaseKeepsClipBook() throws {
+        #expect(Bundle.main.bundleIdentifier == "com.ikryanov.clipbook.v2.debug")
+        #expect(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String == "ClipBook Debug")
+
+        let pbxprojURL = Self.repoRootURL.appendingPathComponent("ClipBook.xcodeproj/project.pbxproj")
+        let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
+
+        let debugStart = try #require(pbxproj.range(of: "E77DF53C2FBE007200FAC6DD /* Debug */ = {"))
+        let releaseStart = try #require(pbxproj.range(of: "E77DF53D2FBE007200FAC6DD /* Release */ = {"))
+        let testHostStart = try #require(pbxproj.range(of: "E77DF5482FBE300100FAC6DD /* Debug */ = {"))
+
+        let debugSection = pbxproj[debugStart.lowerBound..<releaseStart.lowerBound]
+        let releaseSection = pbxproj[releaseStart.lowerBound..<testHostStart.lowerBound]
+
+        #expect(debugSection.contains("INFOPLIST_KEY_CFBundleDisplayName = \"ClipBook Debug\";"))
+        #expect(debugSection.contains("PRODUCT_BUNDLE_IDENTIFIER = com.ikryanov.clipbook.v2.debug;"))
+        #expect(releaseSection.contains("INFOPLIST_KEY_CFBundleDisplayName = ClipBook;"))
+        #expect(releaseSection.contains("PRODUCT_BUNDLE_IDENTIFIER = com.ikryanov.clipbook.v2;"))
+    }
+
     @Test func publicCodeSigningCertificateParsesWithForkCommonName() throws {
         let certURL = Self.repoRootURL.appendingPathComponent("scripts/ClipBookForkCodeSigning.crt")
         let pem = try String(contentsOf: certURL, encoding: .utf8)
