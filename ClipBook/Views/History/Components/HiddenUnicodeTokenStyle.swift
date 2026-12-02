@@ -94,6 +94,7 @@ enum HiddenUnicodeTokenStyle {
     font: NSFont,
     color: NSColor,
     lineBreakMode: NSLineBreakMode,
+    alignment: NSTextAlignment = .natural,
     appearance: NSAppearance? = nil,
     cachesResult: Bool = true,
     tokenTooltip: ((HiddenUnicodeDisplay.Token) -> String)? = nil,
@@ -107,6 +108,7 @@ enum HiddenUnicodeTokenStyle {
 
     let paragraphStyle = NSMutableParagraphStyle()
     paragraphStyle.lineBreakMode = lineBreakMode
+    paragraphStyle.alignment = alignment
     let resolvedForeground = resolvedColor(color, in: appearance)
 
     let attributedString = NSMutableAttributedString(

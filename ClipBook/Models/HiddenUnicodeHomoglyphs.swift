@@ -275,6 +275,7 @@ nonisolated enum HiddenUnicodeHosts {
                             var urlEnd = authStart
                             var urlEndUTF16 = authStartUTF16
                             var parenDepth = 0
+                            var bracketDepth = 0
 
                             var scanIdx = authStart
                             var scanUTF16 = authStartUTF16
@@ -284,18 +285,23 @@ nonisolated enum HiddenUnicodeHosts {
                                     break
                                 }
 
-                                if !reachedAuthEnd {
-                                    if isAuthorityTerminator(scalars[scanIdx]) {
+                                if isURLTerminator(scalars[scanIdx], parenDepth: &parenDepth, bracketDepth: &bracketDepth) {
+                                    urlEnd = scanIdx
+                                    urlEndUTF16 = scanUTF16
+                                    if !reachedAuthEnd {
                                         authEnd = scanIdx
                                         authEndUTF16 = scanUTF16
                                         reachedAuthEnd = true
                                     }
+                                    break
                                 }
 
-                                if isURLTerminator(scalars[scanIdx], parenDepth: &parenDepth) {
-                                    urlEnd = scanIdx
-                                    urlEndUTF16 = scanUTF16
-                                    break
+                                if !reachedAuthEnd {
+                                    if isHardAuthorityTerminator(scalars[scanIdx]) {
+                                        authEnd = scanIdx
+                                        authEndUTF16 = scanUTF16
+                                        reachedAuthEnd = true
+                                    }
                                 }
 
                                 scanUTF16 += svLen
@@ -401,11 +407,6 @@ nonisolated enum HiddenUnicodeHosts {
         endUTF16: Int,
         candidates: inout [HostCandidate]
     ) {
-        // `[` right after `://` starts an IPv6 literal -> no candidate
-        if scalars[start].value == 0x5B { // '['
-            return
-        }
-
         // Zero-allocation scan for the last `@`
         var lastAtIndex: String.UnicodeScalarView.Index?
         var lastAtUTF16 = startUTF16
@@ -426,33 +427,45 @@ nonisolated enum HiddenUnicodeHosts {
         if let atIdx = lastAtIndex {
             let afterAt = scalars.index(after: atIdx)
             let afterAtUTF16 = lastAtUTF16 + 1
-            // `[` right after `@` starts an IPv6 literal -> no candidate
-            if afterAt < end, scalars[afterAt].value == 0x5B {
-                return
-            }
             hostStart = afterAt
             hostStartUTF16 = afterAtUTF16
 
-            // Process userinfo pieces split on `:`
+            // Process userinfo pieces split on `:` (bounded to first 8 + last 8 pieces)
             var pieceStart = start
             var pieceStartUTF16 = startUTF16
             var uIdx = start
             var uUTF16 = startUTF16
+            var userinfoPieceCount = 0
+            var trailingUserinfoPieces: [(
+                start: String.UnicodeScalarView.Index,
+                end: String.UnicodeScalarView.Index,
+                startUTF16: Int,
+                endUTF16: Int
+            )] = []
+
             while uIdx <= atIdx {
                 let isEnd = (uIdx == atIdx)
                 let v = isEnd ? 0x3A : scalars[uIdx].value
                 if v == 0x3A { // ':'
                     if pieceStart < uIdx {
-                        if let userinfoCandidate = makeSchemePieceCandidate(
-                            scalars: scalars,
-                            start: pieceStart,
-                            end: uIdx,
-                            startUTF16: pieceStartUTF16,
-                            endUTF16: uUTF16,
-                            isUserinfo: true
-                        ) {
-                            candidates.append(userinfoCandidate)
+                        if userinfoPieceCount < 8 {
+                            if let userinfoCandidate = makeSchemePieceCandidate(
+                                scalars: scalars,
+                                start: pieceStart,
+                                end: uIdx,
+                                startUTF16: pieceStartUTF16,
+                                endUTF16: uUTF16,
+                                isUserinfo: true
+                            ) {
+                                candidates.append(userinfoCandidate)
+                            }
+                        } else {
+                            if trailingUserinfoPieces.count == 8 {
+                                trailingUserinfoPieces.removeFirst()
+                            }
+                            trailingUserinfoPieces.append((pieceStart, uIdx, pieceStartUTF16, uUTF16))
                         }
+                        userinfoPieceCount += 1
                     }
                     if !isEnd {
                         pieceStartUTF16 = uUTF16 + 1
@@ -463,6 +476,19 @@ nonisolated enum HiddenUnicodeHosts {
                 uUTF16 += scalars[uIdx].utf16.count
                 uIdx = scalars.index(after: uIdx)
             }
+
+            for piece in trailingUserinfoPieces {
+                if let userinfoCandidate = makeSchemePieceCandidate(
+                    scalars: scalars,
+                    start: piece.start,
+                    end: piece.end,
+                    startUTF16: piece.startUTF16,
+                    endUTF16: piece.endUTF16,
+                    isUserinfo: true
+                ) {
+                    candidates.append(userinfoCandidate)
+                }
+            }
         } else {
             hostStart = start
             hostStartUTF16 = startUTF16
@@ -472,11 +498,28 @@ nonisolated enum HiddenUnicodeHosts {
             return
         }
 
+        // `[` right after `@` or `://` starts an IPv6 literal -> no host candidate
+        if scalars[hostStart].value == 0x5B {
+            return
+        }
+
+        // Truncate hostPort at non-host authority delimiters (`!`, `(`, `)`, `^`, `[`, `]`)
+        var hostPortEnd = hostStart
+        var hostPortEndUTF16 = hostStartUTF16
+        while hostPortEnd < end {
+            let v = scalars[hostPortEnd].value
+            if v == 0x21 || v == 0x28 || v == 0x29 || v == 0x5E || v == 0x5B || v == 0x5D {
+                break
+            }
+            hostPortEndUTF16 += scalars[hostPortEnd].utf16.count
+            hostPortEnd = scalars.index(after: hostPortEnd)
+        }
+
         // Strip `:port` from host (zero-allocation backward scan)
-        var hostEnd = end
-        var hostEndUTF16 = endUTF16
-        var backIdx = end
-        var backUTF16 = endUTF16
+        var hostEnd = hostPortEnd
+        var hostEndUTF16 = hostPortEndUTF16
+        var backIdx = hostPortEnd
+        var backUTF16 = hostPortEndUTF16
         while backIdx > hostStart {
             let prev = scalars.index(before: backIdx)
             let pv = scalars[prev].value
@@ -1321,11 +1364,11 @@ nonisolated enum HiddenUnicodeHosts {
     }
 
     @inline(__always)
-    private static func isAuthorityTerminator(_ s: UnicodeScalar) -> Bool {
+    private static func isHardAuthorityTerminator(_ s: UnicodeScalar) -> Bool {
         if s.properties.isWhitespace { return true }
         switch s.value {
         case 0x2F, 0x3F, 0x23, 0x5C, 0x3C, 0x3E, 0x22, 0x27,
-             0x28, 0x29, 0x5D, 0x7B, 0x7D, 0x7C, 0x5E, 0x2C, 0x3B, 0x21:
+             0x60, 0x7B, 0x7D, 0x7C, 0x2C, 0x3B:
             return true
         default:
             return false
@@ -1333,10 +1376,14 @@ nonisolated enum HiddenUnicodeHosts {
     }
 
     @inline(__always)
-    private static func isURLTerminator(_ s: UnicodeScalar, parenDepth: inout Int) -> Bool {
+    private static func isURLTerminator(
+        _ s: UnicodeScalar,
+        parenDepth: inout Int,
+        bracketDepth: inout Int
+    ) -> Bool {
         if s.properties.isWhitespace { return true }
         switch s.value {
-        case 0x22, 0x27, 0x60, 0x3C, 0x3E, 0x5B, 0x5D, 0x7B, 0x7D, 0x7C, 0x3B, 0x2C:
+        case 0x22, 0x27, 0x60, 0x3C, 0x3E, 0x7B, 0x7D, 0x7C, 0x3B, 0x2C:
             return true
         case 0x28: // '('
             parenDepth += 1
@@ -1344,6 +1391,15 @@ nonisolated enum HiddenUnicodeHosts {
         case 0x29: // ')'
             if parenDepth > 0 {
                 parenDepth -= 1
+                return false
+            }
+            return true
+        case 0x5B: // '['
+            bracketDepth += 1
+            return false
+        case 0x5D: // ']'
+            if bracketDepth > 0 {
+                bracketDepth -= 1
                 return false
             }
             return true
@@ -1382,11 +1438,6 @@ nonisolated enum HiddenUnicodeHosts {
         let s0 = (scalars[0] >= 0x41 && scalars[0] <= 0x5A) ? scalars[0] + 0x20 : scalars[0]
         let s1 = (scalars[1] >= 0x41 && scalars[1] <= 0x5A) ? scalars[1] + 0x20 : scalars[1]
         return s0 == 0x78 && s1 == 0x6E && scalars[2] == 0x2D && scalars[3] == 0x2D
-    }
-
-    @inline(__always)
-    fileprivate static func isControlV3(_ v: UInt32) -> Bool {
-        (v <= 0x08) || v == 0x0B || v == 0x0C || (v >= 0x0E && v <= 0x1F) || v == 0x7F || (v >= 0x80 && v <= 0x9F)
     }
 }
 
@@ -1492,6 +1543,13 @@ nonisolated enum HiddenUnicodeHomoglyphs {
             findings: &findings,
             lookalikes: &lookalikes
         )
+
+        lookalikes.sort { lhs, rhs in
+            if lhs.range.location != rhs.range.location {
+                return lhs.range.location < rhs.range.location
+            }
+            return lhs.range.length < rhs.range.length
+        }
 
         return (findings, lookalikes)
     }

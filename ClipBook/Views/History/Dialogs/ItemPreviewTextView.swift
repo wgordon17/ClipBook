@@ -42,7 +42,8 @@ extension NSAttributedString.Key {
 @MainActor
 enum HiddenUnicodeAttributes {
   static func materializingWritingDirectionControls(
-    in attributedText: NSAttributedString
+    in attributedText: NSAttributedString,
+    sourceText: String? = nil
   ) -> NSAttributedString {
     let length = attributedText.length
     guard length > 0 else {
@@ -61,8 +62,47 @@ enum HiddenUnicodeAttributes {
       return attributedText
     }
 
+    let unclosedDepthByLine: [Int]?
+    if let sourceText {
+      var depths: [Int] = []
+      var unclosedDepth = 0
+      let scalars = sourceText.unicodeScalars
+      var idx = scalars.startIndex
+      while idx < scalars.endIndex {
+        let v = scalars[idx].value
+        switch v {
+        case 0x202A, 0x202B, 0x202D, 0x202E:
+          unclosedDepth += 1
+        case 0x202C:
+          if unclosedDepth > 0 {
+            unclosedDepth -= 1
+          }
+        case 0x0D:
+          depths.append(unclosedDepth)
+          unclosedDepth = 0
+          let next = scalars.index(after: idx)
+          if next < scalars.endIndex, scalars[next].value == 0x0A {
+            idx = next
+          }
+        case 0x0A, 0x2028, 0x2029:
+          depths.append(unclosedDepth)
+          unclosedDepth = 0
+        default:
+          break
+        }
+        idx = scalars.index(after: idx)
+      }
+      depths.append(unclosedDepth)
+      unclosedDepthByLine = depths
+    } else {
+      unclosedDepthByLine = nil
+    }
+
     let result = NSMutableAttributedString()
+    let nsString = attributedText.string as NSString
+    var lineIndex = 0
     var currentStack: [Int] = []
+    var lastControlAttrs: [NSAttributedString.Key: Any] = [:]
 
     result.beginEditing()
     attributedText.enumerateAttribute(.writingDirection, in: fullRange, options: []) { value, range, _ in
@@ -75,8 +115,21 @@ enum HiddenUnicodeAttributes {
 
       var controlAttrs = attributedText.attributes(at: range.location, effectiveRange: nil)
       controlAttrs.removeValue(forKey: .writingDirection)
+      lastControlAttrs = controlAttrs
 
-      let popCount = currentStack.count - commonPrefix
+      let startsWithLineBreak: Bool = {
+        guard range.location < nsString.length else { return false }
+        let ch = nsString.character(at: range.location)
+        return ch == 0x0A || ch == 0x0D || ch == 0x2028 || ch == 0x2029
+      }()
+
+      let popCount: Int
+      if nextStack.isEmpty, !currentStack.isEmpty, startsWithLineBreak, let unclosedDepthByLine {
+        let unclosed = lineIndex < unclosedDepthByLine.count ? unclosedDepthByLine[lineIndex] : 0
+        popCount = max(0, currentStack.count - unclosed)
+      } else {
+        popCount = currentStack.count - commonPrefix
+      }
       if popCount > 0 {
         let pdfs = String(repeating: "\u{202C}", count: popCount)
         result.append(NSAttributedString(string: pdfs, attributes: controlAttrs))
@@ -99,7 +152,32 @@ enum HiddenUnicodeAttributes {
       substring.removeAttribute(.writingDirection, range: NSRange(location: 0, length: substring.length))
       result.append(substring)
 
+      var utf16Pos = range.location
+      let rangeEnd = NSMaxRange(range)
+      while utf16Pos < rangeEnd {
+        let ch = nsString.character(at: utf16Pos)
+        if ch == 0x0D {
+          lineIndex += 1
+          if utf16Pos + 1 < rangeEnd, nsString.character(at: utf16Pos + 1) == 0x0A {
+            utf16Pos += 2
+            continue
+          }
+        } else if ch == 0x0A || ch == 0x2028 || ch == 0x2029 {
+          lineIndex += 1
+        }
+        utf16Pos += 1
+      }
+
       currentStack = nextStack
+    }
+
+    if !currentStack.isEmpty, let unclosedDepthByLine {
+      let unclosed = lineIndex < unclosedDepthByLine.count ? unclosedDepthByLine[lineIndex] : 0
+      let closeCount = max(0, currentStack.count - unclosed)
+      if closeCount > 0 {
+        let pdfs = String(repeating: "\u{202C}", count: closeCount)
+        result.append(NSAttributedString(string: pdfs, attributes: lastControlAttrs))
+      }
     }
     result.endEditing()
 

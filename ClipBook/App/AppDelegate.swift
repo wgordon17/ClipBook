@@ -262,16 +262,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   var statusItemPresentation: (label: String, isPausedIcon: Bool) {
-    Self.statusItemPresentation(isPaused: model.isPaused, storeLockState: model.storeLockState)
+    Self.statusItemPresentation(
+      isPaused: model.isPaused,
+      storeLockState: model.storeLockState,
+      hasSuspiciousUnicodeWarning: model.hasSuspiciousUnicodeWarning
+    )
   }
 
   static func statusItemPresentation(
     isPaused: Bool,
-    storeLockState: StoreLockState
+    storeLockState: StoreLockState,
+    hasSuspiciousUnicodeWarning: Bool = false
   ) -> (label: String, isPausedIcon: Bool) {
-    let label = storeLockState != .unlocked
-      ? "ClipBook — \(PersistenceErrorLocalization.statusTitle(for: storeLockState))"
-      : "ClipBook"
+    let label: String
+    if storeLockState != .unlocked {
+      label = "ClipBook — \(PersistenceErrorLocalization.statusTitle(for: storeLockState))"
+    } else if hasSuspiciousUnicodeWarning {
+      label = L10n.string("ClipBook – a recent copy contains suspicious hidden characters")
+    } else {
+      label = "ClipBook"
+    }
     return (label: label, isPausedIcon: isPaused || storeLockState != .unlocked)
   }
 
@@ -290,9 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let presentation = statusItemPresentation
     let hasWarning = model.storeLockState == .unlocked && model.hasSuspiciousUnicodeWarning
-    let label = hasWarning
-      ? L10n.string("ClipBook – a recent copy contains suspicious hidden characters")
-      : presentation.label
+    let label = presentation.label
     item.button?.image = Self.statusBarImage(isPaused: presentation.isPausedIcon, hasWarning: hasWarning)
     item.button?.imagePosition = .imageOnly
     item.button?.toolTip = label

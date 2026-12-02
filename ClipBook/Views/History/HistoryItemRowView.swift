@@ -1230,6 +1230,8 @@ class HistoryItemRowView: NSTableCellView {
   private var showsRevealedSensitiveContent = false
   /// True when the row's hidden-Unicode report and rendered previews may be cached.
   private var cachesUnicodeReport = true
+  /// True when the configured item has any alert-severity hidden-Unicode finding.
+  private(set) var hasHiddenUnicodeAlert = false
   /// True while the row shows the item on one short line: the type box, smaller, and the
   /// item's name or the first line of its content, with no details or preview next to it.
   private(set) var isCompact = false
@@ -1350,10 +1352,11 @@ class HistoryItemRowView: NSTableCellView {
     configureAccessoryControls(item: item, quickPasteIndex: quickPasteIndex, isMasked: isMasked)
     typeIconView.configure(kind: item.kind, systemImageName: typeIconSystemImageName(for: item))
     typeIconView.showsLockBadge = isMasked
-    typeIconView.showsWarningBadge = HiddenUnicodeCache.report(
+    hasHiddenUnicodeAlert = HiddenUnicodeCache.report(
       for: item,
       cachesResult: cachesUnicodeReport
     ).hasAlert
+    typeIconView.showsWarningBadge = hasHiddenUnicodeAlert
     configureContent(item: item, quickPasteIndex: quickPasteIndex)
     applyPendingLines()
     applyPendingTrailingView()

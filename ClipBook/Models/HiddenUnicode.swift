@@ -545,12 +545,23 @@ nonisolated enum HiddenUnicode {
             return true
         }
 
+        @inline(__always)
+        func isASCIIWhitespace(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+        }
+
         let fastResult: FastScanClassification? = text.utf8.withContiguousStorageIfAvailable { buffer in
-            let limit = min(buffer.count, maxScanUTF16Units)
-            for i in 0..<limit {
+            var i = 0
+            let leadingLimit = min(buffer.count, maxScanUTF16Units)
+            while i < leadingLimit, isASCIIWhitespace(buffer[i]) {
+                i += 1
+            }
+            let postLimit = min(buffer.count, i + maxScanUTF16Units)
+            while i < postLimit {
                 if !step(buffer[i]) {
                     return .needsFullScan
                 }
+                i += 1
             }
             return (hasXN || (hasSchemeSep && hasPercent)) ? .safeASCIIWithHostsOrPercent : .safeASCIIPlain
         }
@@ -558,15 +569,24 @@ nonisolated enum HiddenUnicode {
             return fastResult
         }
 
-        var count = 0
+        var inLeadingWS = true
+        var leadingCount = 0
+        var postCount = 0
         for b in text.utf8 {
-            if count >= maxScanUTF16Units {
+            if inLeadingWS {
+                if leadingCount < maxScanUTF16Units && isASCIIWhitespace(b) {
+                    leadingCount += 1
+                    continue
+                }
+                inLeadingWS = false
+            }
+            if postCount >= maxScanUTF16Units {
                 break
             }
             if !step(b) {
                 return .needsFullScan
             }
-            count += 1
+            postCount += 1
         }
         return (hasXN || (hasSchemeSep && hasPercent)) ? .safeASCIIWithHostsOrPercent : .safeASCIIPlain
     }
@@ -582,8 +602,7 @@ nonisolated enum HiddenUnicode {
 private nonisolated extension HiddenUnicode {
     struct ScalarEntry {
         let value: UInt32
-        let utf16Offset: Int
-        let utf16Length: Int
+        let utf16Offset: Int32
     }
 
     enum CandidateKind {
@@ -653,7 +672,26 @@ private nonisolated extension HiddenUnicode {
             var index = scalars.startIndex
             var utf16Offset = 0
 
-            while index < scalars.endIndex, utf16Offset < HiddenUnicode.maxScanUTF16Units {
+            var skippedLeadingUTF16 = 0
+            while index < scalars.endIndex, skippedLeadingUTF16 < HiddenUnicode.maxScanUTF16Units {
+                let s = scalars[index]
+                let v = s.value
+                guard v <= 0x3000,
+                      s.properties.isWhitespace,
+                      v != 0x0B, v != 0x0C, v != 0x85 else {
+                    break
+                }
+                let len = s.utf16.count
+                if skippedLeadingUTF16 + len > HiddenUnicode.maxScanUTF16Units {
+                    break
+                }
+                skippedLeadingUTF16 += len
+                utf16Offset += len
+                index = scalars.index(after: index)
+            }
+
+            let scanEndUTF16 = utf16Offset + HiddenUnicode.maxScanUTF16Units
+            while index < scalars.endIndex, utf16Offset < scanEndUTF16 {
                 let s = scalars[index]
                 let v = s.value
                 let len = s.utf16.count
@@ -693,14 +731,14 @@ private nonisolated extension HiddenUnicode {
                 if v == 0x1F3F4, let flagEnd = matchValidFlagSequence(scalars: scalars, startIndex: index, currentUTF16: utf16Offset) {
                     // Process U+1F3F4 itself for line state (not a letter/mark)
                     handleNonLetterNonMarkForV2(value: v, utf16Offset: utf16Offset, nextValue: nextScalar?.value)
-                    lineScalars.append(ScalarEntry(value: v, utf16Offset: utf16Offset, utf16Length: len))
+                    lineScalars.append(ScalarEntry(value: v, utf16Offset: Int32(utf16Offset)))
                     // Consume the flag tag scalars as exempt
                     var flagCursor = nextIndex
                     var flagUTF16 = utf16Offset + len
-                    while flagCursor < flagEnd.endIndex, flagUTF16 < HiddenUnicode.maxScanUTF16Units {
+                    while flagCursor < flagEnd.endIndex, flagUTF16 < scanEndUTF16 {
                         let fs = scalars[flagCursor]
                         let flen = fs.utf16.count
-                        lineScalars.append(ScalarEntry(value: fs.value, utf16Offset: flagUTF16, utf16Length: flen))
+                        lineScalars.append(ScalarEntry(value: fs.value, utf16Offset: Int32(flagUTF16)))
                         flagUTF16 += flen
                         flagCursor = scalars.index(after: flagCursor)
                     }
@@ -710,7 +748,7 @@ private nonisolated extension HiddenUnicode {
                 }
 
                 let scalarIdxInLine = lineScalars.count
-                lineScalars.append(ScalarEntry(value: v, utf16Offset: utf16Offset, utf16Length: len))
+                lineScalars.append(ScalarEntry(value: v, utf16Offset: Int32(utf16Offset)))
 
                 // Per-line script / letter / mark tracking
                 let isLetter = UnicodeData.isLetter(v)
@@ -730,9 +768,11 @@ private nonisolated extension HiddenUnicode {
                 if v >= 0x0590 {
                     if let script = UnicodeData.script(of: v) {
                         if !UnicodeData.isDefaultIgnorable(v), UnicodeData.rtlScripts.contains(script) {
-                            lineHasRTLLetter = true
+                            if isLetter {
+                                lineHasRTLLetter = true
+                            }
                             lineHasRTLCharacter = true
-                        } else if script == .hangul, !isHangulFiller(v) {
+                        } else if script == .hangul, isLetter, !isHangulFiller(v) {
                             lineHasHangulLetter = true
                         }
                     }
@@ -780,7 +820,7 @@ private nonisolated extension HiddenUnicode {
                         pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .variationSelector(v)))
                     }
                 } else if HiddenUnicode.isV1InvisibleScalar(s) {
-                    if !isExemptOtherV1(v, lineIndex: scalarIdxInLine, nextValue: nextScalar?.value) {
+                    if !isExemptOtherV1(v, lineIndex: scalarIdxInLine, scalars: scalars, nextIndex: nextIndex, nextValue: nextScalar?.value) {
                         if v == 0x2800 {
                             pendingV1Items.append(PendingItemV1(
                                 range: range,
@@ -873,34 +913,51 @@ private nonisolated extension HiddenUnicode {
             return false
         }
 
-        private func isExemptOtherV1(_ v: UInt32, lineIndex: Int, nextValue: UInt32?) -> Bool {
+        private func isExemptOtherV1(
+            _ v: UInt32,
+            lineIndex: Int,
+            scalars: String.UnicodeScalarView,
+            nextIndex: String.UnicodeScalarView.Index,
+            nextValue: UInt32?
+        ) -> Bool {
             if v == 0xFEFF {
                 return false
             }
 
             // ZWNJ (0x200C) / ZWJ (0x200D)
             if v == 0x200C || v == 0x200D {
-                if let nextValue, UnicodeData.isLetter(nextValue),
-                   let nextScript = UnicodeData.script(of: nextValue),
-                   UnicodeData.arabicScripts.contains(nextScript) || UnicodeData.brahmicScripts.contains(nextScript) {
-                    // Walk back skipping only Inherited non-default-ignorable marks
-                    var j = lineIndex - 1
-                    while j >= 0 {
-                        let pv = lineScalars[j].value
-                        if !UnicodeData.isDefaultIgnorable(pv),
-                           UnicodeData.isMark(pv),
-                           UnicodeData.script(of: pv) == .inherited {
-                            j -= 1
-                            continue
-                        }
-                        break
+                @inline(__always)
+                func isSkippableContextualMark(_ sv: UInt32) -> Bool {
+                    guard !UnicodeData.isDefaultIgnorable(sv),
+                          UnicodeData.isMark(sv),
+                          let script = UnicodeData.script(of: sv) else {
+                        return false
                     }
-                    if j >= 0 {
-                        let pv = lineScalars[j].value
-                        if UnicodeData.isLetter(pv),
-                           let prevScript = UnicodeData.script(of: pv),
-                           UnicodeData.arabicScripts.contains(prevScript) || UnicodeData.brahmicScripts.contains(prevScript) {
-                            return true
+                    return script == .inherited || UnicodeData.brahmicScripts.contains(script)
+                }
+
+                // Walk forward skipping Inherited or Brahmic non-default-ignorable marks (e.g. Virama)
+                var fwdIdx = nextIndex
+                while fwdIdx < scalars.endIndex, isSkippableContextualMark(scalars[fwdIdx].value) {
+                    fwdIdx = scalars.index(after: fwdIdx)
+                }
+                if fwdIdx < scalars.endIndex {
+                    let nv = scalars[fwdIdx].value
+                    if UnicodeData.isLetter(nv),
+                       let nextScript = UnicodeData.script(of: nv),
+                       UnicodeData.arabicScripts.contains(nextScript) || UnicodeData.brahmicScripts.contains(nextScript) {
+                        // Walk back skipping Inherited or Brahmic non-default-ignorable marks
+                        var j = lineIndex - 1
+                        while j >= 0, isSkippableContextualMark(lineScalars[j].value) {
+                            j -= 1
+                        }
+                        if j >= 0 {
+                            let pv = lineScalars[j].value
+                            if UnicodeData.isLetter(pv),
+                               let prevScript = UnicodeData.script(of: pv),
+                               UnicodeData.arabicScripts.contains(prevScript) || UnicodeData.brahmicScripts.contains(prevScript) {
+                                return true
+                            }
                         }
                     }
                 }
@@ -1082,11 +1139,11 @@ private nonisolated extension HiddenUnicode {
 
             // 2. Compute code-like & quote spans only when needed
             var isCodeLike = false
-            var quoteSpanForScalarIndex: [Int?] = []
+            var quoteSpans: [(start: Int, end: Int)] = []
             if !balancedPairs.isEmpty || lineHasHangulFiller {
                 isCodeLike = computeIsCodeLike()
                 if !isCodeLike && !balancedPairs.isEmpty && lineHasRTLCharacter {
-                    quoteSpanForScalarIndex = computeQuoteSpans()
+                    quoteSpans = computeQuoteSpans()
                 }
             }
 
@@ -1094,8 +1151,8 @@ private nonisolated extension HiddenUnicode {
             for pair in balancedPairs {
                 let openerIdx = lineCandidates[pair.openerCandidateIndex].scalarIndex
                 let closerIdx = lineCandidates[pair.closerCandidateIndex].scalarIndex
-                let hasCrossQuoteImbalance = !quoteSpanForScalarIndex.isEmpty
-                    && quoteSpanForScalarIndex[openerIdx] != quoteSpanForScalarIndex[closerIdx]
+                let hasCrossQuoteImbalance = !quoteSpans.isEmpty
+                    && quoteSpanID(for: openerIdx, in: quoteSpans) != quoteSpanID(for: closerIdx, in: quoteSpans)
 
                 let rule: HiddenUnicodeRule?
                 if !lineHasRTLLetter {
@@ -1217,53 +1274,61 @@ private nonisolated extension HiddenUnicode {
             }
         }
 
-        private func computeIsCodeLike() -> Bool {
-            // Strip V1 invisible scalars (except Hangul fillers, so e.g. "닉네임: \u{3164}" doesn't end with ':')
-            var stripped: [UInt32] = []
-            stripped.reserveCapacity(lineScalars.count)
-            for entry in lineScalars {
-                if !isHangulFiller(entry.value),
-                   let scalar = UnicodeScalar(entry.value),
-                   HiddenUnicode.isV1InvisibleScalar(scalar) {
-                    continue
-                }
-                stripped.append(entry.value)
-            }
+        @inline(__always)
+        private func isStrippedCodeLikeScalar(_ v: UInt32) -> Bool {
+            !isHangulFiller(v) && (UnicodeScalar(v).map(HiddenUnicode.isV1InvisibleScalar) ?? false)
+        }
 
-            // Mask scheme-form URL spans: [A-Za-z][A-Za-z0-9+.-]*://...
-            var masked = stripped
-            var i = 0
-            while i < masked.count {
-                if isASCIILetter(masked[i]) {
-                    var j = i + 1
-                    while j < masked.count, isSchemeChar(masked[j]) {
-                        j += 1
+        @inline(__always)
+        private func nextStrippedIndex(from start: Int) -> Int {
+            var k = start
+            while k < lineScalars.count, isStrippedCodeLikeScalar(lineScalars[k].value) {
+                k += 1
+            }
+            return k
+        }
+
+        private func computeIsCodeLike() -> Bool {
+            var prevStripped: UInt32?
+            var lastNonWS: UInt32?
+            var hashWasAtStartOrAfterWS = false
+
+            var i = nextStrippedIndex(from: 0)
+            while i < lineScalars.count {
+                let v = lineScalars[i].value
+
+                if isASCIILetter(v) {
+                    var j = nextStrippedIndex(from: i + 1)
+                    var lastSchemeScalar = v
+                    while j < lineScalars.count, isSchemeChar(lineScalars[j].value) {
+                        lastSchemeScalar = lineScalars[j].value
+                        j = nextStrippedIndex(from: j + 1)
                     }
-                    if j + 2 < masked.count,
-                       masked[j] == 0x3A,     // ':'
-                       masked[j + 1] == 0x2F, // '/'
-                       masked[j + 2] == 0x2F  // '/'
+                    let j1 = j < lineScalars.count ? nextStrippedIndex(from: j + 1) : lineScalars.count
+                    let j2 = j1 < lineScalars.count ? nextStrippedIndex(from: j1 + 1) : lineScalars.count
+                    if j2 < lineScalars.count,
+                       lineScalars[j].value == 0x3A,     // ':'
+                       lineScalars[j1].value == 0x2F,    // '/'
+                       lineScalars[j2].value == 0x2F     // '/'
                     {
-                        var k = j + 3
-                        while k < masked.count, !isURLClosingOrWhitespace(masked[k]) {
-                            k += 1
+                        var k = nextStrippedIndex(from: j2 + 1)
+                        while k < lineScalars.count, !isURLClosingOrWhitespace(lineScalars[k].value) {
+                            k = nextStrippedIndex(from: k + 1)
                         }
-                        for m in i..<k {
-                            masked[m] = 0x55 // 'U' placeholder
-                        }
+                        prevStripped = 0x55 // 'U' placeholder
+                        lastNonWS = 0x55
+                        hashWasAtStartOrAfterWS = false
                         i = k
                         continue
+                    } else {
+                        prevStripped = lastSchemeScalar
+                        lastNonWS = lastSchemeScalar
+                        hashWasAtStartOrAfterWS = false
+                        i = j
+                        continue
                     }
-                    i = j
-                    continue
                 }
-                i += 1
-            }
 
-            // Evaluate code-like predicates on `masked`
-            var lastNonWS: UInt32?
-            for idx in masked.indices {
-                let v = masked[idx]
                 if !isHorizontalOrLineWhitespace(v) {
                     lastNonWS = v
                 }
@@ -1273,36 +1338,48 @@ private nonisolated extension HiddenUnicode {
                     return true
                 }
                 // Two-char code markers: // /* && ||
-                if idx + 1 < masked.count {
-                    let nv = masked[idx + 1]
-                    if (v == 0x2F && (nv == 0x2F || nv == 0x2A))
-                        || (v == 0x26 && nv == 0x26)
-                        || (v == 0x7C && nv == 0x7C) {
+                if let prev = prevStripped {
+                    if (prev == 0x2F && (v == 0x2F || v == 0x2A))
+                        || (prev == 0x26 && v == 0x26)
+                        || (prev == 0x7C && v == 0x7C) {
+                        return true
+                    }
+                    // `#` followed by space or tab, at line start (after optional whitespace) or preceded by whitespace
+                    if (v == 0x20 || v == 0x09) && prev == 0x23 && hashWasAtStartOrAfterWS {
                         return true
                     }
                 }
-                // `#` followed by space or tab, at line start (after optional whitespace) or preceded by whitespace
-                if v == 0x23, idx + 1 < masked.count {
-                    let nv = masked[idx + 1]
-                    if nv == 0x20 || nv == 0x09 {
-                        if idx == 0 || isHorizontalOrLineWhitespace(masked[idx - 1]) {
-                            return true
-                        }
-                    }
-                }
+
+                hashWasAtStartOrAfterWS = (v == 0x23) && (prevStripped == nil || isHorizontalOrLineWhitespace(prevStripped!))
+                prevStripped = v
+                i = nextStrippedIndex(from: i + 1)
             }
 
-            if lastNonWS == 0x3B || lastNonWS == 0x3A {
-                return true
-            }
-            return false
+            return lastNonWS == 0x3B || lastNonWS == 0x3A
         }
 
-        private func computeQuoteSpans() -> [Int?] {
-            var spanAt = [Int?](repeating: nil, count: lineScalars.count)
+        private func quoteSpanID(for idx: Int, in spans: [(start: Int, end: Int)]) -> Int? {
+            var lo = 0
+            var hi = spans.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if spans[mid].start <= idx {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let candidate = lo - 1
+            if candidate >= 0, idx <= spans[candidate].end {
+                return candidate
+            }
+            return nil
+        }
+
+        private func computeQuoteSpans() -> [(start: Int, end: Int)] {
+            var spans: [(start: Int, end: Int)] = []
             var openQuote: UInt32?
             var openIdx = 0
-            var nextSpanID = 1
             var backslashRun = 0
 
             for i in lineScalars.indices {
@@ -1341,11 +1418,7 @@ private nonisolated extension HiddenUnicode {
 
                 if let active = openQuote {
                     if active == v {
-                        let spanID = nextSpanID
-                        nextSpanID += 1
-                        for k in openIdx...i {
-                            spanAt[k] = spanID
-                        }
+                        spans.append((start: openIdx, end: i))
                         openQuote = nil
                     }
                 } else {
@@ -1354,7 +1427,7 @@ private nonisolated extension HiddenUnicode {
                 }
             }
 
-            return spanAt
+            return spans
         }
 
         // MARK: - Item-Wide Resolution (V2, A4, A5, A12)
@@ -1383,7 +1456,7 @@ private nonisolated extension HiddenUnicode {
             // while grouping coalescable V1 scalars into maximal contiguous UTF-16 runs.
             var idx = 0
             // Items after A4 & A12(a) & A5: (finding, a12bEligibleScalarCount)
-            var resolvedItems: [(finding: HiddenUnicodeFinding, a12bCount: Int, isAlertAlready: Bool)] = []
+            var resolvedItems: [(finding: HiddenUnicodeFinding, a12bCount: Int)] = []
             var totalA12bCount = 0
 
             while idx < pendingV1Items.count {
@@ -1508,15 +1581,13 @@ private nonisolated extension HiddenUnicode {
                             totalA12bCount += vsCount
                             resolvedItems.append((
                                 finding: HiddenUnicodeFinding(range: vsRange, rule: .invisibleCharacter, label: "VS ×\(vsCount)"),
-                                a12bCount: vsCount,
-                                isAlertAlready: false
+                                a12bCount: vsCount
                             ))
                         } else {
                             totalA12bCount += 1
                             resolvedItems.append((
                                 finding: HiddenUnicodeFinding(range: vsRange, rule: .invisibleCharacter, label: HiddenUnicode.label(for: sub.value)),
-                                a12bCount: 1,
-                                isAlertAlready: false
+                                a12bCount: 1
                             ))
                         }
                         subIdx = vsEnd
@@ -1526,8 +1597,7 @@ private nonisolated extension HiddenUnicode {
                         totalA12bCount += a12b
                         resolvedItems.append((
                             finding: HiddenUnicodeFinding(range: sub.range, rule: .invisibleCharacter, label: HiddenUnicode.label(for: sub.value)),
-                            a12bCount: a12b,
-                            isAlertAlready: false
+                            a12bCount: a12b
                         ))
                         subIdx += 1
                     }
