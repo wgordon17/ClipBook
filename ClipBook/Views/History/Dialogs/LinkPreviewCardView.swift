@@ -88,11 +88,25 @@ final class LinkPreviewCardView: NSView {
     textStack.edgeInsets = textInsets
     textStack.translatesAutoresizingMaskIntoConstraints = false
     if let title = preview.title {
-      titleField.stringValue = title
+      let attributed = HiddenUnicodeAttributes.tokenized(
+        NSAttributedString(string: title, attributes: [
+          .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+          .foregroundColor: NSColor.labelColor
+        ]),
+        cachesResult: !requiresEncryptedAssets
+      )
+      titleField.attributedStringValue = attributed
       textStack.addArrangedSubview(titleField)
     }
     if let description = preview.description {
-      descriptionField.stringValue = description
+      let attributed = HiddenUnicodeAttributes.tokenized(
+        NSAttributedString(string: description, attributes: [
+          .font: NSFont.systemFont(ofSize: 12),
+          .foregroundColor: NSColor.secondaryLabelColor
+        ]),
+        cachesResult: !requiresEncryptedAssets
+      )
+      descriptionField.attributedStringValue = attributed
       textStack.addArrangedSubview(descriptionField)
     }
     let hasText = !textStack.arrangedSubviews.isEmpty

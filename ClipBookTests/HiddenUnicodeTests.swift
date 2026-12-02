@@ -745,6 +745,17 @@ enum HiddenUnicodeTests {
             #expect(normalizedLabelTexts(in: "Visit pаypal.com.") == [["pаypal", "com"]])
             #expect(normalizedLabelTexts(in: "file.txt and e.g. this") == [["file", "txt"]])
             #expect(normalizedLabelTexts(in: "https://[::1]:8080/").isEmpty)
+
+            // Userinfo sub-delimiters (!, (, ), ^) and [ must not prematurely terminate authority before @
+            #expect(HiddenUnicode.scan("https://user!@p\u{0430}ypal.com", context: .none).findings.contains { $0.rule == .mixedScriptHost })
+            #expect(HiddenUnicode.scan("https://user!@xn--pypal-4ve.com", context: .none).findings.contains { $0.rule == .mixedScriptHost })
+            #expect(HiddenUnicode.scan("https://user(1)@p\u{0430}ypal.com", context: .none).findings.contains { $0.rule == .mixedScriptHost })
+            #expect(HiddenUnicode.scan("https://user!@p%E2%80%8Bpal.com", context: .none).findings.contains { $0.rule == .hiddenCharacterInHost })
+            #expect(HiddenUnicode.scan("https://user[1]@%D1%80aypal.com", context: .none).findings.contains { $0.rule == .mixedScriptHost })
+            #expect(HiddenUnicode.scan("https://[a]@p%E2%80%8Bpal.com", context: .none).findings.contains { $0.rule == .hiddenCharacterInHost })
+            #expect(HiddenUnicode.scan("https://user^1@p\u{0430}ypal.com", context: .none).findings.contains { $0.rule == .mixedScriptHost })
+            #expect(normalizedLabelTexts(in: "(https://example.com)getUsеrName") == [["example", "com"]])
+            #expect(HiddenUnicode.scan("(https://example.com)getUsеrName", context: .none).findings.contains { $0.rule == .mixedScriptIdentifier })
         }
     }
 
@@ -1550,6 +1561,112 @@ extension SharedProcessStateTests {
 
             #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
             #expect(allViewDescendants(in: controller.view).contains { $0 is ItemPreviewTextView })
+        }
+
+        @Test
+        func leadingWhitespacePaddingDoesNotBypassHomoglyphOrLinkURLCap() {
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let paddedHomoglyph = String(repeating: " ", count: 8_388_608) + "https://p\u{0430}ypal.com"
+            let report = HiddenUnicode.scan(paddedHomoglyph, context: enContext)
+            #expect(report.hasAlert)
+            #expect(report.findings.contains { $0.rule == .mixedScriptHost })
+
+            let paddedPunycode = String(repeating: " ", count: 8_388_600) + "https://xn--pypal-4ve.com"
+            let punycodeReport = HiddenUnicode.scan(paddedPunycode, context: enContext)
+            #expect(punycodeReport.hasAlert)
+            #expect(punycodeReport.findings.contains { $0.rule == .mixedScriptHost })
+
+            #expect(ClipboardItem.linkURL(from: String(repeating: " ", count: 8_388_608) + "https://example.com") != nil)
+            #expect(ClipboardItem.linkURL(from: String(repeating: " ", count: 8_388_609) + "https://example.com") == nil)
+        }
+
+        @Test
+        func nonLetterSyriacAndStandaloneHangulFillerStillAlert() {
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let syriacBidi = "Send \u{200F}10 20 USD\u{070F}"
+            #expect(HiddenUnicode.scan(syriacBidi, context: enContext).hasAlert)
+
+            let syriacIsolate = "Pay \u{2067}100 USD\u{2069}\u{070F}"
+            #expect(HiddenUnicode.scan(syriacIsolate, context: enContext).hasAlert)
+
+            let hangulFiller = "\u{3164} \u{302E}"
+            #expect(HiddenUnicode.scan(hangulFiller, context: enContext).hasAlert)
+        }
+
+        @Test
+        func lookalikesAreSortedAndPreservedInRowPreviewWhenSchemeLessPrecedesDistantURL() {
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let text = "p\u{0430}ypal.com " + String(repeating: "x", count: 2_600) + " https://g\u{043E}\u{043E}gle.com"
+            let report = HiddenUnicode.scan(text, context: enContext)
+            #expect(report.lookalikes.count >= 2)
+            for idx in 1 ..< report.lookalikes.count {
+                let prev = report.lookalikes[idx - 1].range
+                let curr = report.lookalikes[idx].range
+                #expect((prev.location, prev.length) <= (curr.location, curr.length))
+            }
+
+            let preview = HistoryTextPreviewFormatter.preview(from: text, cachesResult: false, hiddenUnicode: report)
+            let restricted = HistoryTextPreviewFormatter.restrict(report, to: NSRange(location: 0, length: 64))
+            #expect(!restricted.lookalikes.isEmpty)
+            #expect(!preview.lookalikeRanges.isEmpty)
+            let ns = preview.text as NSString
+            let aLocation = ns.range(of: "\u{0430}").location
+            #expect(aLocation != NSNotFound)
+            #expect(preview.lookalikeRanges.contains { NSLocationInRange(aLocation, $0) })
+        }
+
+        @Test
+        func indicViramaConjunctsAreExemptAndPreserved() {
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let devanagari = "क\u{094D}\u{200D}ष"
+            let devanagariZWNJ = "क\u{094D}\u{200C}त"
+            let bengali = "র\u{200D}\u{09CD}য"
+            for sample in [devanagari, devanagariZWNJ, bengali] {
+                let report = HiddenUnicode.scan(sample, context: enContext)
+                #expect(report.findings.isEmpty)
+                #expect(HiddenUnicode.removingHiddenCharacters(from: sample) == sample)
+            }
+            let repeated = String(repeating: "\(devanagari) ", count: 20)
+            #expect(!HiddenUnicode.scan(repeated, context: enContext).hasAlert)
+        }
+
+        @Test
+        func ipv6AuthorityStillFlagsMixedScriptUserinfo() {
+            let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
+            let url = "https://p\u{0430}ypal.com@[::1]/login"
+            let report = HiddenUnicode.scan(url, context: enContext)
+            #expect(report.hasAlert)
+            #expect(report.findings.contains { $0.rule == .mixedScriptHost })
+        }
+
+        @Test
+        func unloadingContentPreservesOffWindowAlertInCache() {
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+
+            let text = String(repeating: "a", count: 9_500) + "\u{202E}" + String(repeating: "b", count: 499)
+            let loaded = ClipboardItem.fixture(kind: .text, text: text)
+            let loadedReport = HiddenUnicodeCache.report(for: loaded)
+            #expect(loadedReport.hasAlert)
+
+            let unloaded = loaded.unloadingContent()
+            #expect(!unloaded.isContentLoaded)
+            let unloadedReport = HiddenUnicodeCache.report(for: unloaded)
+            #expect(unloadedReport.hasAlert)
+        }
+
+        @Test
+        func makeTextPreviewPreservesLeadingVerticalTab() {
+            let preview = ClipboardItem.makeTextPreview(from: "\u{000B}hello")
+            #expect(preview == "\u{000B}hello")
+        }
+
+        @Test
+        func leadingNonASCIIWhitespaceAlignsWithScanWindowBudget() {
+            let padded = String(repeating: "\u{00A0}", count: HiddenUnicode.maxScanUTF16Units) + "https://ex\u{200B}ample.com"
+            let report = HiddenUnicode.scan(padded, context: .none)
+            #expect(report.hasAlert)
+            #expect(report.findings.contains { $0.rule == .hiddenCharacterInHost })
         }
     }
 }

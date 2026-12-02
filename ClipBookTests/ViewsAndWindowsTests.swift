@@ -1275,6 +1275,41 @@ extension SharedProcessStateTests {
             )
             #expect(captionField.font == HistoryTile.makeCaptionFont())
             #expect(captionField.textColor == .labelColor)
+
+            let partialMaskedTile = HistoryTileView(frame: NSRect(x: 0, y: 0, width: 180, height: 150))
+            let partialSecretText = ["prefix \u{202E} ", "sk", "-", "proj-1234567890abcdef1234567890abcdef"].joined()
+            let partialMaskedItem = ClipboardItem.fixture(kind: .text, text: partialSecretText)
+            partialMaskedTile.configure(
+                item: partialMaskedItem,
+                quickPasteIndex: nil,
+                detectsSensitiveContent: true,
+                hidesSensitiveContent: true
+            )
+            #expect(partialMaskedTile.captionForTesting.string.contains("[RLO]"))
+        }
+
+        @Test
+        @MainActor
+        func flaggedLinkRowFallsBackToURLPreviewInsteadOfLinkCard() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let row = HistoryItemRowLinkView(frame: Self.rowFrame)
+            let preview = LinkPreview(
+                url: URL(string: "https://example.com")!,
+                title: "Trusted Site Title",
+                description: "Trusted description",
+                image: nil,
+                favicon: nil
+            )
+            let flaggedItem = ClipboardItem.fixture(kind: .link, text: "https://p\u{0430}ypal.com/login")
+            row.configureForTest(item: flaggedItem, linkPreview: preview, showsLinkPreview: true)
+
+            let labels = Self.labels(of: row)
+            #expect(!labels.contains { $0.text == "Trusted Site Title" })
+            let previewField = try #require(
+                allViewDescendants(in: row).compactMap { $0 as? HistoryTextPreviewField }.first
+            )
+            #expect(previewField.stringValue.contains("p\u{0430}ypal.com"))
         }
 
         @Test
@@ -4198,6 +4233,48 @@ extension SharedProcessStateTests {
             let richTextView = try #require(allViewDescendants(in: richController.view).compactMap { $0 as? ItemPreviewTextView }.first)
             #expect(richTextView.string == "x[RLO]y")
 
+            // Balanced RTL prose RTF with sourceText is exempt (Rule A3) and emits zero chips
+            let balancedRTL = "\u{202B}مرحبا\u{202C}"
+            let balancedRTFSource = NSAttributedString(string: balancedRTL)
+            let balancedRTFData = try balancedRTFSource.data(
+                from: NSRange(location: 0, length: balancedRTFSource.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+            let balancedController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .richText, text: balancedRTL, rtfData: balancedRTFData),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([balancedController]) }
+            _ = balancedController.view
+            let balancedTextView = try #require(allViewDescendants(in: balancedController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(balancedTextView.string == balancedRTL)
+
+            // Balanced non-RTL embedding RTF with sourceText closes LRE+PDF without false unbalancedBidi
+            let balancedNonRTL = "a\u{202A}b\u{202C}"
+            let balancedNonRTLRTFSource = NSAttributedString(string: balancedNonRTL)
+            let balancedNonRTLRTFData = try balancedNonRTLRTFSource.data(
+                from: NSRange(location: 0, length: balancedNonRTLRTFSource.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+            let balancedNonRTLController = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .richText, text: balancedNonRTL, rtfData: balancedNonRTLRTFData),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([balancedNonRTLController]) }
+            _ = balancedNonRTLController.view
+            let balancedNonRTLTextView = try #require(allViewDescendants(in: balancedNonRTLController.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(balancedNonRTLTextView.string == "a[LRE]b[PDF]")
+            let lreRange = (balancedNonRTLTextView.string as NSString).range(of: "[LRE]")
+            try #require(lreRange.location != NSNotFound)
+            let lreColor = balancedNonRTLTextView.textStorage?.attribute(.foregroundColor, at: lreRange.location, effectiveRange: nil) as? NSColor
+            #expect(lreColor == .systemOrange)
+
             // Explicitly sensitive item
             let sensitiveController = ItemPreviewDialogController(
                 item: ClipboardItem.fixture(kind: .text, text: "secret\u{200B}value", sensitivity: .sensitive),
@@ -4420,6 +4497,84 @@ extension SharedProcessStateTests {
             )
             #expect(titleField.font == .systemFont(ofSize: 12, weight: .semibold))
             #expect(titleField.textColor == .labelColor)
+        }
+
+        @MainActor
+        @Test
+        func writingDirectionMaterializationAndDetailsViewReusePreserveBidiAndStyling() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            // Unbalanced LRE before newline in RTL prose must stay unbalanced (no fabricated PDF)
+            let rtlUnbalanced = NSAttributedString(
+                string: "مرحبا\n",
+                attributes: [.writingDirection: [NSNumber(value: 0)]]
+            )
+            // Construct attributed string where AppKit drops .writingDirection on \n
+            let rtlDropped = NSMutableAttributedString(attributedString: rtlUnbalanced)
+            rtlDropped.removeAttribute(.writingDirection, range: NSRange(location: 5, length: 1))
+            let rtlMaterialized = HiddenUnicodeAttributes.materializingWritingDirectionControls(
+                in: rtlDropped,
+                sourceText: "\u{202A}مرحبا\n"
+            )
+            #expect(rtlMaterialized.string == "\u{202A}مرحبا\n")
+            let rtlTokenized = HiddenUnicodeAttributes.tokenized(rtlMaterialized)
+            #expect(rtlTokenized.string == "[LRE]مرحبا\n")
+            #expect(rtlTokenized.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed)
+
+            // Unbalanced LRE before newline in LTR prose must show [LRE]hello\n without [PDF] and copy without \u{202C}
+            let ltrDropped = NSMutableAttributedString(string: "hello\n")
+            ltrDropped.addAttribute(.writingDirection, value: [NSNumber(value: 0)], range: NSRange(location: 0, length: 5))
+            let ltrMaterialized = HiddenUnicodeAttributes.materializingWritingDirectionControls(
+                in: ltrDropped,
+                sourceText: "\u{202A}hello\n"
+            )
+            #expect(ltrMaterialized.string == "\u{202A}hello\n")
+            let ltrTokenized = HiddenUnicodeAttributes.tokenized(ltrMaterialized)
+            #expect(ltrTokenized.string == "[LRE]hello\n")
+            #expect(ltrTokenized.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed)
+            #expect(HiddenUnicodeAttributes.originalString(of: ltrTokenized) == "\u{202A}hello\n")
+
+            // Balanced RLE..PDF before newline in RTL prose should close before \n and show zero chips
+            let rtlBalancedDropped = NSMutableAttributedString(string: "مرحبا\n")
+            rtlBalancedDropped.addAttribute(.writingDirection, value: [NSNumber(value: 1)], range: NSRange(location: 0, length: 5))
+            let rtlBalancedMaterialized = HiddenUnicodeAttributes.materializingWritingDirectionControls(
+                in: rtlBalancedDropped,
+                sourceText: "\u{202B}مرحبا\u{202C}\n"
+            )
+            #expect(rtlBalancedMaterialized.string == "\u{202B}مرحبا\u{202C}\n")
+            let rtlBalancedTokenized = HiddenUnicodeAttributes.tokenized(rtlBalancedMaterialized)
+            #expect(!rtlBalancedTokenized.string.contains("["))
+
+            // ItemPreviewDetailsListRowView keeps .right alignment on hidden-Unicode path,
+            // and ItemPreviewDetailsView restores base font & .labelColor after index-0 chip reuse.
+            let rloFileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["\u{202E}/Users/x/invoice.pdf"]
+            )
+            let detailsView = ItemPreviewDetailsView(
+                item: rloFileItem,
+                style: .docked,
+                hidesSensitiveContent: false
+            )
+            detailsView.arrangement = .list
+            detailsView.update(item: rloFileItem)
+            let rowValueFields = allViewDescendants(in: detailsView).compactMap { $0 as? NSTextField }
+            let pathField = try #require(rowValueFields.first { $0.attributedStringValue.string.contains("[RLO]") })
+            #expect(pathField.alignment == .right)
+            let pStyle = pathField.attributedStringValue.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+            #expect(pStyle?.alignment == .right)
+
+            let cleanFileItem = ClipboardItem.fixture(
+                kind: .file,
+                text: nil,
+                filePaths: ["/Users/x/invoice.pdf"]
+            )
+            detailsView.update(item: cleanFileItem)
+            #expect(pathField.stringValue == "/Users/x/invoice.pdf")
+            #expect(pathField.font == NSFont.systemFont(ofSize: NSFont.smallSystemFontSize))
+            #expect(pathField.textColor == NSColor.labelColor)
+            #expect(pathField.alignment == .right)
         }
     }
 }

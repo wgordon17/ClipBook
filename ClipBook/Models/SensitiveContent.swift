@@ -645,6 +645,9 @@ nonisolated enum SensitiveContentDetector {
         guard !text.isEmpty else {
             return []
         }
+        if !detectsPasswordLikeText && !mayContainSecret(in: text) {
+            return []
+        }
 
         let hasNonASCII = text.utf8.contains { $0 >= 0x80 }
         guard hasNonASCII, text.unicodeScalars.contains(where: isSecretIgnorableScalar) else {
@@ -653,20 +656,28 @@ nonisolated enum SensitiveContentDetector {
 
         let scalars = text.unicodeScalars
         var strippedText = ""
-        strippedText.reserveCapacity(text.utf8.count)
-        var keptUnitOriginalRanges: [(start: Int, end: Int, scalarIndex: String.UnicodeScalarView.Index)] = []
-        keptUnitOriginalRanges.reserveCapacity(text.utf8.count)
+        strippedText.reserveCapacity(min(text.utf8.count, 16_384))
+        // Sparse list of stripped ignorable runs:
+        // strippedUTF16Offset: offset in strippedText where the ignorable run was removed
+        // delta: cumulative stripped UTF-16 units after this run
+        var strippedRuns: [(strippedUTF16Offset: Int, delta: Int)] = []
 
         var utf16Offset = 0
+        var strippedUTF16Offset = 0
         var scalarIndex = scalars.startIndex
         while scalarIndex < scalars.endIndex {
             let scalar = scalars[scalarIndex]
             let len = scalar.utf16.count
-            if !isSecretIgnorableScalar(scalar) {
-                strippedText.unicodeScalars.append(scalar)
-                for _ in 0..<len {
-                    keptUnitOriginalRanges.append((start: utf16Offset, end: utf16Offset + len, scalarIndex: scalarIndex))
+            if isSecretIgnorableScalar(scalar) {
+                let delta = (utf16Offset + len) - strippedUTF16Offset
+                if let last = strippedRuns.last, last.strippedUTF16Offset == strippedUTF16Offset {
+                    strippedRuns[strippedRuns.count - 1].delta = delta
+                } else {
+                    strippedRuns.append((strippedUTF16Offset: strippedUTF16Offset, delta: delta))
                 }
+            } else {
+                strippedText.unicodeScalars.append(scalar)
+                strippedUTF16Offset += len
             }
             utf16Offset += len
             scalarIndex = scalars.index(after: scalarIndex)
@@ -681,24 +692,41 @@ nonisolated enum SensitiveContentDetector {
             return []
         }
 
-        // Map stripped-text secret ranges back to original UTF-16 ranges with O(1) boundary expansion
+        func delta(for strippedOffset: Int, inclusive: Bool) -> Int {
+            var lo = 0
+            var hi = strippedRuns.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                let runOffset = strippedRuns[mid].strippedUTF16Offset
+                if inclusive ? (runOffset <= strippedOffset) : (runOffset < strippedOffset) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo > 0 ? strippedRuns[lo - 1].delta : 0
+        }
+
+        // Map stripped-text secret ranges back to original UTF-16 ranges with boundary expansion
         var mappedSecrets: [Secret] = []
         mappedSecrets.reserveCapacity(strippedSecrets.count)
 
+        let utf16View = text.utf16
         for secret in strippedSecrets where secret.range.length > 0 {
             let startUnit = secret.range.location
-            let endUnit = NSMaxRange(secret.range) - 1
-            guard startUnit >= 0, endUnit < keptUnitOriginalRanges.count else {
+            let endBoundary = NSMaxRange(secret.range)
+            guard startUnit >= 0, endBoundary <= strippedUTF16Offset else {
                 continue
             }
-            let startEntry = keptUnitOriginalRanges[startUnit]
-            let endEntry = keptUnitOriginalRanges[endUnit]
-            var origStart = startEntry.start
-            var origEnd = endEntry.end
+            var origStart = startUnit + delta(for: startUnit, inclusive: true)
+            var origEnd = endBoundary + delta(for: endBoundary, inclusive: false)
+
+            let startUTF16Idx = utf16View.index(utf16View.startIndex, offsetBy: origStart)
+            let endUTF16Idx = utf16View.index(startUTF16Idx, offsetBy: origEnd - origStart)
 
             // Expand backwards across immediately adjacent non-exempt ignorable scalars
             if origStart > 0 {
-                var cursor = startEntry.scalarIndex
+                var cursor = startUTF16Idx
                 while cursor > scalars.startIndex {
                     let prevIdx = scalars.index(before: cursor)
                     let prevScalar = scalars[prevIdx]
@@ -715,7 +743,7 @@ nonisolated enum SensitiveContentDetector {
 
             // Expand forwards across immediately adjacent non-exempt ignorable scalars
             if origEnd < utf16Offset {
-                var cursor = scalars.index(after: endEntry.scalarIndex)
+                var cursor = endUTF16Idx
                 while cursor < scalars.endIndex {
                     let nextScalar = scalars[cursor]
                     guard isSecretIgnorableScalar(nextScalar) else {

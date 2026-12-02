@@ -696,6 +696,9 @@ final class AppCoordinator: ObservableObject {
             return
           }
           self.deferredRecognitionsDuringArchive.removeAll()
+          HistoryRowTextCache.removeAll()
+          SensitiveContent.removeAll()
+          HiddenUnicodeCache.removeAll()
           ImageAssetThumbnailLoader.shared.removeThumbnails(inDirectory: self.supportDirectory)
           // Checked before anything can run the retention check again, which
           // would delete the expired items without asking.
@@ -2231,6 +2234,7 @@ final class AppCoordinator: ObservableObject {
               self.refreshHiddenUnicodeContext() else {
           return
         }
+        self.cancelInFlightLinkPreviewTasks()
         self.model.localizationRevision = UUID()
       }
       .store(in: &cancellables)
@@ -2674,6 +2678,7 @@ final class AppCoordinator: ObservableObject {
     updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
     let convertsAssets = !shouldDeferImageAssetConversion(for: updated)
     let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: convertsAssets)
+    HiddenUnicodeCache.invalidate(itemID: saved.id)
     reconcileSideEffectsAfterItemMutation(previous: item, updated: saved)
     model.replace(saved)
   }
@@ -3057,12 +3062,12 @@ final class AppCoordinator: ObservableObject {
           return
         }
 
-        self.persistLinkPreview(preview, itemID: item.id, url: url)
+        self.persistLinkPreview(preview, itemID: item.id, url: url, force: force)
       }
     }
   }
 
-  private func persistLinkPreview(_ preview: LinkPreview?, itemID: ClipboardItem.ID, url: URL) {
+  private func persistLinkPreview(_ preview: LinkPreview?, itemID: ClipboardItem.ID, url: URL, force: Bool) {
     guard !isHistoryArchiveOperationRunning else {
       return
     }
@@ -3076,17 +3081,20 @@ final class AppCoordinator: ObservableObject {
     }
 
     let normalizedURL = ClipboardItem.normalizedLinkContentKey(for: url)
-    let currentBrowserURL: URL?
-    if let fastURL = updated.browserURL {
-      currentBrowserURL = fastURL
-    } else if !updated.isContentLoaded {
-      currentBrowserURL = (try? loadingContent(of: updated, scope: .body))?.browserURL
+    let hydratedUpdated: ClipboardItem? = if updated.browserURL != nil || updated.isContentLoaded {
+      updated
     } else {
-      currentBrowserURL = nil
+      try? loadingContent(of: updated, scope: .body)
     }
-    guard let currentBrowserURL,
+    guard let latestItem = hydratedUpdated,
+          let currentBrowserURL = latestItem.browserURL,
           ClipboardItem.normalizedLinkContentKey(for: currentBrowserURL) == normalizedURL else {
       return
+    }
+    if !force {
+      guard Self.autoLoadsLinkPreview(for: latestItem, showsPreviews: model.preferences.showPreviewForLinks) else {
+        return
+      }
     }
     let wasAlreadyEncrypted = SensitiveContent.shouldEncryptAtRest(updated)
     var candidate = updated
@@ -3140,6 +3148,11 @@ final class AppCoordinator: ObservableObject {
       )
       updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
       let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: false)
+      if !wasAlreadyEncrypted && encryptAssets {
+        HistoryRowTextCache.removeAll()
+        SensitiveContent.removeAll()
+        HiddenUnicodeCache.removeAll()
+      }
       if saved.expiresAt != nil {
         deleteExpiredItems()
       }
@@ -3995,9 +4008,19 @@ final class AppCoordinator: ObservableObject {
       model.preferences.language = appliedLanguage
     }
     let didChangeUnicodeContext = managesProcessUnicodeContext ? refreshHiddenUnicodeContext() : false
+    if didChangeUnicodeContext {
+      cancelInFlightLinkPreviewTasks()
+    }
     if previousLanguage != appliedLanguage || didChangeUnicodeContext {
       model.localizationRevision = UUID()
     }
+  }
+
+  private func cancelInFlightLinkPreviewTasks() {
+    for task in linkPreviewTasksByItemID.values {
+      task.cancel()
+    }
+    linkPreviewTasksByItemID.removeAll()
   }
   
   private func showAccessibilityAlertIfNeeded(_ error: Error) {

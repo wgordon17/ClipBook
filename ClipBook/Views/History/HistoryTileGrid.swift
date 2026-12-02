@@ -831,25 +831,39 @@ final class HistoryTileView: NSView {
     } else {
       title = rawTitle
     }
-    if hidesSensitiveContent {
-      titleField.font = HistoryTile.makeCaptionFont()
+    let captionFont = HistoryTile.makeCaptionFont()
+    let cachesResult = !hidesSensitiveContent && !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+    if let attributed = HiddenUnicodeTokenStyle.singleLineLabel(
+      title,
+      font: captionFont,
+      color: .labelColor,
+      lineBreakMode: .byTruncatingMiddle,
+      appearance: nil,
+      cachesResult: cachesResult
+    ) {
+      if hidesSensitiveContent {
+        let mutable = NSMutableAttributedString(attributedString: attributed)
+        HistoryPreviewSymbolAppearance.applyMaskStyle(
+          to: mutable,
+          text: mutable.string,
+          font: captionFont,
+          in: titleField,
+          hidesSensitiveContent: true
+        )
+        titleField.attributedStringValue = mutable
+      } else {
+        titleField.attributedStringValue = attributed
+      }
+    } else if hidesSensitiveContent {
+      titleField.font = captionFont
       titleField.textColor = .labelColor
       SensitiveContent.applyMaskStyle(
         to: titleField,
         text: title,
         hidesSensitiveContent: true
       )
-    } else if let attributed = HiddenUnicodeTokenStyle.singleLineLabel(
-      title,
-      font: HistoryTile.makeCaptionFont(),
-      color: .labelColor,
-      lineBreakMode: .byTruncatingMiddle,
-      appearance: nil,
-      cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
-    ) {
-      titleField.attributedStringValue = attributed
     } else {
-      titleField.font = HistoryTile.makeCaptionFont()
+      titleField.font = captionFont
       titleField.textColor = .labelColor
       titleField.stringValue = title
     }

@@ -2307,6 +2307,26 @@ extension SharedProcessStateTests {
             #expect(!afterEditHeader.hasFormatting)
             #expect(try spyStore.base.loadingContent(of: afterEditHeader, scope: .body).text == edited40KB)
 
+            // 7b. Transforming a large unloaded clip with off-window hidden Unicode invalidates HiddenUnicodeCache.
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+            let offWindowBidiText = String(repeating: "a", count: 9_999) + "\u{202E}"
+            let offWindowSaved = try spyStore.saveAndReconcileItem(
+                ClipboardItem.fixture(kind: .text, text: offWindowBidiText, copiedAt: baseTime.addingTimeInterval(85)),
+                convertingExternalAssets: true
+            )
+            harness.coordinator.loadHistory(sweepsCaches: false)
+            let offWindowLoaded = try spyStore.base.loadingContent(of: offWindowSaved, scope: .body)
+            #expect(HiddenUnicodeCache.report(for: offWindowLoaded).hasAlert)
+            let offWindowUnloaded = try #require(harness.currentItem(offWindowSaved.id))
+            #expect(!offWindowUnloaded.isContentLoaded)
+            #expect(HiddenUnicodeCache.report(for: offWindowUnloaded).hasAlert)
+
+            harness.coordinator.transform(offWindowUnloaded, using: .removeHiddenUnicode)
+            let cleanedUnloaded = try #require(harness.currentItem(offWindowSaved.id))
+            #expect(!cleanedUnloaded.isContentLoaded)
+            #expect(!HiddenUnicodeCache.report(for: cleanedUnloaded).hasAlert)
+
             // Blank edit moves to Trash; Undo and explicit putBack keep headers unloaded while preserving 40 KB body.
             harness.coordinator.editContent(afterEditHeader, text: "   \n ")
             #expect(harness.currentItem(editableHeader.id) == nil)
@@ -2828,6 +2848,53 @@ extension SharedProcessStateTests {
             #expect(AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: true))
             #expect(!AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: false))
         }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func loadLinkPreviewIfNeededSkipsUnloadedLargeItemWithLateHomoglyphHost() async throws {
+            final class CountingURLProtocol: URLProtocol, @unchecked Sendable {
+                nonisolated(unsafe) static var requestCount = 0
+                override class func canInit(with request: URLRequest) -> Bool {
+                    requestCount += 1
+                    return true
+                }
+                override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+                override func startLoading() {
+                    client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                }
+                override func stopLoading() {}
+            }
+
+            let harness = try TestSupport.makeTestCoordinator(configureInitialPreferences: {
+                $0.showPreviewForLinks = true
+            })
+            defer { harness.cleanup() }
+
+            CountingURLProtocol.requestCount = 0
+            let stubConfig = URLSessionConfiguration.ephemeral
+            stubConfig.protocolClasses = [CountingURLProtocol.self]
+            let stubSession = URLSession(configuration: stubConfig)
+            defer { stubSession.invalidateAndCancel() }
+            harness.coordinator.linkPreviewFetcher = LinkPreviewFetcher(session: stubSession)
+
+            let largeHomoglyphURL = "https://" + String(repeating: "u", count: 20_000) + "@p\u{0430}ypal.com/late-homoglyph-preview"
+            #expect(largeHomoglyphURL.utf16.count > ClipboardItem.textPreviewMaxUTF16Length)
+            let item = ClipboardItem.fixture(kind: .link, text: largeHomoglyphURL)
+            try harness.seedHistory([item])
+
+            let seededHeader = try #require(harness.model.items.first { $0.id == item.id })
+            #expect(!seededHeader.isContentLoaded)
+            #expect(seededHeader.browserURL == nil)
+
+            harness.coordinator.loadLinkPreviewIfNeeded(for: seededHeader)
+            try await Task.sleep(for: .milliseconds(150))
+
+            let stored = try #require(try harness.historyStore.fetchAll().first { $0.id == item.id })
+            #expect(stored.linkPreviewDetails == nil)
+            let modelItem = try #require(harness.model.items.first { $0.id == item.id })
+            #expect(modelItem.linkPreviewDetails == nil)
+            #expect(CountingURLProtocol.requestCount == 0)
+        }
     }
 
     @Suite
@@ -2949,6 +3016,27 @@ extension SharedProcessStateTests {
             #expect(AppDelegate.statusBarImageName(isPaused: true, hasWarning: false) == "PausedStatusBarIcon")
             #expect(AppDelegate.statusBarImageName(isPaused: false, hasWarning: false) == "StatusBarIcon")
             #expect(NSImage(named: "WarningStatusBarIcon") != nil)
+        }
+
+        @Test
+        @MainActor
+        func statusItemPresentationShowsWarningOnlyWhenUnlocked() {
+            let unlockedWarning = AppDelegate.statusItemPresentation(
+                isPaused: false,
+                storeLockState: .unlocked,
+                hasSuspiciousUnicodeWarning: true
+            )
+            #expect(unlockedWarning.label == L10n.string("ClipBook – a recent copy contains suspicious hidden characters"))
+            #expect(!unlockedWarning.isPausedIcon)
+
+            let lockedWithWarning = AppDelegate.statusItemPresentation(
+                isPaused: false,
+                storeLockState: .locked(.interactionNotAllowed),
+                hasSuspiciousUnicodeWarning: true
+            )
+            let lockedTitle = PersistenceErrorLocalization.statusTitle(for: .locked(.interactionNotAllowed))
+            #expect(lockedWithWarning.label == "ClipBook — \(lockedTitle)")
+            #expect(lockedWithWarning.isPausedIcon)
         }
     }
 }

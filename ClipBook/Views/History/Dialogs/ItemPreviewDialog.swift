@@ -952,7 +952,10 @@ final class ItemPreviewDialogController: NSViewController {
     if item.kind == .richText,
        let rtfData = item.rtfData,
        let rawAttributedText = NSAttributedString(rtf: rtfData, documentAttributes: nil) {
-      let attributedText = HiddenUnicodeAttributes.materializingWritingDirectionControls(in: rawAttributedText)
+      let attributedText = HiddenUnicodeAttributes.materializingWritingDirectionControls(
+        in: rawAttributedText,
+        sourceText: item.previewText
+      )
       let maskedAttributed = SensitiveContent.maskedAttributedText(
         attributedText,
         for: item,
@@ -1045,7 +1048,10 @@ final class ItemPreviewDialogController: NSViewController {
     case .richText:
       if let rtfData = item.rtfData,
          let attributedText = NSAttributedString(rtf: rtfData, documentAttributes: nil) {
-        return .text(HiddenUnicodeAttributes.materializingWritingDirectionControls(in: attributedText))
+        return .text(HiddenUnicodeAttributes.materializingWritingDirectionControls(
+          in: attributedText,
+          sourceText: item.previewText
+        ))
       }
       return .text(plainTextContent(item.previewText))
     case .text, .email:
