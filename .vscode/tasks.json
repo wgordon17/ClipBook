@@ -56,7 +56,7 @@
     {
       "label": "Quit ClipBook",
       "type": "shell",
-      "command": "osascript -e 'quit app \"ClipBook\"' 2>/dev/null || true",
+      "command": "osascript -e 'quit app \"ClipBook Debug\"' 2>/dev/null || true",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -87,7 +87,7 @@
     {
       "label": "Run ClipBook Commercial",
       "type": "shell",
-      "command": "osascript -e 'quit app \"ClipBook\"' 2>/dev/null || true; sleep 0.5; open DerivedData/Build/Products/Debug/ClipBook.app",
+      "command": "osascript -e 'quit app \"ClipBook Debug\"' 2>/dev/null || true; sleep 0.5; open \"DerivedData/Build/Products/Debug/ClipBook Debug.app\"",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -105,7 +105,7 @@
     {
       "label": "Run ClipBook Non-Commercial",
       "type": "shell",
-      "command": "osascript -e 'quit app \"ClipBook\"' 2>/dev/null || true; sleep 0.5; open DerivedData/Build/Products/Debug/ClipBook.app",
+      "command": "osascript -e 'quit app \"ClipBook Debug\"' 2>/dev/null || true; sleep 0.5; open \"DerivedData/Build/Products/Debug/ClipBook Debug.app\"",
       "options": {
         "cwd": "${workspaceFolder}"
       },
