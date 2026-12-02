@@ -1,5 +1,6 @@
 @testable import ClipBook
 import AppKit
+import ApplicationServices
 import Carbon
 import Foundation
 import GRDB
@@ -86,6 +87,22 @@ enum ServicesAndUtilitiesTests {
 
     @Suite
     struct AccessibilityPermissionTests {
+        @Test
+        func requestPromptPassesPromptOptionAndReturnsTrustState() throws {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            var receivedOptions: [String: Any]?
+
+            let untrustedResult = AccessibilityPermission.requestPrompt { options in
+                receivedOptions = options as? [String: Any]
+                return false
+            }
+            #expect(untrustedResult == false)
+            #expect(try #require(receivedOptions?[promptKey] as? Bool) == true)
+
+            let trustedResult = AccessibilityPermission.requestPrompt { _ in true }
+            #expect(trustedResult == true)
+        }
+
         @Test
         func openSettingsPromptsBeforeOpeningAccessibilityPane() {
             var events: [String] = []
