@@ -508,7 +508,7 @@ extension SharedProcessStateTests {
                 maximumContentSize: NSSize(width: 800, height: 600),
                 detectsSensitiveContent: true,
                 revealsSensitiveContent: false,
-                loadFormatting: { $0 }
+                loadContent: { item, _ in item }
             )
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
@@ -518,6 +518,7 @@ extension SharedProcessStateTests {
             )
             window.isReleasedWhenClosed = false
             window.contentViewController = controller
+            defer { TestSupport.tearDownWindow(window, keepingAlive: [controller]) }
             window.layoutIfNeeded()
 
             func descendants(of view: NSView) -> [NSView] {
@@ -532,6 +533,132 @@ extension SharedProcessStateTests {
             #expect(!rowViews.isEmpty)
             #expect(rowViews.count < 100)
             #expect(views.count < 1_000)
+        }
+
+        @Test
+        @MainActor
+        func itemPreviewFileListHandlesEmptySingleMultiRowHeightsAndRowReconfiguration() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            try TestSupport.withTemporaryDirectory { tempDir in
+                let existingFile = tempDir.appendingPathComponent("sample.txt")
+                try Data("hello".utf8).write(to: existingFile)
+                let missingDir = tempDir.appendingPathComponent("nested")
+                let missingFile = missingDir.appendingPathComponent("missing.pdf")
+
+                let frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+
+                // Empty filePaths
+                let emptyList = ItemPreviewFileListView(filePaths: [], frame: frame)
+                #expect(emptyList.numberOfRows == 0)
+                #expect(emptyList.numberOfRows(in: emptyList) == 0)
+
+                // Single-row height includes both top and bottom edgeInset
+                let singleList = ItemPreviewFileListView(filePaths: [existingFile.path], frame: frame)
+                #expect(singleList.numberOfRows == 1)
+                #expect(
+                    singleList.tableView(singleList, heightOfRow: 0)
+                        == ItemPreviewFileListView.edgeInset + ItemPreviewFileListView.rowContentHeight + ItemPreviewFileListView.edgeInset
+                )
+                #expect(!singleList.tableView(singleList, shouldSelectRow: 0))
+
+                // Multi-row heights: edgeInset on first/last outer edges, rowSpacing / 2 between rows
+                let multiList = ItemPreviewFileListView(
+                    filePaths: [existingFile.path, missingFile.path, existingFile.path],
+                    frame: frame
+                )
+                let halfSpacing = ItemPreviewFileListView.rowSpacing / 2
+                #expect(
+                    multiList.tableView(multiList, heightOfRow: 0)
+                        == ItemPreviewFileListView.edgeInset + ItemPreviewFileListView.rowContentHeight + halfSpacing
+                )
+                #expect(
+                    multiList.tableView(multiList, heightOfRow: 1)
+                        == halfSpacing + ItemPreviewFileListView.rowContentHeight + halfSpacing
+                )
+                #expect(
+                    multiList.tableView(multiList, heightOfRow: 2)
+                        == halfSpacing + ItemPreviewFileListView.rowContentHeight + ItemPreviewFileListView.edgeInset
+                )
+
+                @MainActor
+                func assertRow(
+                    _ row: ItemPreviewFileListRowView,
+                    height: CGFloat,
+                    fileName: String,
+                    directoryPath: String,
+                    fullPath: String,
+                    isTemplateIcon: Bool,
+                    topPadding: CGFloat,
+                    sourceLocation: SourceLocation = #_sourceLocation
+                ) throws {
+                    row.frame = NSRect(x: 0, y: 0, width: 400, height: height)
+                    row.layoutSubtreeIfNeeded()
+                    let icon = try #require(
+                        row.subviews.compactMap { $0 as? NSImageView }.first,
+                        sourceLocation: sourceLocation
+                    )
+                    let fields = row.subviews.compactMap { $0 as? NSTextField }
+                    #expect(fields.count == 2, sourceLocation: sourceLocation)
+                    #expect(fields[0].stringValue == fileName, sourceLocation: sourceLocation)
+                    #expect(fields[1].stringValue == directoryPath, sourceLocation: sourceLocation)
+                    #expect(row.toolTip == fullPath, sourceLocation: sourceLocation)
+                    #expect(icon.image != nil, sourceLocation: sourceLocation)
+                    #expect(icon.image?.isTemplate == isTemplateIcon, sourceLocation: sourceLocation)
+                    #expect(icon.frame.minY == topPadding, sourceLocation: sourceLocation)
+                }
+
+                // Existing vs missing file configuration (icon, labels, tooltip)
+                let column = multiList.tableColumns.first
+                let existingRow = try #require(
+                    multiList.tableView(multiList, viewFor: column, row: 0) as? ItemPreviewFileListRowView
+                )
+                try assertRow(
+                    existingRow,
+                    height: multiList.tableView(multiList, heightOfRow: 0),
+                    fileName: "sample.txt",
+                    directoryPath: tempDir.path,
+                    fullPath: existingFile.path,
+                    isTemplateIcon: false,
+                    topPadding: ItemPreviewFileListView.edgeInset
+                )
+
+                let missingRow = try #require(
+                    multiList.tableView(multiList, viewFor: column, row: 1) as? ItemPreviewFileListRowView
+                )
+                try assertRow(
+                    missingRow,
+                    height: multiList.tableView(multiList, heightOfRow: 1),
+                    fileName: "missing.pdf",
+                    directoryPath: missingDir.path,
+                    fullPath: missingFile.path,
+                    isTemplateIcon: true,
+                    topPadding: halfSpacing
+                )
+
+                // Recycled row reconfiguration updates labels, tooltip, icon, and topPadding layout
+                existingRow.configure(filePath: missingFile.path, topPadding: halfSpacing)
+                try assertRow(
+                    existingRow,
+                    height: multiList.tableView(multiList, heightOfRow: 1),
+                    fileName: "missing.pdf",
+                    directoryPath: missingDir.path,
+                    fullPath: missingFile.path,
+                    isTemplateIcon: true,
+                    topPadding: halfSpacing
+                )
+
+                existingRow.configure(filePath: existingFile.path, topPadding: ItemPreviewFileListView.edgeInset)
+                try assertRow(
+                    existingRow,
+                    height: multiList.tableView(multiList, heightOfRow: 0),
+                    fileName: "sample.txt",
+                    directoryPath: tempDir.path,
+                    fullPath: existingFile.path,
+                    isTemplateIcon: false,
+                    topPadding: ItemPreviewFileListView.edgeInset
+                )
+            }
         }
 
         @Test
@@ -1649,6 +1776,111 @@ extension SharedProcessStateTests {
 
             let multiFileTitles = try paletteCommandTitles(selecting: multiFile)
             #expect(multiFileTitles.contains(L10n.string("Mark as Sensitive")))
+        }
+
+        @Test
+        @MainActor
+        func previewSheetLeftAndRightArrowsNavigateOnlyWhenShowingTiles() throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.preferences.hideOnFocusLoss = false
+            harness.model.preferences.showImagesAsTiles = true
+            harness.model.selectedHistoryFilterContentTypes = [.images]
+
+            let pngData = try TestSupport.makePNGData(pixelWidth: 48, pixelHeight: 36)
+            let imageAID = UUID()
+            let imageAURL = try harness.historyStore.writeManagedAsset(pngData: pngData, role: .image, clipID: imageAID, encrypted: false)
+            var imageA = ClipboardItem.fixture(
+                id: imageAID,
+                kind: .image,
+                text: nil,
+                assetPath: imageAURL.path,
+                copiedAt: Date(timeIntervalSince1970: 1_700_000_200)
+            )
+            imageA.imageWidth = 48
+            imageA.imageHeight = 36
+
+            let imageBID = UUID()
+            let imageBURL = try harness.historyStore.writeManagedAsset(pngData: pngData, role: .image, clipID: imageBID, encrypted: false)
+            var imageB = ClipboardItem.fixture(
+                id: imageBID,
+                kind: .image,
+                text: nil,
+                assetPath: imageBURL.path,
+                copiedAt: Date(timeIntervalSince1970: 1_700_000_100)
+            )
+            imageB.imageWidth = 48
+            imageB.imageHeight = 36
+
+            try harness.seedHistory([imageA, imageB])
+
+            let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+            historyWindow.window.alphaValue = 0
+            historyWindow.show()
+            defer { TestSupport.tearDownHistoryWindow(historyWindow) }
+
+            let contentRoot = try #require(historyWindow.window.contentView)
+            contentRoot.layoutSubtreeIfNeeded()
+            try #require(harness.model.selectedItem?.id == imageA.id)
+
+            @MainActor
+            func dismissAndDrainSheet(_ sheet: NSWindow, controller: ItemPreviewDialogController) {
+                TestSupport.drainDelayedPerforms([sheet, controller])
+                if historyWindow.window.attachedSheet === sheet {
+                    historyWindow.window.endSheet(sheet)
+                }
+                TestSupport.drainDelayedPerforms([sheet, controller])
+            }
+
+            // Open preview sheet via Space (keyCode 49).
+            historyWindow.window.sendEvent(try TestSupport.keyDownEvent(keyCode: 49))
+            let tileSheet = try #require(historyWindow.window.attachedSheet)
+            let tilePreviewController = try #require(tileSheet.contentViewController as? ItemPreviewDialogController)
+            defer { dismissAndDrainSheet(tileSheet, controller: tilePreviewController) }
+            #expect(tilePreviewController.item.id == imageA.id)
+
+            // With showsTiles == true, Right (124) and Left (123) move selection and update the previewed item.
+            tileSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 124, windowNumber: tileSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageB.id)
+            #expect(tilePreviewController.item.id == imageB.id)
+
+            tileSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 123, windowNumber: tileSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageA.id)
+            #expect(tilePreviewController.item.id == imageA.id)
+
+            // Close sheet, switch to list mode (showsTiles == false), and reopen preview sheet.
+            dismissAndDrainSheet(tileSheet, controller: tilePreviewController)
+            #expect(historyWindow.window.attachedSheet == nil)
+            harness.model.preferences.showImagesAsTiles = false
+            contentRoot.layoutSubtreeIfNeeded()
+
+            historyWindow.window.sendEvent(try TestSupport.keyDownEvent(keyCode: 49))
+            let listSheet = try #require(historyWindow.window.attachedSheet)
+            let listPreviewController = try #require(listSheet.contentViewController as? ItemPreviewDialogController)
+            defer { dismissAndDrainSheet(listSheet, controller: listPreviewController) }
+            #expect(listSheet !== tileSheet)
+            #expect(listPreviewController.item.id == imageA.id)
+
+            // With showsTiles == false, Right (124) does not move off row 0, Down (125) moves to row 1
+            // (positive control that listSheet receives arrows), Left (123) does not move off row 1,
+            // and Up (126) returns to row 0.
+            listSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 124, windowNumber: listSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageA.id)
+            #expect(listPreviewController.item.id == imageA.id)
+
+            listSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 125, windowNumber: listSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageB.id)
+            #expect(listPreviewController.item.id == imageB.id)
+
+            listSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 123, windowNumber: listSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageB.id)
+            #expect(listPreviewController.item.id == imageB.id)
+
+            listSheet.sendEvent(try TestSupport.keyDownEvent(keyCode: 126, windowNumber: listSheet.windowNumber))
+            #expect(harness.model.selectedItem?.id == imageA.id)
+            #expect(listPreviewController.item.id == imageA.id)
         }
     }
 

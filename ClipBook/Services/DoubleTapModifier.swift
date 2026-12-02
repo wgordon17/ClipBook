@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 
 /// A shortcut made of one modifier key pressed twice in quick succession, such
 /// as ⌘ ⌘. It is stored as the modifier written twice, e.g. "cmd+cmd".

@@ -347,6 +347,9 @@ final class TestCoordinatorHarness {
 
 enum TestSupport {
     static let snapshotScale = 2
+    /// Layer backing scale pinned for offscreen snapshots so layer-backed icons and SwiftUI views
+    /// rasterize identically across 1x headless/external displays and 2x Retina displays.
+    static let snapshotBackingScale: CGFloat = 1
 
     @MainActor
     static func ensureAppKitInitialized() {
@@ -744,20 +747,49 @@ enum TestSupport {
     static func tearDownHistoryWindow(_ historyWindow: HistoryWindow, keepingAlive extraTargets: [AnyObject] = []) {
         tearDownWindow(historyWindow.window, keepingAlive: [historyWindow] + extraTargets)
     }
+}
 
+private final class FixedScaleSnapshotWindow: NSWindow {
+    private let fixedScale: CGFloat
+
+    init(
+        contentRect: NSRect,
+        styleMask: NSWindow.StyleMask,
+        backing: NSWindow.BackingStoreType,
+        defer flag: Bool,
+        backingScaleFactor: CGFloat
+    ) {
+        self.fixedScale = backingScaleFactor
+        super.init(contentRect: contentRect, styleMask: styleMask, backing: backing, defer: flag)
+    }
+
+    override var backingScaleFactor: CGFloat {
+        fixedScale
+    }
+}
+
+private func applyContentsScale(_ scale: CGFloat, to layer: CALayer?) {
+    guard let layer else { return }
+    layer.contentsScale = scale
+    layer.sublayers?.forEach { applyContentsScale(scale, to: $0) }
+}
+
+extension TestSupport {
     @MainActor
     @discardableResult
     static func renderOffscreenView(
         _ view: NSView,
         size: NSSize = NSSize(width: 480, height: 120),
-        appearance: NSAppearance.Name = .aqua
+        appearance: NSAppearance.Name = .aqua,
+        backingScale: CGFloat = snapshotBackingScale
     ) throws -> RenderedViewSnapshot {
         ensureAppKitInitialized()
-        let window = SnapshotWindow(
+        let window = FixedScaleSnapshotWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless],
             backing: .buffered,
-            defer: false
+            defer: false,
+            backingScaleFactor: backingScale
         )
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance)
@@ -776,10 +808,11 @@ enum TestSupport {
 
         container.layoutSubtreeIfNeeded()
         view.layoutSubtreeIfNeeded()
+        applyContentsScale(backingScale, to: container.layer)
         container.displayIfNeeded()
 
-        // Render at a fixed 2x so that snapshots do not depend on the display this runs on. The
-        // window reports the same scale: see `SnapshotWindow`.
+        // Render into a fixed 2x bitmap with a pinned backing scale so snapshots do not depend on
+        // the connected display's scale factor.
         let bounds = container.bounds
         let bitmap = try makeBitmap(
             pixelsWide: Int(bounds.width) * snapshotScale,
@@ -800,14 +833,16 @@ enum TestSupport {
     static func renderOffscreenSwiftUIView<Content: View>(
         _ rootView: Content,
         size: NSSize = NSSize(width: 640, height: 480),
-        appearance: NSAppearance.Name = .aqua
+        appearance: NSAppearance.Name = .aqua,
+        backingScale: CGFloat = snapshotBackingScale
     ) throws -> RenderedViewSnapshot {
-        let hostingView = NSHostingView(rootView: rootView)
+        let hostingView = NSHostingView(rootView: rootView.environment(\.displayScale, backingScale))
         hostingView.frame = NSRect(origin: .zero, size: size)
         return try renderOffscreenView(
             hostingView,
             size: size,
-            appearance: appearance
+            appearance: appearance,
+            backingScale: backingScale
         )
     }
 }
@@ -961,24 +996,28 @@ struct TestSupportTests {
     @Test
     @MainActor
     func offscreenRenderingUsesAFixedScale() throws {
+        final class ScaleProbeView: NSView {
+            var observedBackingScale: CGFloat?
+
+            override func layout() {
+                super.layout()
+                observedBackingScale = window?.backingScaleFactor
+            }
+        }
+
+        let probe = ScaleProbeView()
+        let field = NSTextField(labelWithString: "Hello")
+        field.frame = NSRect(x: 0, y: 0, width: 240, height: 48)
+        probe.addSubview(field)
         let snapshot = try TestSupport.renderOffscreenView(
-            NSTextField(labelWithString: "Hello"),
+            probe,
             size: NSSize(width: 240, height: 48),
             appearance: .aqua
         )
         #expect(snapshot.pixelWidth == 240 * TestSupport.snapshotScale)
         #expect(snapshot.pixelHeight == 48 * TestSupport.snapshotScale)
+        #expect(probe.observedBackingScale == TestSupport.snapshotBackingScale)
         #expect(!snapshot.pngData.isEmpty)
     }
 }
 
-
-/// The window snapshots are rendered in. It reports the scale of the snapshots whatever display
-/// the test runs on. Image views and symbols pick their bitmap for the scale of their window, so
-/// in a plain window on a 1x display they are drawn at 1x and scaled up into the 2x snapshot,
-/// which then matches no snapshot taken on a Retina display.
-private final class SnapshotWindow: NSWindow {
-    override var backingScaleFactor: CGFloat {
-        CGFloat(TestSupport.snapshotScale)
-    }
-}
