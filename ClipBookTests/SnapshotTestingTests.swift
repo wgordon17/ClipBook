@@ -114,7 +114,7 @@ struct SnapshotComparisonTests {
     }
 
     @Test
-    func allTwelveMacOS27ReferenceImagesExistOnDisk() {
+    func allMacOS27ReferenceImagesExistOnDisk() {
         var count = 0
         for scenario in SnapshotScenario.allCases {
             for appearance in SnapshotAppearance.allCases {
@@ -126,7 +126,7 @@ struct SnapshotComparisonTests {
                 count += 1
             }
         }
-        #expect(count == 12)
+        #expect(count == SnapshotScenario.allCases.count * SnapshotAppearance.allCases.count)
     }
 
     @Test

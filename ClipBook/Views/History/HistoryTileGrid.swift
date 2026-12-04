@@ -831,11 +831,42 @@ final class HistoryTileView: NSView {
     } else {
       title = rawTitle
     }
-    SensitiveContent.applyMaskStyle(
-      to: titleField,
-      text: title,
-      hidesSensitiveContent: hidesSensitiveContent
-    )
+    let captionFont = HistoryTile.makeCaptionFont()
+    let cachesResult = !hidesSensitiveContent && !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+    if let attributed = HiddenUnicodeTokenStyle.singleLineLabel(
+      title,
+      font: captionFont,
+      color: .labelColor,
+      lineBreakMode: .byTruncatingMiddle,
+      appearance: nil,
+      cachesResult: cachesResult
+    ) {
+      if hidesSensitiveContent {
+        let mutable = NSMutableAttributedString(attributedString: attributed)
+        HistoryPreviewSymbolAppearance.applyMaskStyle(
+          to: mutable,
+          text: mutable.string,
+          font: captionFont,
+          in: titleField,
+          hidesSensitiveContent: true
+        )
+        titleField.attributedStringValue = mutable
+      } else {
+        titleField.attributedStringValue = attributed
+      }
+    } else if hidesSensitiveContent {
+      titleField.font = captionFont
+      titleField.textColor = .labelColor
+      SensitiveContent.applyMaskStyle(
+        to: titleField,
+        text: title,
+        hidesSensitiveContent: true
+      )
+    } else {
+      titleField.font = captionFont
+      titleField.textColor = .labelColor
+      titleField.stringValue = title
+    }
     toolTip = hidesSensitiveContent ? nil : title
     if hidesSensitiveContent {
       let stripped = SensitiveContent.strippingMasks(from: title)
@@ -1067,6 +1098,12 @@ final class HistoryTileView: NSView {
       cardView.addSubview(subview)
     }
   }
+
+  #if DEBUG
+  var captionForTesting: NSAttributedString {
+    titleField.attributedStringValue
+  }
+  #endif
 }
 
 /// The rounded card of a tile. It clips the picture to its corners and draws

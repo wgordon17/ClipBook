@@ -262,16 +262,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   var statusItemPresentation: (label: String, isPausedIcon: Bool) {
-    Self.statusItemPresentation(isPaused: model.isPaused, storeLockState: model.storeLockState)
+    Self.statusItemPresentation(
+      isPaused: model.isPaused,
+      storeLockState: model.storeLockState,
+      hasSuspiciousUnicodeWarning: model.hasSuspiciousUnicodeWarning
+    )
   }
 
   static func statusItemPresentation(
     isPaused: Bool,
-    storeLockState: StoreLockState
+    storeLockState: StoreLockState,
+    hasSuspiciousUnicodeWarning: Bool = false
   ) -> (label: String, isPausedIcon: Bool) {
-    let label = storeLockState != .unlocked
-      ? "ClipBook — \(PersistenceErrorLocalization.statusTitle(for: storeLockState))"
-      : "ClipBook"
+    let label: String
+    if storeLockState != .unlocked {
+      label = "ClipBook — \(PersistenceErrorLocalization.statusTitle(for: storeLockState))"
+    } else if hasSuspiciousUnicodeWarning {
+      label = L10n.string("ClipBook – a recent copy contains suspicious hidden characters")
+    } else {
+      label = "ClipBook"
+    }
     return (label: label, isPausedIcon: isPaused || storeLockState != .unlocked)
   }
 
@@ -289,10 +299,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let presentation = statusItemPresentation
-    item.button?.image = Self.statusBarImage(isPaused: presentation.isPausedIcon)
+    let hasWarning = model.storeLockState == .unlocked && model.hasSuspiciousUnicodeWarning
+    let label = presentation.label
+    item.button?.image = Self.statusBarImage(isPaused: presentation.isPausedIcon, hasWarning: hasWarning)
     item.button?.imagePosition = .imageOnly
-    item.button?.toolTip = presentation.label
-    item.button?.setAccessibilityLabel(presentation.label)
+    item.button?.toolTip = label
+    item.button?.setAccessibilityLabel(label)
     if model.preferences.openHistoryOnMenuBarIconClick {
       // A click toggles the history window, and the menu is attached only for
       // as long as a right-click or Control-click shows it. The action is sent
@@ -338,6 +350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       .store(in: &statusCancellables)
 
     coordinator.$licenseState
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        self?.configureStatusItem()
+      }
+      .store(in: &statusCancellables)
+
+    model.$hasSuspiciousUnicodeWarning
+      .removeDuplicates()
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         self?.configureStatusItem()
@@ -494,8 +514,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     return item
   }
   
-  private static func statusBarImage(isPaused: Bool) -> NSImage? {
-    let imageName = isPaused ? "PausedStatusBarIcon" : "StatusBarIcon"
+  static func statusBarImageName(isPaused: Bool, hasWarning: Bool) -> String {
+    if hasWarning {
+      return "WarningStatusBarIcon"
+    }
+    return isPaused ? "PausedStatusBarIcon" : "StatusBarIcon"
+  }
+
+  private static func statusBarImage(isPaused: Bool, hasWarning: Bool) -> NSImage? {
+    let imageName = statusBarImageName(isPaused: isPaused, hasWarning: hasWarning)
     let image = NSImage(named: imageName)
     image?.isTemplate = true
     return image

@@ -38,6 +38,7 @@ enum ClipboardTextTransform: CaseIterable {
   case removeAllSpacing
   case removeDuplicateLines
   case removeExtraSpaces
+  case removeHiddenUnicode
   case removeWhitespaces
   case reverseWords
   case reverseLines
@@ -164,6 +165,8 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Remove Duplicate Lines")
     case .removeExtraSpaces:
       return L10n.string("Remove Extra Spaces")
+    case .removeHiddenUnicode:
+      return L10n.string("Remove Hidden Unicode")
     case .removeWhitespaces:
       return L10n.string("Remove Whitespaces")
     case .reverseWords:
@@ -317,6 +320,8 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Keep only unique lines.")
     case .removeExtraSpaces:
       return L10n.string("Collapse multiple spaces into one, preserve line breaks.")
+    case .removeHiddenUnicode:
+      return L10n.string("Remove invisible characters such as zero-width spaces, text direction overrides and hidden tag text.")
     case .removeWhitespaces:
       return L10n.string("Remove all spaces and whitespace characters.")
     case .reverseWords:
@@ -473,6 +478,8 @@ enum ClipboardTextTransform: CaseIterable {
       return Self.removingDuplicateLines(from: text)
     case .removeExtraSpaces:
       return Self.removingExtraSpaces(from: text)
+    case .removeHiddenUnicode:
+      return HiddenUnicode.removingHiddenCharacters(from: text)
     case .removeWhitespaces:
       return String(text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
     case .reverseWords:

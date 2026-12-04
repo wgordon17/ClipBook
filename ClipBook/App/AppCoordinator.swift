@@ -78,6 +78,7 @@ final class AppCoordinator: ObservableObject {
   private var deferredRecognitionsDuringArchive: [(id: ClipboardItem.ID, content: RecognizedImageContent)] = []
   private var areGlobalShortcutsSuspended = false
   private var hasBoundLifecycleObservers = false
+  private var managesProcessUnicodeContext = false
   @Published private(set) var licenseState: LicensingService.State = .unavailable
   @Published private(set) var trialNotice: TrialNotice?
   /// Fires when something tried to use an item while the history is read-only,
@@ -135,6 +136,11 @@ final class AppCoordinator: ObservableObject {
         self?.updateTrialNotice()
       }
       .store(in: &cancellables)
+    historyPanelDidShow
+      .sink { [weak self] in
+        self?.model.hasSuspiciousUnicodeWarning = false
+      }
+      .store(in: &cancellables)
   }
   
   func loadAndReconcilePreferences() {
@@ -158,6 +164,7 @@ final class AppCoordinator: ObservableObject {
     refreshLicensingState()
     model.historySortOption = HistorySortOption(preferenceValue: model.preferences.historySortOption)
     model.isHistorySortReversed = model.preferences.isHistorySortReversed
+    managesProcessUnicodeContext = true
     applyLanguage()
     applyUpdatePreferences()
     var shouldSavePreferences = false
@@ -187,6 +194,7 @@ final class AppCoordinator: ObservableObject {
       hasBoundLifecycleObservers = true
       observeWakeForExpiredItems()
       observeTrashVisibility()
+      observeLocaleChanges()
     }
     configurePanel()
     configureShortcuts()
@@ -304,6 +312,10 @@ final class AppCoordinator: ObservableObject {
   @discardableResult
   private func syncStoreLockState() -> StoreLockState {
     let current = historyStore.lockState
+    if current != .unlocked {
+      HiddenUnicodeCache.removeAll()
+      model.hasSuspiciousUnicodeWarning = false
+    }
     if model.storeLockState != current {
       model.storeLockState = current
     }
@@ -684,6 +696,9 @@ final class AppCoordinator: ObservableObject {
             return
           }
           self.deferredRecognitionsDuringArchive.removeAll()
+          HistoryRowTextCache.removeAll()
+          SensitiveContent.removeAll()
+          HiddenUnicodeCache.removeAll()
           ImageAssetThumbnailLoader.shared.removeThumbnails(inDirectory: self.supportDirectory)
           // Checked before anything can run the retention check again, which
           // would delete the expired items without asking.
@@ -842,6 +857,9 @@ final class AppCoordinator: ObservableObject {
 
     preferencesStore.save(current)
     preferencesStore.saveForkPreferences(model.forkPreferences)
+    if !model.forkPreferences.warnsAboutSuspiciousUnicode {
+      model.hasSuspiciousUnicodeWarning = false
+    }
     if changes.appearance {
       applyAppearance()
     }
@@ -1046,6 +1064,7 @@ final class AppCoordinator: ObservableObject {
       model.remove(Set(deletedItems.map(\.id)))
       HistoryRowTextCache.removeAll()
       SensitiveContent.removeAll()
+      HiddenUnicodeCache.removeAll()
       for item in deletedItems where item.isSVGText {
         SVGImageRenderer.shared.removeRendering(for: item.id)
       }
@@ -1621,6 +1640,7 @@ final class AppCoordinator: ObservableObject {
     model.remove(deletedItemIDs)
     HistoryRowTextCache.removeAll()
     SensitiveContent.removeAll()
+    HiddenUnicodeCache.removeAll()
     for id in deletedItemIDs {
       SVGImageRenderer.shared.removeRendering(for: id)
     }
@@ -2204,6 +2224,22 @@ final class AppCoordinator: ObservableObject {
       .store(in: &cancellables)
   }
 
+  private func observeLocaleChanges() {
+    NotificationCenter.default
+      .publisher(for: NSLocale.currentLocaleDidChangeNotification)
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self,
+              self.managesProcessUnicodeContext,
+              self.refreshHiddenUnicodeContext() else {
+          return
+        }
+        self.cancelInFlightLinkPreviewTasks()
+        self.model.localizationRevision = UUID()
+      }
+      .store(in: &cancellables)
+  }
+
   /// Items also expire while nothing is being copied, so the check repeats
   /// on a timer in addition to running after each capture.
   private func scheduleRetentionChecks() {
@@ -2429,6 +2465,7 @@ final class AppCoordinator: ObservableObject {
         HistoryRowTextCache.removeAll()
       }
       SensitiveContent.removeAll()
+      HiddenUnicodeCache.removeAll()
       SVGImageRenderer.shared.removeRendering(for: updated.id)
     }
   }
@@ -2641,6 +2678,7 @@ final class AppCoordinator: ObservableObject {
     updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
     let convertsAssets = !shouldDeferImageAssetConversion(for: updated)
     let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: convertsAssets)
+    HiddenUnicodeCache.invalidate(itemID: saved.id)
     reconcileSideEffectsAfterItemMutation(previous: item, updated: saved)
     model.replace(saved)
   }
@@ -2881,9 +2919,17 @@ final class AppCoordinator: ObservableObject {
     return true
   }
 
+  static func autoLoadsLinkPreview(for item: ClipboardItem, showsPreviews: Bool) -> Bool {
+    showsPreviews
+      && item.kind == .link
+      && !HiddenUnicodeCache.report(
+        for: item,
+        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+      ).hasAlert
+  }
+
   func loadLinkPreviewIfNeeded(for item: ClipboardItem) {
-    guard model.preferences.showPreviewForLinks,
-          item.kind == .link,
+    guard Self.autoLoadsLinkPreview(for: item, showsPreviews: model.preferences.showPreviewForLinks),
           !SensitiveContent.shouldEncryptAtRest(item),
           item.linkPreviewDetails == nil,
           pendingLinkPreviewModelUpdatesByItemID[item.id] == nil else {
@@ -2992,6 +3038,12 @@ final class AppCoordinator: ObservableObject {
     } else {
       resolvedItem = item
     }
+    if !force {
+      guard Self.autoLoadsLinkPreview(for: resolvedItem, showsPreviews: model.preferences.showPreviewForLinks),
+            !SensitiveContent.shouldEncryptAtRest(resolvedItem) else {
+        return
+      }
+    }
     guard let url = resolvedItem.browserURL else {
       return
     }
@@ -3010,12 +3062,12 @@ final class AppCoordinator: ObservableObject {
           return
         }
 
-        self.persistLinkPreview(preview, itemID: item.id, url: url)
+        self.persistLinkPreview(preview, itemID: item.id, url: url, force: force)
       }
     }
   }
 
-  private func persistLinkPreview(_ preview: LinkPreview?, itemID: ClipboardItem.ID, url: URL) {
+  private func persistLinkPreview(_ preview: LinkPreview?, itemID: ClipboardItem.ID, url: URL, force: Bool) {
     guard !isHistoryArchiveOperationRunning else {
       return
     }
@@ -3029,17 +3081,20 @@ final class AppCoordinator: ObservableObject {
     }
 
     let normalizedURL = ClipboardItem.normalizedLinkContentKey(for: url)
-    let currentBrowserURL: URL?
-    if let fastURL = updated.browserURL {
-      currentBrowserURL = fastURL
-    } else if !updated.isContentLoaded {
-      currentBrowserURL = (try? loadingContent(of: updated, scope: .body))?.browserURL
+    let hydratedUpdated: ClipboardItem? = if updated.browserURL != nil || updated.isContentLoaded {
+      updated
     } else {
-      currentBrowserURL = nil
+      try? loadingContent(of: updated, scope: .body)
     }
-    guard let currentBrowserURL,
+    guard let latestItem = hydratedUpdated,
+          let currentBrowserURL = latestItem.browserURL,
           ClipboardItem.normalizedLinkContentKey(for: currentBrowserURL) == normalizedURL else {
       return
+    }
+    if !force {
+      guard Self.autoLoadsLinkPreview(for: latestItem, showsPreviews: model.preferences.showPreviewForLinks) else {
+        return
+      }
     }
     let wasAlreadyEncrypted = SensitiveContent.shouldEncryptAtRest(updated)
     var candidate = updated
@@ -3093,6 +3148,11 @@ final class AppCoordinator: ObservableObject {
       )
       updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
       let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: false)
+      if !wasAlreadyEncrypted && encryptAssets {
+        HistoryRowTextCache.removeAll()
+        SensitiveContent.removeAll()
+        HiddenUnicodeCache.removeAll()
+      }
       if saved.expiresAt != nil {
         deleteExpiredItems()
       }
@@ -3505,6 +3565,7 @@ final class AppCoordinator: ObservableObject {
     }
     if !deletedIDs.isEmpty {
       model.remove(deletedIDs)
+      HiddenUnicodeCache.removeAll()
     }
   }
 
@@ -3929,6 +3990,16 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
+  @discardableResult
+  func refreshHiddenUnicodeContext(preferredLanguages: [String] = Locale.preferredLanguages) -> Bool {
+    let next = HiddenUnicodeContext.make(languageIdentifiers: preferredLanguages + [L10n.languageIdentifier])
+    guard next != HiddenUnicodeCache.context else {
+      return false
+    }
+    HiddenUnicodeCache.context = next
+    return true
+  }
+
   private func applyLanguage() {
     let previousLanguage = L10n.languageIdentifier
     L10n.setLanguage(model.preferences.language)
@@ -3936,9 +4007,20 @@ final class AppCoordinator: ObservableObject {
     if model.preferences.language != appliedLanguage {
       model.preferences.language = appliedLanguage
     }
-    if previousLanguage != appliedLanguage {
+    let didChangeUnicodeContext = managesProcessUnicodeContext ? refreshHiddenUnicodeContext() : false
+    if didChangeUnicodeContext {
+      cancelInFlightLinkPreviewTasks()
+    }
+    if previousLanguage != appliedLanguage || didChangeUnicodeContext {
       model.localizationRevision = UUID()
     }
+  }
+
+  private func cancelInFlightLinkPreviewTasks() {
+    for task in linkPreviewTasksByItemID.values {
+      task.cancel()
+    }
+    linkPreviewTasksByItemID.removeAll()
   }
   
   private func showAccessibilityAlertIfNeeded(_ error: Error) {
@@ -3967,6 +4049,10 @@ final class AppCoordinator: ObservableObject {
   // they ignore the preferences the user is currently editing.
   func previewSound(_ effect: SoundEffect) {
     soundService.play(effect)
+  }
+
+  func previewSuspiciousUnicodeAlertSound(_ name: String) {
+    soundService.playSystemSound(named: name)
   }
 }
 
@@ -4016,7 +4102,20 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       deleteExpiredItems()
     }
     resetPasteNextPointer()
-    playSound(.copy)
+    let isSuspicious = model.forkPreferences.warnsAboutSuspiciousUnicode
+      && HiddenUnicodeCache.report(
+        for: item,
+        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+      ).hasAlert
+    if isSuspicious {
+      soundService.playSystemSound(named: model.forkPreferences.suspiciousUnicodeAlertSound)
+      highlightMenuBarIcon?()
+      if historyWindow?.isVisible != true {
+        model.hasSuspiciousUnicodeWarning = true
+      }
+    } else {
+      playSound(.copy)
+    }
     capturedClipboardItems.send(item)
   }
 
@@ -4066,6 +4165,7 @@ extension AppCoordinator: PasteboardMonitorDelegate {
 
       if outcome.purged || upgradedImageToEncrypted || upgradedFileToEncrypted {
         SensitiveContent.removeAll()
+        HiddenUnicodeCache.removeAll()
         SVGImageRenderer.shared.removeRendering(for: itemID)
       }
 

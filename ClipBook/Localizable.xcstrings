@@ -119,6 +119,52 @@
         }
       }
     },
+    "%1$@ letter that looks like the Latin “%2$@”." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@-Buchstabe, der wie das lateinische „%2$@“ aussieht."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ letter that looks like the Latin “%2$@”."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letra %1$@ que se parece a la «%2$@» latina."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lettera %1$@ che assomiglia alla «%2$@» latina."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ラテン文字の「%2$@」に似た%1$@文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letra %1$@ que se parece com o “%2$@” latino."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "看起来像拉丁字母“%2$@”的%1$@字母。"
+          }
+        }
+      }
+    },
     "%@ cannot be edited." : {
       "localizations" : {
         "de" : {
@@ -3658,6 +3704,52 @@
         }
       }
     },
+    "A run of invisible characters that can carry hidden data." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Folge unsichtbarer Zeichen, die verborgene Daten enthalten kann."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A run of invisible characters that can carry hidden data."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una secuencia de caracteres invisibles que puede transportar datos ocultos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una sequenza di caratteri invisibili che può contenere dati nascosti."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隠しデータを運ぶことができる不可視文字の連続。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma sequência de caracteres invisíveis que pode carregar dados ocultos."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一串可能携带隐藏数据的不可见字符。"
+          }
+        }
+      }
+    },
     "About" : {
       "localizations" : {
         "de" : {
@@ -4453,6 +4545,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "添加到所选项"
+          }
+        }
+      }
+    },
+    "Alert sound" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warnton"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alert sound"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sonido de alerta"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suono di avviso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "警告音"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Som de alerta"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示音"
           }
         }
       }
@@ -6792,6 +6930,52 @@
         }
       }
     },
+    "ClipBook – a recent copy contains suspicious hidden characters" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – eine kürzlich kopierte Textstelle enthält verdächtige unsichtbare Zeichen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – a recent copy contains suspicious hidden characters"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook: una copia reciente contiene caracteres ocultos sospechosos"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – una copia recente contiene caratteri nascosti sospetti"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – 最近コピーした内容に不審な非表示文字が含まれています"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – uma cópia recente contém caracteres ocultos suspeitos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ClipBook – 最近复制的内容包含可疑的隐藏字符"
+          }
+        }
+      }
+    },
     "ClipBook Activation Error" : {
       "comment" : "Subject line of an email to support@clipbook.app for help with activating ClipBook.",
       "isCommentAutoGenerated" : true
@@ -7687,6 +7871,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "紧凑模式"
+          }
+        }
+      }
+    },
+    "Contains hidden or lookalike characters" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enthält versteckte oder ähnlich aussehende Zeichen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contains hidden or lookalike characters"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contiene caracteres ocultos o visualmente similares"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contiene caratteri nascosti o simili nell’aspetto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "非表示文字または見た目が似た文字が含まれています"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contém caracteres ocultos ou visualmente semelhantes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含隐藏字符或外观相似的字符"
+          }
+        }
+      }
+    },
+    "Control character: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Steuerzeichen: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Control character: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter de control: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere di controllo: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "制御文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere de controle: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "控制字符：%@"
           }
         }
       }
@@ -10789,6 +11065,52 @@
     "Encode text to Base64." : {
 
     },
+    "Encoded web address containing lookalike %@ letters." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Codierte Webadresse mit ähnlich aussehenden %@-Buchstaben."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encoded web address containing lookalike %@ letters."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dirección web codificada que contiene letras %@ similares."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indirizzo web codificato contenente lettere %@ simili."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "紛らわしい%@文字を含むエンコードされたWebアドレス。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endereço web codificado contendo letras %@ semelhantes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含外观相似的%@字母的编码网址。"
+          }
+        }
+      }
+    },
     "English" : {
       "comment" : "A language option in the user interface.",
       "isCommentAutoGenerated" : true,
@@ -12674,6 +12996,98 @@
       "comment" : "Title",
       "isCommentAutoGenerated" : true
     },
+    "Hidden tag characters that spell: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verborgene Tag-Zeichen, die Folgendes ergeben: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hidden tag characters that spell: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caracteres de etiqueta ocultos que deletrean: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caratteri tag nascosti che compongono: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "次の文字列を表す隠しタグ文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caracteres de tag ocultos que soletram: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拼写出以下内容的隐藏标签字符：%@"
+          }
+        }
+      }
+    },
+    "Hidden variation selectors that can carry data." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verborgene Variationsselektoren, die Daten enthalten können."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hidden variation selectors that can carry data."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selectores de variación ocultos que pueden transportar datos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selettori di variazione nascosti che possono contenere dati."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データを運ぶことができる隠し異体字セレクタ。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seletores de variação ocultos que podem carregar dados."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可能携带数据的隐藏变体选择符。"
+          }
+        }
+      }
+    },
     "Hide Details" : {
       "localizations" : {
         "de" : {
@@ -13836,6 +14250,144 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "输入光标"
+          }
+        }
+      }
+    },
+    "Invisible character inside a web address." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen in einer Webadresse."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character inside a web address."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible dentro de una dirección web."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile all'interno di un indirizzo web."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Webアドレス内の不可視文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível dentro de um endereço web."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网址中的不可见字符。"
+          }
+        }
+      }
+    },
+    "Invisible character that code can use as a name." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen, das Code als Namen verwenden kann."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character that code can use as a name."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible que el código puede usar como nombre."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile che il codice può usare come nome."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コードで名前として使用できる不可視文字。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível que o código pode usar como nome."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代码可用作名称的不可见字符。"
+          }
+        }
+      }
+    },
+    "Invisible character: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbares Zeichen: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invisible character: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carácter invisible: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carattere invisibile: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可視文字: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caractere invisível: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可见字符：%@"
           }
         }
       }
@@ -16546,6 +17098,98 @@
         }
       }
     },
+    "No-break space between words, used often enough to be a possible AI-text watermark: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschütztes Leerzeichen zwischen Wörtern, das häufig genug vorkommt, um ein mögliches KI-Text-Wasserzeichen zu sein: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No-break space between words, used often enough to be a possible AI-text watermark: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Espacio duro entre palabras, usado con suficiente frecuencia para ser una posible marca de agua de texto de IA: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spazio unificatore tra parole, usato abbastanza spesso da essere una possibile filigrana di testo AI: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "単語間のノーブレークスペース。AI生成テキストの透かしである可能性がある頻度で使用されています: %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Espaço inquebrável entre palavras, usado com frequência suficiente para ser uma possível marca d'água de texto de IA: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单词之间的不换行空格，出现频率足以成为潜在的 AI 文本水印：%@"
+          }
+        }
+      }
+    },
+    "None" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keiner"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "None"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ninguno"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessuno"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "なし"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nenhum"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无"
+          }
+        }
+      }
+    },
     "Normalize Whitespace" : {
       "localizations" : {
         "de" : {
@@ -19243,6 +19887,52 @@
         }
       }
     },
+    "Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spielt einen Ton ab und markiert das Menüleisten-Symbol, wenn du Text kopierst, der seine Leserichtung verbirgt, Text in unsichtbaren Zeichen versteckt oder eine täuschend ähnliche Webadresse oder einen Namen im Code enthält. Verborgene Zeichen werden im Verlauf immer angezeigt."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduce un sonido y marca el icono de la barra de menús al copiar texto que oculta su dirección, oculta texto en caracteres invisibles o contiene una dirección web o un nombre en código con caracteres similares. Los caracteres ocultos siempre se muestran en el historial."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riproduce un suono e contrassegna l'icona nella barra dei menu quando copi testo che nasconde la direzione, cela testo in caratteri invisibili o contiene un indirizzo web o un nome nel codice con caratteri simili. I caratteri nascosti sono sempre mostrati nella cronologia."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "方向を隠すテキスト、見えない文字に隠されたテキスト、または紛らわしいWebアドレスやコード内の名前を含むテキストをコピーしたときに、サウンドを再生してメニューバーアイコンにマークを付けます。隠し文字は履歴に常に表示されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduz um som e marca o ícone da barra de menus quando você copia texto que oculta sua direção, esconde texto em caracteres invisíveis ou contém um endereço web ou nome em código parecido. Caracteres ocultos são sempre exibidos no histórico."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当你复制隐藏文字方向、在不可见字符中隐藏文本，或包含形似网址或代码名称的文本时，播放声音并标记菜单栏图标。隐藏字符始终会在历史记录中显示。"
+          }
+        }
+      }
+    },
     "Play sound on copy" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -19286,6 +19976,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在副本上播放声音"
+          }
+        }
+      }
+    },
+    "Played instead of the copy sound, even when sound effects are off." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird anstelle des Kopiertons abgespielt, auch wenn Toneffekte ausgeschaltet sind."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Played instead of the copy sound, even when sound effects are off."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se reproduce en lugar del sonido de copia, incluso cuando los efectos de sonido están desactivados."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Viene riprodotto al posto del suono di copia, anche quando gli effetti sonori sono disattivati."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "効果音がオフの場合でも、コピー音の代わりに再生されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproduzido em vez do som de cópia, mesmo quando os efeitos sonoros estiverem desativados."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即使关闭了音效，也会替代复制提示音播放。"
           }
         }
       }
@@ -20382,6 +21118,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从所选项中移除"
+          }
+        }
+      }
+    },
+    "Remove Hidden Unicode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verstecktes Unicode entfernen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Hidden Unicode"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar Unicode oculto"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi Unicode nascosto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "非表示のUnicodeを削除"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remover Unicode oculto"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除隐藏的 Unicode"
+          }
+        }
+      }
+    },
+    "Remove invisible characters such as zero-width spaces, text direction overrides and hidden tag text." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsichtbare Zeichen wie Zero-Width-Leerzeichen, Textrichtungs-Overrides und versteckten Tag-Text entfernen."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove invisible characters such as zero-width spaces, text direction overrides and hidden tag text."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elimina caracteres invisibles como espacios de ancho cero, anulaciones de dirección del texto y texto de etiquetas oculto."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuove i caratteri invisibili come spazi a larghezza zero, forzature della direzione del testo e testo di tag nascosto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゼロ幅スペース、文字方向の強制指定、非表示のタグテキストなどの不可視文字を削除します。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove caracteres invisíveis como espaços de largura zero, substituições de direção de texto e texto de tag oculto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除零宽空格、文本方向覆盖字符和隐藏标签文本等不可见字符。"
           }
         }
       }
@@ -24532,6 +25360,52 @@
         }
       }
     },
+    "Text direction control: it can change the order text is displayed in." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Textrichtungs-Steuerzeichen: Es kann die Anzeigereihenfolge von Text ändern."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text direction control: it can change the order text is displayed in."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Control de dirección del texto: puede cambiar el orden en que se muestra el texto."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controllo direzione del testo: può cambiare l'ordine in cui il testo viene visualizzato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テキスト方向制御文字: テキストの表示順序を変更できます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controle de direção do texto: pode alterar a ordem de exibição do texto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文本方向控制符：可更改文本的显示顺序。"
+          }
+        }
+      }
+    },
     "Texts" : {
       "localizations" : {
         "de" : {
@@ -26492,6 +27366,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在等待你按下…"
+          }
+        }
+      }
+    },
+    "Warn about suspicious hidden characters" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vor verdächtigen verborgenen Zeichen warnen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warn about suspicious hidden characters"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advertir sobre caracteres ocultos sospechosos"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avvisa per caratteri nascosti sospetti"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不審な隠し文字について警告"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avisar sobre caracteres ocultos suspeitos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "警告可疑的隐藏字符"
           }
         }
       }

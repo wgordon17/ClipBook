@@ -1,0 +1,39 @@
+name: Unicode Data Freshness
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  check-unicode-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check pinned Unicode data version
+        run: |
+          rc=0
+          msg=$(./scripts/check-unicode-version.sh) || rc=$?
+          if [[ "$msg" == *$'\n'* || "$msg" == *$'\r'* ]]; then
+            printf '%s\n' "Unexpected multiline output from check-unicode-version.sh" >&2
+            exit 2
+          fi
+          if [ "$rc" -eq 1 ]; then
+            if [[ "$msg" =~ ^Unicode\ data\ is\ out\ of\ date:\ pinned\ [0-9]+\.[0-9]+\.[0-9]+,\ latest\ UCD\ [0-9]+\.[0-9]+\.[0-9]+,\ latest\ security\ data\ [0-9]+\.[0-9]+\.[0-9]+\.\ Regenerate\ with\ scripts/GenerateUnicodeData\.swift\ \(see\ README\)\.$ ]]; then
+              printf '%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+              printf '::warning::%s\n' "$msg"
+            else
+              printf '%s\n' "Unexpected out-of-date message format from check-unicode-version.sh" >&2
+              exit 2
+            fi
+          fi
+          exit "$rc"

@@ -4,6 +4,8 @@ struct ForkPreferences: Equatable {
     static let userDefaultsKey = "ClipBookForkPreferencesV1"
 
     var schemaVersion: Int = 1
+    var warnsAboutSuspiciousUnicode: Bool = false
+    var suspiciousUnicodeAlertSound: String = "Basso"
 }
 
 extension ForkPreferences: Codable {
@@ -11,6 +13,8 @@ extension ForkPreferences: Codable {
         let defaults = ForkPreferences()
         let container = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? defaults.schemaVersion
+        warnsAboutSuspiciousUnicode = try container.decodeIfPresent(Bool.self, forKey: .warnsAboutSuspiciousUnicode) ?? defaults.warnsAboutSuspiciousUnicode
+        suspiciousUnicodeAlertSound = try container.decodeIfPresent(String.self, forKey: .suspiciousUnicodeAlertSound) ?? defaults.suspiciousUnicodeAlertSound
     }
 }
 

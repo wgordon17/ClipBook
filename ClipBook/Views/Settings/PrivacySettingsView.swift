@@ -14,6 +14,21 @@ struct PrivacySettingsView: View {
         }
 
         SettingsSectionGroup() {
+            SettingsToggle(
+                title: L10n.string("Warn about suspicious hidden characters"),
+                description: L10n.string("Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history."),
+                isOn: $model.forkPreferences.warnsAboutSuspiciousUnicode
+            )
+            PickerRow(
+                title: L10n.string("Alert sound"),
+                description: L10n.string("Played instead of the copy sound, even when sound effects are off.")
+            ) {
+                suspiciousUnicodeAlertSoundPicker
+            }
+            .disabled(!model.forkPreferences.warnsAboutSuspiciousUnicode)
+        }
+
+        SettingsSectionGroup() {
             SettingsRow(title: L10n.string("Keep confidential content"), description: L10n.string("Passwords and other data that password managers mark as confidential.")) {
                 lifetimePicker(L10n.string("Keep confidential content"), selection: confidentialContentLifetime)
             }
@@ -74,5 +89,32 @@ struct PrivacySettingsView: View {
             get: { model.preferences.sensitiveContentLifetime },
             set: { coordinator.setSensitiveContentLifetime($0) }
         )
+    }
+
+    private var suspiciousUnicodeAlertSoundPicker: some View {
+        let names = SystemSound.names()
+        let selected = model.forkPreferences.suspiciousUnicodeAlertSound
+        let selection = Binding<String>(
+            get: { model.forkPreferences.suspiciousUnicodeAlertSound },
+            set: { name in
+                model.forkPreferences.suspiciousUnicodeAlertSound = name
+                if !name.isEmpty {
+                    coordinator.previewSuspiciousUnicodeAlertSound(name)
+                }
+            }
+        )
+
+        return Picker(L10n.string("Alert sound"), selection: selection) {
+            Text(L10n.string("None")).tag("")
+            Divider()
+            ForEach(names, id: \.self) { name in
+                Text(name).tag(name)
+            }
+            if !selected.isEmpty && !names.contains(selected) {
+                Text(selected).tag(selected)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
     }
 }

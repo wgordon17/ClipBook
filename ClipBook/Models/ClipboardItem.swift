@@ -559,11 +559,12 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
 
         while cursor < scalars.endIndex, skippedUTF16 < maxLeadingWhitespaceScanUTF16Length {
             let scalar = scalars[cursor]
-            guard scalar.properties.isWhitespace else {
+            let v = scalar.value
+            guard v != 0x0B && v != 0x0C && v != 0x85 && scalar.properties.isWhitespace else {
                 break
             }
-            switch scalar.value {
-            case 0x0A, 0x0D, 0x85, 0x2028, 0x2029:
+            switch v {
+            case 0x0A, 0x0D, 0x2028, 0x2029:
                 sawLineBreak = true
             default:
                 break
@@ -572,7 +573,7 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             scalars.formIndex(after: &cursor)
         }
 
-        if cursor == scalars.endIndex || scalars[cursor].properties.isWhitespace {
+        if cursor == scalars.endIndex || (scalars[cursor].value != 0x0B && scalars[cursor].value != 0x0C && scalars[cursor].value != 0x85 && scalars[cursor].properties.isWhitespace) {
             let slice = scalarBoundedSlice(
                 text[text.startIndex...],
                 maxUTF16Length: whitespaceOnlyPreviewUTF16Limit
@@ -1213,6 +1214,16 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
     // newlines rather than rejecting them, so a list of addresses written one
     // per line would otherwise be read as a single link to the first host.
     static func linkURL(from text: String) -> URL? {
+        let scalars = text.unicodeScalars
+        var cursor = scalars.startIndex
+        var leadingWhitespaceUTF16 = 0
+        while cursor < scalars.endIndex, scalars[cursor].properties.isWhitespace {
+            leadingWhitespaceUTF16 += scalars[cursor].utf16.count
+            if leadingWhitespaceUTF16 > maxLeadingWhitespaceScanUTF16Length {
+                return nil
+            }
+            scalars.formIndex(after: &cursor)
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let disallowedCharacters = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
         guard !trimmed.isEmpty,
