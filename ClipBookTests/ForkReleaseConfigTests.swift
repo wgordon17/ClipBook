@@ -114,6 +114,53 @@ import Testing
         #expect(expandedDefaultsDomain == "com.ikryanov.clipbook.v2.debug.fork.sparkle")
     }
 
+    @Test func debugBuildUsesDistinctDisplayNameWhileReleaseKeepsClipBook() throws {
+        #expect(Bundle.main.bundleIdentifier == "com.ikryanov.clipbook.v2.debug")
+        #expect(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String == "ClipBook Debug")
+        #expect(Bundle.main.bundleURL.lastPathComponent == "ClipBook Debug.app")
+
+        // System Settings -> Privacy & Security reads `.app` bundle names via
+        // `FileManager.default.displayName(atPath:)`, not `CFBundleDisplayName`.
+        let fileManagerDisplayName = FileManager.default.displayName(atPath: Bundle.main.bundlePath)
+        let strippedDisplayName = fileManagerDisplayName.hasSuffix(".app")
+            ? String(fileManagerDisplayName.dropLast(4))
+            : fileManagerDisplayName
+        #expect(strippedDisplayName == "ClipBook Debug")
+
+        let pbxprojURL = Self.repoRootURL.appendingPathComponent("ClipBook.xcodeproj/project.pbxproj")
+        let pbxprojData = try Data(contentsOf: pbxprojURL)
+        let rawProject = try PropertyListSerialization.propertyList(from: pbxprojData, options: [], format: nil)
+        let project = try #require(rawProject as? [String: Any])
+        let objects = try #require(project["objects"] as? [String: [String: Any]])
+
+        let appTarget = try #require(
+            objects.values.first { ($0["isa"] as? String) == "PBXNativeTarget" && ($0["name"] as? String) == "ClipBook" }
+        )
+        let configListID = try #require(appTarget["buildConfigurationList"] as? String)
+        let configList = try #require(objects[configListID])
+        let configIDs = try #require(configList["buildConfigurations"] as? [String])
+
+        var settingsByConfigName: [String: [String: Any]] = [:]
+        for configID in configIDs {
+            let config = try #require(objects[configID])
+            let name = try #require(config["name"] as? String)
+            let buildSettings = try #require(config["buildSettings"] as? [String: Any])
+            settingsByConfigName[name] = buildSettings
+        }
+
+        let debugSettings = try #require(settingsByConfigName["Debug"])
+        let releaseSettings = try #require(settingsByConfigName["Release"])
+
+        #expect(debugSettings["INFOPLIST_KEY_CFBundleDisplayName"] as? String == "ClipBook Debug")
+        #expect(debugSettings["PRODUCT_NAME"] as? String == "ClipBook Debug")
+        #expect(debugSettings["PRODUCT_MODULE_NAME"] as? String == "ClipBook")
+        #expect(debugSettings["PRODUCT_BUNDLE_IDENTIFIER"] as? String == "com.ikryanov.clipbook.v2.debug")
+        #expect(releaseSettings["INFOPLIST_KEY_CFBundleDisplayName"] as? String == "ClipBook")
+        #expect(releaseSettings["PRODUCT_NAME"] as? String == "$(TARGET_NAME)")
+        #expect(releaseSettings["PRODUCT_MODULE_NAME"] as? String == "ClipBook")
+        #expect(releaseSettings["PRODUCT_BUNDLE_IDENTIFIER"] as? String == "com.ikryanov.clipbook.v2")
+    }
+
     @Test func publicCodeSigningCertificateParsesWithForkCommonName() throws {
         let certURL = Self.repoRootURL.appendingPathComponent("scripts/ClipBookForkCodeSigning.crt")
         let pem = try String(contentsOf: certURL, encoding: .utf8)

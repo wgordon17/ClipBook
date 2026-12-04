@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_PATH="$ROOT_DIR/ClipBook.xcodeproj"
 SCHEME="ClipBook"
-APP_NAME="ClipBook"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-}"
 CLEAN=0
@@ -55,6 +54,12 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$CONFIGURATION" == "Debug" ]]; then
+  APP_NAME="ClipBook Debug"
+else
+  APP_NAME="ClipBook"
+fi
 
 if [[ -z "$DERIVED_DATA_PATH" ]]; then
   DERIVED_DATA_PATH="$ROOT_DIR/DerivedData/$CONFIGURATION"

@@ -367,7 +367,7 @@
 				ENABLE_USER_SELECTED_FILES = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ClipBook/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = ClipBook;
+				INFOPLIST_KEY_CFBundleDisplayName = "ClipBook Debug";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -377,7 +377,8 @@
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ikryanov.clipbook.v2.debug;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_MODULE_NAME = ClipBook;
+				PRODUCT_NAME = "ClipBook Debug";
 				REGISTER_APP_GROUPS = NO;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -412,6 +413,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ikryanov.clipbook.v2;
+				PRODUCT_MODULE_NAME = ClipBook;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = NO;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -445,7 +447,7 @@
 					SWIFT_EMIT_LOC_STRINGS = NO;
 					SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 					SWIFT_VERSION = 5.0;
-					TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ClipBook.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ClipBook";
+					TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ClipBook Debug.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ClipBook Debug";
 				};
 				name = Debug;
 			};

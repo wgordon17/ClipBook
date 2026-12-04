@@ -5,7 +5,7 @@
       "type": "lldb",
       "request": "launch",
       "name": "ClipBook",
-      "program": "${workspaceFolder}/DerivedData/Build/Products/Debug/ClipBook.app/Contents/MacOS/ClipBook",
+      "program": "${workspaceFolder}/DerivedData/Build/Products/Debug/ClipBook Debug.app/Contents/MacOS/ClipBook Debug",
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Prepare ClipBook Commercial Debug"
     }

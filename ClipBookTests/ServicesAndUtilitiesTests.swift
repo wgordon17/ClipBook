@@ -1,5 +1,6 @@
 @testable import ClipBook
 import AppKit
+import ApplicationServices
 import Carbon
 import Foundation
 import GRDB
@@ -81,6 +82,64 @@ enum ServicesAndUtilitiesTests {
             service.unregisterAll()
             #expect(!service.hasHandler(for: .showHistory))
             #expect(!service.hasHandler(for: .pasteNext))
+        }
+    }
+
+    @Suite
+    struct AccessibilityPermissionTests {
+        @Test
+        func requestPromptPassesPromptOptionAndReturnsTrustState() throws {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            var receivedOptions: [String: Any]?
+
+            let untrustedResult = AccessibilityPermission.requestPrompt { options in
+                receivedOptions = options as? [String: Any]
+                return false
+            }
+            #expect(untrustedResult == false)
+            #expect(try #require(receivedOptions?[promptKey] as? Bool) == true)
+
+            let trustedResult = AccessibilityPermission.requestPrompt { _ in true }
+            #expect(trustedResult == true)
+        }
+
+        @Test
+        func openSettingsPromptsBeforeOpeningAccessibilityPane() {
+            var events: [String] = []
+            var openedURL: URL?
+
+            AccessibilityPermission.openSettings(
+                promptForAccess: {
+                    events.append("prompt")
+                    return false
+                },
+                openURL: { url in
+                    events.append("open")
+                    openedURL = url
+                    return true
+                }
+            )
+
+            #expect(events == ["prompt", "open"])
+            #expect(openedURL == AccessibilityPermission.settingsURL)
+        }
+
+        @Test
+        func openSettingsOpensAccessibilityPaneEvenWhenAlreadyTrusted() {
+            var events: [String] = []
+
+            AccessibilityPermission.openSettings(
+                promptForAccess: {
+                    events.append("prompt")
+                    return true
+                },
+                openURL: { url in
+                    events.append("open:\(url.absoluteString)")
+                    return true
+                }
+            )
+
+            #expect(events == ["prompt", "open:\(AccessibilityPermission.settingsURL.absoluteString)"])
         }
     }
 
