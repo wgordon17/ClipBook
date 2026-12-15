@@ -2683,14 +2683,13 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 defer { monitor.stop() }
                 var prefs = AppPreferences()
                 prefs.confidentialContentLifetime = ContentLifetime.keep
-                monitor.start(preferences: prefs)
+                monitor.updatePreferences(prefs)
 
                 pasteboard.clearContents()
                 #expect(pasteboard.setData(pngBytes, forType: .png))
                 pasteboard.setData(Data(), forType: PasteboardReader.concealedType)
-                #expect(await TestSupport.waitUntil {
-                    (try? store.fetchAll().contains { $0.kind == .image && $0.id != corruptImageID }) == true
-                })
+                let pollTask = try #require(monitor.poll())
+                await pollTask.value
 
                 let allHeaders = try store.fetchAll()
                 let corruptPlaceholder = try #require(allHeaders.first { $0.id == corruptImageID })

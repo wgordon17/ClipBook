@@ -807,5 +807,41 @@ extension SharedProcessStateTests {
                 #expect(FileManager.default.fileExists(atPath: dragURL2.path), "Active partitioned drag copy must survive expiry sweep")
             }
         }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func previewCacheRegeneratesWhenFileIsEditedWhileGenerationIsInFlightOrInCompletion() async throws {
+            try await TestSupport.withTemporaryDirectory { tempDir in
+                let cacheDir = tempDir.appendingPathComponent("PreviewCacheInFlightEdit", isDirectory: true)
+                let previewCache = FilePreviewCache(directory: cacheDir)
+                let imageURL = tempDir.appendingPathComponent("editable.png")
+                try TestSupport.makePNGData(pixelWidth: 80, pixelHeight: 80, color: .systemRed).write(to: imageURL)
+
+                // Request thumbnail, immediately overwrite with a different signature before the
+                // first generation finishes, and verify the updated request still completes.
+                _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in }
+
+                try TestSupport.makePNGData(pixelWidth: 200, pixelHeight: 100, color: .systemGreen).write(to: imageURL)
+                try FileManager.default.setAttributes(
+                    [.modificationDate: Date().addingTimeInterval(15)],
+                    ofItemAtPath: imageURL.path
+                )
+
+                let updatedImage: NSImage = await withCheckedContinuation { continuation in
+                    var resumed = false
+                    let immediate = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { img in
+                        guard !resumed else { return }
+                        resumed = true
+                        continuation.resume(returning: img)
+                    }
+                    // If the second request somehow hit cache synchronously, resume immediately.
+                    if immediate.size.width > immediate.size.height, !resumed {
+                        resumed = true
+                        continuation.resume(returning: immediate)
+                    }
+                }
+                #expect(updatedImage.size.width > updatedImage.size.height)
+            }
+        }
     }
 }
