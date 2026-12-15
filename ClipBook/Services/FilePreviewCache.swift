@@ -63,7 +63,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
 
   private let directory: URL
   private let fileManager: FileManager
-  private let generationQueue = DispatchQueue(label: "com.clipbook.file-preview-cache", qos: .utility)
+  private let generationQueue: DispatchQueue
   private let pendingLock = NSLock()
   private let imageCache: NSCache<NSString, CachedPreviewEntry> = {
     let cache = NSCache<NSString, CachedPreviewEntry>()
@@ -79,9 +79,14 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private var imageFileCache: [String: Bool] = [:]
   private var canonicalPathCache: [String: String] = [:]
 
-  init(directory: URL, fileManager: FileManager = .default) {
+  init(
+    directory: URL,
+    fileManager: FileManager = .default,
+    generationQueue: DispatchQueue = DispatchQueue(label: "com.clipbook.file-preview-cache", qos: .utility)
+  ) {
     self.directory = directory
     self.fileManager = fileManager
+    self.generationQueue = generationQueue
   }
 
   func image(
