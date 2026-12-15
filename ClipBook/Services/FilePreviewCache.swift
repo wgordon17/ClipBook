@@ -75,6 +75,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private var pathEpochs: [String: UInt64] = [:]
   private var nextGenerationID: UInt64 = 0
   private var inFlightByKey: [String: InFlightEntry] = [:]
+  private var latestGenerationIDByKey: [String: UInt64] = [:]
   private var displaySizeCache: [String: CachedDisplaySize] = [:]
   private var imageFileCache: [String: Bool] = [:]
   private var canonicalPathCache: [String: String] = [:]
@@ -326,6 +327,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
     pendingLock.withLock {
       globalEpoch &+= 1
       pathEpochs.removeAll()
+      latestGenerationIDByKey.removeAll()
       displaySizeCache.removeAll()
       imageFileCache.removeAll()
       canonicalPathCache.removeAll()
@@ -426,7 +428,8 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
       guard let self else {
         return
       }
-      defer { self.endGeneration(forKey: key, id: entry.id) }
+      var didCommit = false
+      defer { self.endGeneration(forKey: key, id: entry.id, didCommit: didCommit) }
 
       guard self.isActiveInFlightGeneration(entry, forKey: key),
             let pngData = Self.renderThumbnailPNGData(from: fileURL, maximumPixelSize: maximumPixelSize),
@@ -442,7 +445,8 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
         return
       }
 
-      self.deliverGeneratedThumbnail(image, for: entry, completion: completion)
+      didCommit = true
+      self.deliverGeneratedThumbnail(image, for: entry, key: key, completion: completion)
     }
   }
 
@@ -547,15 +551,26 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private func deliverGeneratedThumbnail(
     _ image: NSImage,
     for entry: InFlightEntry,
+    key: String,
     completion: @escaping @MainActor (NSImage) -> Void
   ) {
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated {
-        guard let self, self.isGenerationValid(entry) else {
+        guard let self, self.consumePendingDelivery(for: entry, key: key) else {
           return
         }
         completion(image)
       }
+    }
+  }
+
+  private func consumePendingDelivery(for entry: InFlightEntry, key: String) -> Bool {
+    pendingLock.withLock {
+      guard latestGenerationIDByKey[key] == entry.id else {
+        return false
+      }
+      latestGenerationIDByKey.removeValue(forKey: key)
+      return isGenerationValidLocked(entry)
     }
   }
 
@@ -567,12 +582,6 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
 
   private func isActiveInFlightGenerationLocked(_ entry: InFlightEntry, forKey key: String) -> Bool {
     isGenerationValidLocked(entry) && inFlightByKey[key]?.id == entry.id
-  }
-
-  private func isGenerationValid(_ entry: InFlightEntry) -> Bool {
-    pendingLock.withLock {
-      isGenerationValidLocked(entry)
-    }
   }
 
   private func isGenerationValidLocked(_ entry: InFlightEntry) -> Bool {
@@ -764,14 +773,18 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
         startPathEpoch: currentPathEpoch
       )
       inFlightByKey[key] = entry
+      latestGenerationIDByKey[key] = entry.id
       return entry
     }
   }
 
-  private func endGeneration(forKey key: String, id: UInt64) {
+  private func endGeneration(forKey key: String, id: UInt64, didCommit: Bool) {
     pendingLock.withLock {
       if inFlightByKey[key]?.id == id {
         inFlightByKey.removeValue(forKey: key)
+      }
+      if !didCommit, latestGenerationIDByKey[key] == id {
+        latestGenerationIDByKey.removeValue(forKey: key)
       }
     }
   }
