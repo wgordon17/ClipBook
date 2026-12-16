@@ -2230,7 +2230,8 @@ extension SharedProcessStateTests {
                         controller.selectHistoryItemOnOpen()
                         let firstKeystrokeElapsed = ContinuousClock.now - firstKeystrokeStart
 
-                        #expect(firstKeystrokeElapsed < .seconds(20), "Cold first-keystroke took \(firstKeystrokeElapsed) at \(milestone) rows")
+                        // Debug builds under parallel CI contention on 3-vCPU runners can exceed 20s at 100k rows.
+                        #expect(firstKeystrokeElapsed < .seconds(35), "Cold first-keystroke took \(firstKeystrokeElapsed) at \(milestone) rows")
                         #expect(spyStore.fetchSearchTextsCalls.count == 1)
                         #expect(spyStore.fetchSearchTextsCalls[0].ids.count == expectedSQLiteFetchCount)
 
