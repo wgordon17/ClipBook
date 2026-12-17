@@ -807,5 +807,151 @@ extension SharedProcessStateTests {
                 #expect(FileManager.default.fileExists(atPath: dragURL2.path), "Active partitioned drag copy must survive expiry sweep")
             }
         }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func previewCacheReplacesInFlightGenerationWhenFileIsEdited() async throws {
+            try await TestSupport.withTemporaryDirectory { tempDir in
+                let cacheDir = tempDir.appendingPathComponent("PreviewCacheInFlightEdit", isDirectory: true)
+                let generationQueue = DispatchQueue(label: "test.preview-cache.generation")
+                let previewCache = FilePreviewCache(directory: cacheDir, generationQueue: generationQueue)
+                let imageURL = tempDir.appendingPathComponent("editable.png")
+                try TestSupport.makePNGData(pixelWidth: 80, pixelHeight: 80, color: .systemRed).write(to: imageURL)
+
+                let releaseQueue = DispatchSemaphore(value: 0)
+                var queueReleased = false
+                defer {
+                    if !queueReleased {
+                        releaseQueue.signal()
+                    }
+                }
+                await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+                    generationQueue.async {
+                        ready.resume()
+                        releaseQueue.wait()
+                    }
+                }
+
+                var firstCompletionCount = 0
+                _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in
+                    firstCompletionCount += 1
+                }
+
+                try TestSupport.makePNGData(pixelWidth: 200, pixelHeight: 100, color: .systemGreen).write(to: imageURL)
+                try FileManager.default.setAttributes(
+                    [.modificationDate: Date().addingTimeInterval(15)],
+                    ofItemAtPath: imageURL.path
+                )
+
+                let updatedImage: NSImage = await withCheckedContinuation { continuation in
+                    _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { img in
+                        continuation.resume(returning: img)
+                    }
+                    queueReleased = true
+                    releaseQueue.signal()
+                }
+                await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+                    generationQueue.async {
+                        drained.resume()
+                    }
+                }
+
+                #expect(firstCompletionCount == 0, "Stale in-flight generation must not deliver completion after file edit")
+                #expect(updatedImage.size.width > updatedImage.size.height)
+
+                var hitCompletionCount = 0
+                let cachedHit = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in
+                    hitCompletionCount += 1
+                }
+                #expect(cachedHit === updatedImage)
+                #expect(hitCompletionCount == 0)
+            }
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func previewCacheRegeneratesWhenFileIsEditedInCompletionHandler() async throws {
+            try await TestSupport.withTemporaryDirectory { tempDir in
+                let cacheDir = tempDir.appendingPathComponent("PreviewCacheInCompletionEdit", isDirectory: true)
+                let previewCache = FilePreviewCache(directory: cacheDir)
+                let imageURL = tempDir.appendingPathComponent("editable.png")
+                try TestSupport.makePNGData(pixelWidth: 80, pixelHeight: 80, color: .systemRed).write(to: imageURL)
+                let updatedPNGData = try TestSupport.makePNGData(pixelWidth: 200, pixelHeight: 100, color: .systemGreen)
+
+                let (initialImage, regeneratedImage): (NSImage, NSImage) = try await withCheckedThrowingContinuation { continuation in
+                    _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { firstImage in
+                        do {
+                            try updatedPNGData.write(to: imageURL)
+                            try FileManager.default.setAttributes(
+                                [.modificationDate: Date().addingTimeInterval(15)],
+                                ofItemAtPath: imageURL.path
+                            )
+                            _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { secondImage in
+                                continuation.resume(returning: (firstImage, secondImage))
+                            }
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+                #expect(abs(initialImage.size.width - initialImage.size.height) < 1)
+                #expect(regeneratedImage.size.width > regeneratedImage.size.height)
+
+                var hitCompletionCount = 0
+                let cachedHit = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in
+                    hitCompletionCount += 1
+                }
+                #expect(cachedHit === regeneratedImage)
+                #expect(hitCompletionCount == 0)
+            }
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func previewCacheSuppressesPendingDeliveryWhenFileIsEditedAfterCommit() async throws {
+            try await TestSupport.withTemporaryDirectory { tempDir in
+                let cacheDir = tempDir.appendingPathComponent("PreviewCachePostCommitEdit", isDirectory: true)
+                let generationQueue = DispatchQueue(label: "test.preview-cache.post-commit-generation")
+                let previewCache = FilePreviewCache(directory: cacheDir, generationQueue: generationQueue)
+                let imageURL = tempDir.appendingPathComponent("editable.png")
+                try TestSupport.makePNGData(pixelWidth: 80, pixelHeight: 80, color: .systemRed).write(to: imageURL)
+
+                var firstCompletionCount = 0
+                _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in
+                    firstCompletionCount += 1
+                }
+
+                // Finish committing the first thumbnail on generationQueue while holding @MainActor
+                // so its main-queue delivery block stays queued behind this turn.
+                generationQueue.sync {}
+
+                try TestSupport.makePNGData(pixelWidth: 200, pixelHeight: 100, color: .systemGreen).write(to: imageURL)
+                try FileManager.default.setAttributes(
+                    [.modificationDate: Date().addingTimeInterval(15)],
+                    ofItemAtPath: imageURL.path
+                )
+
+                let updatedImage: NSImage = await withCheckedContinuation { continuation in
+                    _ = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { img in
+                        continuation.resume(returning: img)
+                    }
+                }
+                await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+                    generationQueue.async {
+                        drained.resume()
+                    }
+                }
+
+                #expect(firstCompletionCount == 0, "Committed generation must not deliver stale completion after a newer request starts")
+                #expect(updatedImage.size.width > updatedImage.size.height)
+
+                var hitCompletionCount = 0
+                let cachedHit = previewCache.image(forFileAt: imageURL.path, targetSize: CGSize(width: 40, height: 40)) { _ in
+                    hitCompletionCount += 1
+                }
+                #expect(cachedHit === updatedImage)
+                #expect(hitCompletionCount == 0)
+            }
+        }
     }
 }

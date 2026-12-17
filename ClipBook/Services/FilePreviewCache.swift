@@ -5,7 +5,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 nonisolated final class FilePreviewCache: @unchecked Sendable {
-  private struct SourceSignature: Equatable {
+  private struct SourceSignature: Equatable, Sendable {
     let modificationTime: TimeInterval
     let fileSize: Int64
   }
@@ -34,6 +34,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private struct InFlightEntry: Sendable {
     let id: UInt64
     let canonicalPath: String
+    let signature: SourceSignature
     let startGlobalEpoch: UInt64
     let startPathEpoch: UInt64
   }
@@ -62,7 +63,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
 
   private let directory: URL
   private let fileManager: FileManager
-  private let generationQueue = DispatchQueue(label: "com.clipbook.file-preview-cache", qos: .utility)
+  private let generationQueue: DispatchQueue
   private let pendingLock = NSLock()
   private let imageCache: NSCache<NSString, CachedPreviewEntry> = {
     let cache = NSCache<NSString, CachedPreviewEntry>()
@@ -74,13 +75,19 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private var pathEpochs: [String: UInt64] = [:]
   private var nextGenerationID: UInt64 = 0
   private var inFlightByKey: [String: InFlightEntry] = [:]
+  private var latestGenerationIDByKey: [String: UInt64] = [:]
   private var displaySizeCache: [String: CachedDisplaySize] = [:]
   private var imageFileCache: [String: Bool] = [:]
   private var canonicalPathCache: [String: String] = [:]
 
-  init(directory: URL, fileManager: FileManager = .default) {
+  init(
+    directory: URL,
+    fileManager: FileManager = .default,
+    generationQueue: DispatchQueue = DispatchQueue(label: "com.clipbook.file-preview-cache", qos: .utility)
+  ) {
     self.directory = directory
     self.fileManager = fileManager
+    self.generationQueue = generationQueue
   }
 
   func image(
@@ -320,6 +327,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
     pendingLock.withLock {
       globalEpoch &+= 1
       pathEpochs.removeAll()
+      latestGenerationIDByKey.removeAll()
       displaySizeCache.removeAll()
       imageFileCache.removeAll()
       canonicalPathCache.removeAll()
@@ -398,7 +406,11 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
     key: String,
     completion: @escaping @MainActor (NSImage) -> Void
   ) {
-    guard let entry = registerInFlightGeneration(forKey: key, canonicalFilePath: canonicalFilePath) else {
+    guard let entry = registerInFlightGeneration(
+      forKey: key,
+      canonicalFilePath: canonicalFilePath,
+      signature: signature
+    ) else {
       return
     }
 
@@ -416,12 +428,13 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
       guard let self else {
         return
       }
-      defer { self.endGeneration(forKey: key, id: entry.id) }
+      var didCommit = false
+      defer { self.endGeneration(forKey: key, id: entry.id, didCommit: didCommit) }
 
-      guard self.isGenerationValid(entry),
+      guard self.isActiveInFlightGeneration(entry, forKey: key),
             let pngData = Self.renderThumbnailPNGData(from: fileURL, maximumPixelSize: maximumPixelSize),
             let image = NSImage(data: pngData),
-            self.isGenerationValid(entry),
+            self.isActiveInFlightGeneration(entry, forKey: key),
             self.commitStagedThumbnailAtomically(
               pngData: pngData,
               metadata: metadata,
@@ -432,7 +445,8 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
         return
       }
 
-      self.deliverGeneratedThumbnail(image, for: entry, completion: completion)
+      didCommit = true
+      self.deliverGeneratedThumbnail(image, for: entry, key: key, completion: completion)
     }
   }
 
@@ -494,7 +508,7 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
     key: String,
     entry: InFlightEntry
   ) -> StagedCommitOutcome {
-    guard isGenerationValidLocked(entry) else {
+    guard isActiveInFlightGenerationLocked(entry, forKey: key) else {
       return .abortedKeepBothStaged
     }
     let targetImageURL = imageURL(forKey: key)
@@ -514,6 +528,9 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
       pathEpoch: entry.startPathEpoch
     )
     imageCache.setObject(cachedEntry, forKey: key as NSString, cost: cost)
+    // Clear in-flight state before delivering on the main queue so a caller
+    // that immediately edits the file in its completion handler isn't suppressed.
+    inFlightByKey.removeValue(forKey: key)
     return .committed
   }
 
@@ -534,11 +551,12 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
   private func deliverGeneratedThumbnail(
     _ image: NSImage,
     for entry: InFlightEntry,
+    key: String,
     completion: @escaping @MainActor (NSImage) -> Void
   ) {
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated {
-        guard let self, self.isGenerationValid(entry) else {
+        guard let self, self.consumePendingDelivery(for: entry, key: key) else {
           return
         }
         completion(image)
@@ -546,10 +564,24 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
     }
   }
 
-  private func isGenerationValid(_ entry: InFlightEntry) -> Bool {
+  private func consumePendingDelivery(for entry: InFlightEntry, key: String) -> Bool {
     pendingLock.withLock {
-      isGenerationValidLocked(entry)
+      guard latestGenerationIDByKey[key] == entry.id else {
+        return false
+      }
+      latestGenerationIDByKey.removeValue(forKey: key)
+      return isGenerationValidLocked(entry)
     }
+  }
+
+  private func isActiveInFlightGeneration(_ entry: InFlightEntry, forKey key: String) -> Bool {
+    pendingLock.withLock {
+      isActiveInFlightGenerationLocked(entry, forKey: key)
+    }
+  }
+
+  private func isActiveInFlightGenerationLocked(_ entry: InFlightEntry, forKey key: String) -> Bool {
+    isGenerationValidLocked(entry) && inFlightByKey[key]?.id == entry.id
   }
 
   private func isGenerationValidLocked(_ entry: InFlightEntry) -> Bool {
@@ -721,31 +753,38 @@ nonisolated final class FilePreviewCache: @unchecked Sendable {
 
   private func registerInFlightGeneration(
     forKey key: String,
-    canonicalFilePath: String
+    canonicalFilePath: String,
+    signature: SourceSignature
   ) -> InFlightEntry? {
     pendingLock.withLock {
       let currentPathEpoch = pathEpochs[canonicalFilePath] ?? 0
       if let existing = inFlightByKey[key],
          existing.startGlobalEpoch == globalEpoch,
-         existing.startPathEpoch == currentPathEpoch {
+         existing.startPathEpoch == currentPathEpoch,
+         existing.signature == signature {
         return nil
       }
       nextGenerationID &+= 1
       let entry = InFlightEntry(
         id: nextGenerationID,
         canonicalPath: canonicalFilePath,
+        signature: signature,
         startGlobalEpoch: globalEpoch,
         startPathEpoch: currentPathEpoch
       )
       inFlightByKey[key] = entry
+      latestGenerationIDByKey[key] = entry.id
       return entry
     }
   }
 
-  private func endGeneration(forKey key: String, id: UInt64) {
+  private func endGeneration(forKey key: String, id: UInt64, didCommit: Bool) {
     pendingLock.withLock {
       if inFlightByKey[key]?.id == id {
         inFlightByKey.removeValue(forKey: key)
+      }
+      if !didCommit, latestGenerationIDByKey[key] == id {
+        latestGenerationIDByKey.removeValue(forKey: key)
       }
     }
   }
