@@ -16,9 +16,12 @@ final class ItemPreviewFileListView: NSTableView, NSTableViewDataSource, NSTable
   private static let rowIdentifier = NSUserInterfaceItemIdentifier("fileRow")
 
   let filePaths: [String]
+  // Whether the hidden-character reports of the names and folders may be cached.
+  private let cachesResult: Bool
 
-  init(filePaths: [String], frame: NSRect) {
+  init(filePaths: [String], frame: NSRect, cachesResult: Bool = true) {
     self.filePaths = filePaths
+    self.cachesResult = cachesResult
     super.init(frame: frame)
 
     let column = NSTableColumn(identifier: Self.columnIdentifier)
@@ -53,7 +56,7 @@ final class ItemPreviewFileListView: NSTableView, NSTableViewDataSource, NSTable
   }
 
   /// A scroll view showing the list on the background of a text preview.
-  static func makeScrollView(filePaths: [String], frame: NSRect) -> NSScrollView {
+  static func makeScrollView(filePaths: [String], frame: NSRect, cachesResult: Bool = true) -> NSScrollView {
     let scrollView = OverlayScrollView(frame: frame)
     scrollView.hasVerticalScroller = true
     scrollView.drawsBackground = true
@@ -61,7 +64,8 @@ final class ItemPreviewFileListView: NSTableView, NSTableViewDataSource, NSTable
     scrollView.borderType = .noBorder
     scrollView.documentView = ItemPreviewFileListView(
       filePaths: filePaths,
-      frame: NSRect(origin: .zero, size: frame.size)
+      frame: NSRect(origin: .zero, size: frame.size),
+      cachesResult: cachesResult
     )
     return scrollView
   }
@@ -91,7 +95,7 @@ final class ItemPreviewFileListView: NSTableView, NSTableViewDataSource, NSTable
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
     let rowView = tableView.makeView(withIdentifier: Self.rowIdentifier, owner: nil) as? ItemPreviewFileListRowView
       ?? ItemPreviewFileListRowView(identifier: Self.rowIdentifier)
-    rowView.configure(filePath: filePaths[row], topPadding: topPadding(forRow: row))
+    rowView.configure(filePath: filePaths[row], topPadding: topPadding(forRow: row), cachesResult: cachesResult)
     return rowView
   }
 
@@ -106,6 +110,10 @@ final class ItemPreviewFileListRowView: NSView {
   private static let iconSize: CGFloat = 32
   private static let iconSpacing: CGFloat = 8
   private static let labelSpacing: CGFloat = 1
+  private static let nameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+  private static let nameColor = NSColor.labelColor
+  private static let pathFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+  private static let pathColor = NSColor.secondaryLabelColor
 
   private let iconView = NSImageView()
   private let nameField = NSTextField(labelWithString: "")
@@ -118,12 +126,12 @@ final class ItemPreviewFileListRowView: NSView {
 
     iconView.imageScaling = .scaleProportionallyUpOrDown
 
-    nameField.font = .systemFont(ofSize: 13, weight: .medium)
-    nameField.textColor = .labelColor
+    nameField.font = Self.nameFont
+    nameField.textColor = Self.nameColor
     nameField.lineBreakMode = .byTruncatingMiddle
 
-    pathField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-    pathField.textColor = .secondaryLabelColor
+    pathField.font = Self.pathFont
+    pathField.textColor = Self.pathColor
     pathField.lineBreakMode = .byTruncatingMiddle
 
     addSubview(iconView)
@@ -139,13 +147,26 @@ final class ItemPreviewFileListRowView: NSView {
     true
   }
 
-  func configure(filePath: String, topPadding: CGFloat) {
+  func configure(filePath: String, topPadding: CGFloat, cachesResult: Bool = true) {
     let fileURL = URL(fileURLWithPath: filePath)
     iconView.image = FileManager.default.fileExists(atPath: filePath)
       ? NSWorkspace.shared.icon(forFile: filePath)
       : NSImage(systemSymbolName: "questionmark.square.dashed", accessibilityDescription: nil)
-    nameField.stringValue = fileURL.lastPathComponent
-    pathField.stringValue = fileURL.deletingLastPathComponent().path
+    // Hidden and lookalike characters in a name or folder show as tokens.
+    nameField.attributedStringValue = HiddenUnicodeAttributes.label(
+      fileURL.lastPathComponent,
+      font: Self.nameFont,
+      color: Self.nameColor,
+      lineBreakMode: .byTruncatingMiddle,
+      cachesResult: cachesResult
+    )
+    pathField.attributedStringValue = HiddenUnicodeAttributes.label(
+      fileURL.deletingLastPathComponent().path,
+      font: Self.pathFont,
+      color: Self.pathColor,
+      lineBreakMode: .byTruncatingMiddle,
+      cachesResult: cachesResult
+    )
     toolTip = filePath
     self.topPadding = topPadding
     needsLayout = true

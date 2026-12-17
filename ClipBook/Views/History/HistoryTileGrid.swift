@@ -831,11 +831,34 @@ final class HistoryTileView: NSView {
     } else {
       title = rawTitle
     }
-    SensitiveContent.applyMaskStyle(
-      to: titleField,
-      text: title,
-      hidesSensitiveContent: hidesSensitiveContent
-    )
+    let captionFont = HistoryTile.makeCaptionFont()
+    let cachesResult = !hidesSensitiveContent && !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+    if let attributed = HiddenUnicodeTokenStyle.singleLineLabel(
+      title,
+      font: captionFont,
+      color: .labelColor,
+      lineBreakMode: .byTruncatingMiddle,
+      appearance: nil,
+      cachesResult: cachesResult
+    ) {
+      let label = NSMutableAttributedString(attributedString: attributed)
+      HistoryPreviewSymbolAppearance.applyMaskStyle(
+        to: label,
+        text: label.string,
+        font: captionFont,
+        in: titleField,
+        hidesSensitiveContent: hidesSensitiveContent
+      )
+      titleField.attributedStringValue = label
+    } else {
+      titleField.font = captionFont
+      titleField.textColor = .labelColor
+      SensitiveContent.applyMaskStyle(
+        to: titleField,
+        text: title,
+        hidesSensitiveContent: hidesSensitiveContent
+      )
+    }
     toolTip = hidesSensitiveContent ? nil : title
     if hidesSensitiveContent {
       let stripped = SensitiveContent.strippingMasks(from: title)
@@ -1067,6 +1090,12 @@ final class HistoryTileView: NSView {
       cardView.addSubview(subview)
     }
   }
+
+  #if DEBUG
+  var captionForTesting: NSAttributedString {
+    titleField.attributedStringValue
+  }
+  #endif
 }
 
 /// The rounded card of a tile. It clips the picture to its corners and draws

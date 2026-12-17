@@ -61,8 +61,8 @@ final class HistoryItemRowLinkView: HistoryItemRowView {
 
   override func configureContent(item: ClipboardItem, quickPasteIndex: Int?) {
     // The page title and picture of a link say what the hidden address is, so a link with
-    // hidden content is shown as its address alone.
-    guard showsLinkPreview, !hidesSensitiveContent,
+    // hidden content or a hidden-Unicode alert is shown as its address alone.
+    guard showsLinkPreview, !hidesSensitiveContent, !hasHiddenUnicodeAlert,
           let linkPreview, linkPreview.hasVisibleDetails else {
       setLines(primary: makeURLPreviewField(for: item), secondary: nil)
       return

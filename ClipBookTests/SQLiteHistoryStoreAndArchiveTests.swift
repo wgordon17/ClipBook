@@ -2849,6 +2849,63 @@ enum SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
+        func plainToEncryptedUpgradeClearsSensitiveCachesAtCommitOnly() throws {
+            try TestSupport.withTemporaryDirectory { supportDir in
+                let clears = OSAllocatedUnfairLock<Int>(initialState: 0)
+                let hooks = HistoryStoreCacheHooks(
+                    registerSVGTextLoader: { _, _, _ in },
+                    unregisterSVGTextLoader: { _ in },
+                    removeSVGRendering: { _ in },
+                    removeOwnerSVGRenderings: { _ in },
+                    removeThumbnailsForPath: { _ in },
+                    removeThumbnailsInDirectory: { _ in },
+                    removeDragCopiesInDirectory: { _ in },
+                    removeAllSensitiveContentCaches: { clears.withLock { $0 += 1 } }
+                )
+                let store = GRDBHistoryStore(
+                    directory: supportDir,
+                    keyProvider: InMemoryDatabaseKeyProvider(),
+                    cacheHooks: hooks
+                )
+                defer { store.close() }
+
+                let plain = ClipboardItem.fixture(kind: .text, text: "ordinary note")
+                _ = try store.saveAndReconcileItem(plain)
+                let baseline = clears.withLock { $0 }
+
+                // Re-saving an unchanged plain item: no plain -> encrypted flip, no purge.
+                _ = try store.saveAndReconcileItem(plain)
+                #expect(clears.withLock { $0 } == baseline)
+
+                // A flip inside a rolled-back transaction must not purge.
+                struct RollbackSentinel: Error {}
+                #expect(throws: RollbackSentinel.self) {
+                    try store.performInTransaction {
+                        _ = try store.setSensitivity(.sensitive, for: plain.id)
+                        throw RollbackSentinel()
+                    }
+                }
+                #expect(clears.withLock { $0 } == baseline)
+
+                // Existing plain row re-saved as sensitive: purge fires at commit, before close().
+                var flipped = plain
+                flipped.sensitivity = .sensitive
+                _ = try store.saveAndReconcileItem(flipped)
+                #expect(clears.withLock { $0 } == baseline + 1)
+
+                // Already-encrypted row re-saved as sensitive: no flip, no purge.
+                _ = try store.saveAndReconcileItem(flipped)
+                #expect(clears.withLock { $0 } == baseline + 1)
+
+                // setSensitivity path flips a second plain row.
+                let second = try store.saveAndReconcileItem(ClipboardItem.fixture(kind: .text, text: "another note"))
+                #expect(clears.withLock { $0 } == baseline + 1)
+                _ = try store.setSensitivity(.sensitive, for: second.id)
+                #expect(clears.withLock { $0 } == baseline + 2)
+            }
+        }
+
+        @Test
         func existingV5OpenBackfillsSVGPartialIndexAndBatchSyncHelpersHandleEdgeCases() throws {
             try TestSupport.withTemporaryDirectory { supportDir in
                 let keyProvider = InMemoryDatabaseKeyProvider()

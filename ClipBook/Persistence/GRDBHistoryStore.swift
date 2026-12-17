@@ -1843,7 +1843,10 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
         )
         if existing.isEncrypted == false && shouldEncrypt {
             let evictedClipID = item.id
-            writeAssetContext.withLock { $0.evictedSVGClipIDs.append(evictedClipID) }
+            writeAssetContext.withLock {
+                $0.evictedSVGClipIDs.append(evictedClipID)
+                $0.purgeSensitiveCachesOnCommit = true
+            }
         }
         if (existing.isEncrypted == false && shouldEncrypt) || overwroteEncryptedUnsealedMetadata {
             markNeedsFreePageRelease()
