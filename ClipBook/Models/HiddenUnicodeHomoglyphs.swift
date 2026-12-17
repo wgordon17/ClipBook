@@ -190,6 +190,9 @@ nonisolated enum HiddenUnicodeHosts {
     static let maxPieceRawUTF16Length = 4_096
     static let maxLabelUTF16Length = 63
     static let maxHostUTF16Length = 253
+    /// How many out-of-window authorities whose hosts can raise a finding are kept for
+    /// the host rules; hosts that cannot are dropped and never count.
+    static let maxOutOfWindowAuthorities = 512
 
     static func isHostDotScalar(_ v: UInt32) -> Bool {
         v == 0x002E || v == 0x3002 || v == 0xFF0E || v == 0xFF61 || v == 0x2024 || v == 0xFE52
@@ -209,7 +212,30 @@ nonisolated enum HiddenUnicodeHosts {
         var urlRanges: [NSRange] = []
 
         // 1. Scheme-form URLs whose `://` begins inside `window`
-        extractSchemeHosts(in: text, window: window, candidates: &candidates, urlRanges: &urlRanges)
+        let windowTail = extractSchemeHosts(
+            in: text,
+            from: window.startIndex,
+            fromUTF16: window.startUTF16,
+            until: window.endIndex,
+            untilUTF16: Int.max,
+            floorIndex: window.startIndex,
+            maxAuthorities: Int.max,
+            candidates: &candidates,
+            urlRanges: &urlRanges
+        )
+
+        // 1b. Scheme-form URLs whose `://` begins after `window`, up to the 8 MB scan cap and a bounded authority count
+        extractSchemeHosts(
+            in: text,
+            from: windowTail.index,
+            fromUTF16: windowTail.utf16,
+            until: text.unicodeScalars.endIndex,
+            untilUTF16: HiddenUnicode.maxScanUTF16Units,
+            floorIndex: window.startIndex,
+            maxAuthorities: maxOutOfWindowAuthorities,
+            candidates: &candidates,
+            urlRanges: &urlRanges
+        )
 
         // 2. Scheme-less hosts inside `window` outside `urlRanges`
         extractSchemelessHosts(in: text, window: window, urlRanges: urlRanges, candidates: &candidates)
@@ -219,17 +245,24 @@ nonisolated enum HiddenUnicodeHosts {
 
     // MARK: Scheme-form Extraction
 
+    @discardableResult
     private static func extractSchemeHosts(
         in text: String,
-        window: HiddenUnicodeScanWindow,
+        from start: String.UnicodeScalarView.Index,
+        fromUTF16 startUTF16: Int,
+        until end: String.UnicodeScalarView.Index,
+        untilUTF16 endUTF16Limit: Int,
+        floorIndex: String.UnicodeScalarView.Index,
+        maxAuthorities: Int,
         candidates: inout [HostCandidate],
         urlRanges: inout [NSRange]
-    ) {
+    ) -> (index: String.UnicodeScalarView.Index, utf16: Int) {
         let scalars = text.unicodeScalars
-        var cursor = window.startIndex
-        var cursorUTF16 = window.startUTF16
+        var cursor = start
+        var cursorUTF16 = startUTF16
+        var authorityCount = 0
 
-        while cursor < window.endIndex {
+        while cursor < end, cursorUTF16 < endUTF16Limit {
             let s = scalars[cursor]
             let sLen = s.utf16.count
 
@@ -239,7 +272,7 @@ nonisolated enum HiddenUnicodeHosts {
                 if afterColon < scalars.endIndex, scalars[afterColon].value == 0x2F { // '/'
                     let afterFirstSlash = scalars.index(after: afterColon)
                     if afterFirstSlash < scalars.endIndex, scalars[afterFirstSlash].value == 0x2F { // '/'
-                        if let scheme = findSchemeStart(in: scalars, beforeColon: cursor, colonUTF16: cursorUTF16, floorIndex: window.startIndex) {
+                        if let scheme = findSchemeStart(in: scalars, beforeColon: cursor, colonUTF16: cursorUTF16, floorIndex: floorIndex) {
                             let isFileScheme = isCaseInsensitiveFileScheme(scalars: scalars, start: scheme.index, end: cursor)
                             let afterSlashes = scalars.index(after: afterFirstSlash)
                             let afterSlashesUTF16 = cursorUTF16 + 3
@@ -314,9 +347,26 @@ nonisolated enum HiddenUnicodeHosts {
                                 }
                             }
 
+                            // A bounded pass parses only authorities with a non-ASCII scalar, a `%`
+                            // escape or an `xn--` label, and keeps the hosts of an authority only when
+                            // one can raise a finding (`hostCanRaiseFinding`). Only those count toward
+                            // `maxAuthorities`, which bounds the hosts kept for the host rules. Plain-
+                            // ASCII and benign IDN decoys (`münchen.de`, `%61.de`, `xn--mnchen-3ya.de`)
+                            // are parsed and dropped, so they cannot end the pass; parsing is linear in
+                            // the authority, and the pass stops at the scan cap anyway.
+                            var checksAuthority = authStart < authEnd
+                            let isBoundedAuthority = checksAuthority && maxAuthorities != Int.max
+                            if isBoundedAuthority {
+                                checksAuthority = authorityNeedsHostChecks(scalars: scalars, start: authStart, end: authEnd)
+                                if checksAuthority, authorityCount >= maxAuthorities {
+                                    break
+                                }
+                            }
+
                             urlRanges.append(NSRange(location: scheme.utf16, length: urlEndUTF16 - scheme.utf16))
 
-                            if authStart < authEnd {
+                            if checksAuthority {
+                                let firstNewCandidate = candidates.count
                                 parseAuthority(
                                     scalars: scalars,
                                     start: authStart,
@@ -325,6 +375,13 @@ nonisolated enum HiddenUnicodeHosts {
                                     endUTF16: authEndUTF16,
                                     candidates: &candidates
                                 )
+                                if isBoundedAuthority {
+                                    if candidates[firstNewCandidate...].contains(where: hostCanRaiseFinding) {
+                                        authorityCount += 1
+                                    } else {
+                                        candidates.removeSubrange(firstNewCandidate...)
+                                    }
+                                }
                             }
 
                             // Advance search past `urlEnd` (or at least past `://`)
@@ -344,6 +401,7 @@ nonisolated enum HiddenUnicodeHosts {
             cursorUTF16 += sLen
             cursor = scalars.index(after: cursor)
         }
+        return (cursor, cursorUTF16)
     }
 
     private static func findSchemeStart(
@@ -354,24 +412,127 @@ nonisolated enum HiddenUnicodeHosts {
     ) -> (index: String.UnicodeScalarView.Index, utf16: Int)? {
         var idx = colon
         var utf16 = colonUTF16
-        var firstScalarValue: UInt32?
 
         while idx > floorIndex {
             let prev = scalars.index(before: idx)
-            let v = scalars[prev].value
-            if isSchemeChar(v) {
-                idx = prev
-                utf16 -= scalars[prev].utf16.count
-                firstScalarValue = v
-            } else {
+            guard isSchemeChar(scalars[prev].value) else {
                 break
             }
+            idx = prev
+            utf16 -= 1
         }
 
-        guard let first = firstScalarValue, isASCIILetter(first) else {
-            return nil
+        // The scheme starts at its first ASCII letter, so leading digits, `+`, `-` and `.` are skipped.
+        while idx < colon {
+            if isASCIILetter(scalars[idx].value) {
+                return (idx, utf16)
+            }
+            idx = scalars.index(after: idx)
+            utf16 += 1
         }
-        return (idx, utf16)
+        return nil
+    }
+
+    /// Whether an authority could raise a host finding: it holds a scalar outside
+    /// printable ASCII (a lookalike, hidden or control character), a `%` escape,
+    /// or an `xn--` label. Plain-ASCII authorities can never alert.
+    private static func authorityNeedsHostChecks(
+        scalars: String.UnicodeScalarView,
+        start: String.UnicodeScalarView.Index,
+        end: String.UnicodeScalarView.Index
+    ) -> Bool {
+        var labelStartsAt = true
+        var punycodePrefixMatched = 0
+        var idx = start
+        while idx < end {
+            let value = scalars[idx].value
+            if value < 0x21 || value > 0x7E || value == 0x25 { // '%'
+                return true
+            }
+            let lowered = (value >= 0x41 && value <= 0x5A) ? value + 0x20 : value
+            if labelStartsAt || punycodePrefixMatched > 0 {
+                let expected: [UInt32] = [0x78, 0x6E, 0x2D, 0x2D] // "xn--"
+                if lowered == expected[punycodePrefixMatched] {
+                    punycodePrefixMatched += 1
+                    if punycodePrefixMatched == expected.count {
+                        return true
+                    }
+                } else {
+                    punycodePrefixMatched = 0
+                }
+            }
+            // Userinfo pieces split on ':' are host candidates too.
+            labelStartsAt = value == 0x2E || value == 0x40 || value == 0x3A // '.', '@' or ':'
+            idx = scalars.index(after: idx)
+        }
+        return false
+    }
+
+    /// Whether a parsed host can raise a host finding. Its scalars are judged by value,
+    /// after `%`-decoding, and an `xn--` label also by its decoded Punycode: a host can
+    /// when some scalar can (`scalarCanRaiseHostFinding`). Mixed-script, Latin lookalike
+    /// and whole-script lookalike labels all need a lookalike letter or a non-ASCII
+    /// digit, so a host such as `münchen.de`, `%61.de` or `xn--mnchen-3ya.de` cannot.
+    private static func hostCanRaiseFinding(_ candidate: HostCandidate) -> Bool {
+        var label: [UInt32] = []
+        for span in candidate.decodedScalars {
+            let value = span.value
+            if isHostDotScalar(value) || value == 0x40 || value == 0x3A { // '@' or ':'
+                if labelCanRaiseHostFinding(label) {
+                    return true
+                }
+                label.removeAll(keepingCapacity: true)
+            } else {
+                label.append(value)
+            }
+        }
+        return labelCanRaiseHostFinding(label)
+    }
+
+    private static func labelCanRaiseHostFinding(_ label: [UInt32]) -> Bool {
+        if label.contains(where: scalarCanRaiseHostFinding) {
+            return true
+        }
+        guard startsWithXN(label) else {
+            return false
+        }
+        // An undecodable `xn--` label is skipped by the host rules too.
+        let encoded = String(String.UnicodeScalarView(label.dropFirst(4).compactMap(UnicodeScalar.init)))
+        guard let decoded = Punycode.decode(Substring(encoded.lowercased())) else {
+            return false
+        }
+        return decoded.unicodeScalars.contains { scalarCanRaiseHostFinding($0.value) }
+    }
+
+    /// A control character, or a non-ASCII scalar that is default-ignorable or
+    /// invisible (its finding becomes `.hiddenCharacterInHost` inside a host), a
+    /// lookalike letter, a decimal digit, neither a letter nor a mark, or one that
+    /// NFKC folds to something else.
+    private static func scalarCanRaiseHostFinding(_ value: UInt32) -> Bool {
+        if value < 0x21 || value == 0x7F {
+            return true
+        }
+        guard value > 0x7F else {
+            return false
+        }
+        if UnicodeData.isDefaultIgnorable(value)
+            || (Unicode.Scalar(value).map { HiddenUnicode.isInvisibleScalar($0) } ?? false) {
+            return true
+        }
+        return UnicodeData.lookalikes[value] != nil
+            || UnicodeData.isDecimalDigit(value)
+            || !(UnicodeData.isLetter(value) || UnicodeData.isMark(value))
+            || changesUnderNFKC(value)
+    }
+
+    /// The host rules judge labels after NFKC folding, so a scalar that folds to
+    /// something else (a fullwidth `ｘ`, for example) is judged as what it becomes.
+    private static func changesUnderNFKC(_ value: UInt32) -> Bool {
+        guard let scalar = Unicode.Scalar(value) else {
+            return false
+        }
+        let original = String(Character(scalar))
+        return original.precomposedStringWithCompatibilityMapping != original
     }
 
     private static func isCaseInsensitiveFileScheme(
@@ -1088,7 +1249,7 @@ nonisolated enum HiddenUnicodeHosts {
                         continue
                     }
 
-                    // A6 (2b): Check raw decoded punycode text via scalar scanner
+                    // Scan the raw decoded punycode text for hidden characters
                     let decodedEncodedHidden = !HiddenUnicode.scanScalarsOnly(decoded).isEmpty
 
                     let (subPieces, allDecodedPreNFKC) = normalizeDecodedPunycode(
@@ -1219,15 +1380,37 @@ nonisolated enum HiddenUnicodeHosts {
         var stripped: [HostScalarSpan] = []
         stripped.reserveCapacity(rawScalars.count)
         var hasMarks = false
+        var allASCII = true
 
         for span in rawScalars {
             if UnicodeData.isDefaultIgnorable(span.value) {
                 continue
             }
+            if span.value >= 0x80 {
+                allASCII = false
+            }
             if UnicodeData.isMark(span.value) {
                 hasMarks = true
             }
             stripped.append(span)
+        }
+
+        // ASCII needs no NFKC or pre-NFKC lookalike work (lookalike keys are all non-ASCII), only lowercasing and the '.' split.
+        if allASCII {
+            var asciiPieces: [(text: String, scalarRanges: [NSRange], preNFKC: [NormalizedLabel.PreNFKCLookalike])] = [("", [], [])]
+            for span in stripped {
+                if span.value == 0x2E { // '.'
+                    asciiPieces.append(("", [], []))
+                    continue
+                }
+                let lowered = (span.value >= 0x41 && span.value <= 0x5A) ? span.value + 0x20 : span.value
+                asciiPieces[asciiPieces.count - 1].text.unicodeScalars.append(UnicodeScalar(UInt8(lowered)))
+                asciiPieces[asciiPieces.count - 1].scalarRanges.append(span.rawRange)
+            }
+            if asciiPieces.last?.text.isEmpty == true {
+                asciiPieces.removeLast()
+            }
+            return asciiPieces
         }
 
         if hasMarks {
@@ -1237,13 +1420,13 @@ nonisolated enum HiddenUnicodeHosts {
             var pieceIdx = 0
 
             for span in stripped {
-                if let s = UnicodeScalar(span.value) {
-                    str.unicodeScalars.append(s)
+                if let scalar = UnicodeScalar(span.value) {
+                    str.unicodeScalars.append(scalar)
                     let pre = makePreNFKCLookalike(value: span.value, rawRange: span.rawRange)
-                    let singleFolded = String(s).precomposedStringWithCompatibilityMapping.lowercased()
+                    let singleFolded = String(scalar).precomposedStringWithCompatibilityMapping.lowercased()
                     var attachedPre = false
-                    for fs in singleFolded.unicodeScalars {
-                        if fs.value == 0x2E {
+                    for foldedScalar in singleFolded.unicodeScalars {
+                        if foldedScalar.value == 0x2E {
                             pieceIdx += 1
                         } else if let pre, !attachedPre {
                             preByPiece.append((pieceIdx, pre))
@@ -1277,15 +1460,15 @@ nonisolated enum HiddenUnicodeHosts {
             let pre = makePreNFKCLookalike(value: span.value, rawRange: span.rawRange)
             let folded = String(scalar).precomposedStringWithCompatibilityMapping.lowercased()
             var attachedPre = false
-            for fs in folded.unicodeScalars {
-                if fs.value == 0x2E { // '.'
+            for foldedScalar in folded.unicodeScalars {
+                if foldedScalar.value == 0x2E { // '.'
                     pieces.append(("", [], []))
                 } else {
                     if let pre, !attachedPre {
                         pieces[pieces.count - 1].preNFKC.append(pre)
                         attachedPre = true
                     }
-                    pieces[pieces.count - 1].text.unicodeScalars.append(fs)
+                    pieces[pieces.count - 1].text.unicodeScalars.append(foldedScalar)
                     pieces[pieces.count - 1].scalarRanges.append(span.rawRange)
                 }
             }
@@ -1441,7 +1624,7 @@ nonisolated enum HiddenUnicodeHosts {
     }
 }
 
-// MARK: - Homoglyph Rules (A6–A10)
+// MARK: - Homoglyph Rules (hosts and identifiers)
 
 nonisolated enum HiddenUnicodeHomoglyphs {
     private static let tldsByScript: [UnicodeScript: Set<String>] = [
@@ -1481,49 +1664,49 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         .han, .bopomofo, .hiragana, .katakana, .hangul,
     ]
 
-    private static let a10MixedScripts: Set<UnicodeScript> = [
+    private static let identifierMixedScripts: Set<UnicodeScript> = [
         .latin, .cyrillic, .armenian, .cherokee,
     ]
 
-    private static let a10SingleNonLatinScripts: Set<UnicodeScript> = [
+    private static let identifierSingleNonLatinScripts: Set<UnicodeScript> = [
         .cyrillic, .armenian, .cherokee,
     ]
 
     static func scan(
         _ text: String,
         context: HiddenUnicodeContext,
-        phase1Findings: [HiddenUnicodeFinding]
+        scannerFindings: [HiddenUnicodeFinding]
     ) -> (findings: [HiddenUnicodeFinding], lookalikes: [HiddenUnicodeLookalike]) {
         let window = HiddenUnicodeScanWindow.compute(in: text)
         let hostScan = HiddenUnicodeHosts.hosts(in: text, window: window)
 
-        var findings = phase1Findings
+        var findings = scannerFindings
         var lookalikes: [HiddenUnicodeLookalike] = []
 
-        // Sort raw host ranges for O(log H) binary search when rewriting A6 raw findings
+        // Sorted by location so the loop below can binary-search them.
         let sortedHostRanges = hostScan.candidates.map(\.rawRange).sorted { lhs, rhs in
             lhs.location < rhs.location
         }
 
-        // A6 (1): Rewrite raw V1/V3 findings inside raw host ranges to .hiddenCharacterInHost
+        // Rewrite raw invisible and control-character findings inside host ranges to .hiddenCharacterInHost
         if !sortedHostRanges.isEmpty {
-            for i in findings.indices {
-                let f = findings[i]
-                guard !f.isSpan,
-                      f.rule == .invisibleCharacter || f.rule == .controlCharacter else {
+            for index in findings.indices {
+                let finding = findings[index]
+                guard !finding.isSpan,
+                      finding.rule == .invisibleCharacter || finding.rule == .controlCharacter else {
                     continue
                 }
-                if rangeIsInsideAny(f.range, sortedRanges: sortedHostRanges) {
-                    findings[i] = HiddenUnicodeFinding(
-                        range: f.range,
+                if rangeIsInsideAny(finding.range, sortedRanges: sortedHostRanges) {
+                    findings[index] = HiddenUnicodeFinding(
+                        range: finding.range,
                         rule: .hiddenCharacterInHost,
-                        label: f.label
+                        label: finding.label
                     )
                 }
             }
         }
 
-        // Host rules (A6 encoded, A7, A8, A9)
+        // Host rules: encoded hidden characters, mixed-script, Latin lookalike and whole-script lookalike labels
         for candidate in hostScan.candidates {
             evaluateHostCandidate(
                 candidate,
@@ -1533,7 +1716,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
             )
         }
 
-        // Identifier rule (A10)
+        // Identifier rule
         evaluateIdentifiers(
             in: text,
             window: window,
@@ -1554,7 +1737,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         return (findings, lookalikes)
     }
 
-    // MARK: A6–A9 Evaluation
+    // MARK: Host Evaluation
 
     private static func evaluateHostCandidate(
         _ candidate: HostCandidate,
@@ -1562,7 +1745,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         findings: inout [HiddenUnicodeFinding],
         lookalikes: inout [HiddenUnicodeLookalike]
     ) {
-        // A6 (2a): Percent-decoded non-exempt V1/bidi/filler/V3 via scalar scanner
+        // Percent-decoded non-exempt invisible, bidi, filler and control scalars, found via the scalar scanner
         if candidate.decodedScalars.contains(where: \.isPercentDecoded) {
             var decodedText = ""
             decodedText.unicodeScalars.reserveCapacity(candidate.decodedScalars.count)
@@ -1615,7 +1798,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         }
 
         for label in labels {
-            // A6 (2b): Punycode-decoded hidden/bidi/filler/V3
+            // Punycode-decoded hidden, bidi, filler and control scalars
             for hiddenRange in label.encodedHiddenRanges {
                 findings.append(HiddenUnicodeFinding(
                     range: hiddenRange,
@@ -1657,12 +1840,12 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                 }
             }
 
-            // A7: Mixed-script host label
-            var triggeredA7 = false
+            // Mixed-script host label
+            var triggeredMixedScript = false
             if scripts.count > 1 {
                 let isAllowedMix = allowedHostMixes.contains { scripts.isSubset(of: $0) }
                 if !isAllowedMix && (hasAnyLookalikeLetter || hasNonASCIIDecimalDigit) {
-                    triggeredA7 = true
+                    triggeredMixedScript = true
                 } else if isAllowedMix {
                     // Trigger if a Han/Bopomofo/Hiragana/Katakana/Hangul lookalike letter is directly next to an ASCII letter
                     for idx in scalars.indices {
@@ -1676,14 +1859,14 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                         let prevIsASCII = idx > 0 && isASCIILetter(scalars[idx - 1].value)
                         let nextIsASCII = idx + 1 < scalars.count && isASCIILetter(scalars[idx + 1].value)
                         if prevIsASCII || nextIsASCII {
-                            triggeredA7 = true
+                            triggeredMixedScript = true
                             break
                         }
                     }
                 }
             }
 
-            if triggeredA7 {
+            if triggeredMixedScript {
                 findings.append(HiddenUnicodeFinding(
                     range: label.rawRange,
                     rule: .mixedScriptHost,
@@ -1699,7 +1882,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                 continue
             }
 
-            // A8: Latin-script lookalike in host
+            // Latin-script lookalike in host
             let allLettersAreLatin = !letterInfos.isEmpty
                 && letterInfos.allSatisfy { $0.script == .latin }
                 && label.preNFKCLookalikes.allSatisfy { $0.script == .latin }
@@ -1726,7 +1909,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                 }
             }
 
-            // A9: Whole-script lookalike host
+            // Whole-script lookalike host
             if !(candidate.isSchemeless && fileExtensions.contains(normalizedTLD)),
                letterInfos.count >= 4,
                scripts.count == 1,
@@ -1798,7 +1981,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         }
     }
 
-    // MARK: A10 Identifier Evaluation
+    // MARK: Identifier Evaluation
 
     private static func evaluateIdentifiers(
         in text: String,
@@ -1817,7 +2000,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
         let exemptTurkish = context.languageCodes.contains("tr") || context.languageCodes.contains("az")
         let exemptIcelandic = context.languageCodes.contains("is")
 
-        func isExemptA10(_ v: UInt32) -> Bool {
+        func isExemptIdentifierLetter(_ v: UInt32) -> Bool {
             (v == 0x0131 && exemptTurkish) || (v == 0x00FE && exemptIcelandic)
         }
 
@@ -1946,7 +2129,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                         guard UnicodeData.isLetter(v) else { continue }
                         if v <= 0x7F {
                             asciiLetters += 1
-                        } else if isExemptA10(v) {
+                        } else if isExemptIdentifierLetter(v) {
                             hasExemptNonASCII = true
                         } else {
                             nonASCIILetters.append((v, UnicodeData.script(of: v), span.rawRange))
@@ -1956,7 +2139,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                     guard !nonASCIILetters.isEmpty else { continue }
 
                     if asciiLetters > 0 {
-                        // Rule A10(a): every non-exempt non-ASCII letter is in lookalikes with script in
+                        // Mixed ASCII and non-ASCII letters: every non-exempt non-ASCII letter is in lookalikes with script in
                         // {latin, cyrillic, armenian, cherokee}, or {greek} when asciiLetters >= 3
                         let allValid = nonASCIILetters.allSatisfy { info in
                             guard UnicodeData.lookalikes[info.value] != nil, let script = info.script else {
@@ -1965,7 +2148,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                             if script == .greek {
                                 return asciiLetters >= 3
                             }
-                            return a10MixedScripts.contains(script)
+                            return identifierMixedScripts.contains(script)
                         }
                         if allValid {
                             findings.append(HiddenUnicodeFinding(
@@ -1985,7 +2168,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                             }
                         }
                     } else if !hasExemptNonASCII {
-                        // Rule A10(b): only non-exempt .latin lookalikes, OR only lookalikes of one script in
+                        // No ASCII letters: only non-exempt .latin lookalikes, OR only lookalikes of one script in
                         // {cyrillic, armenian, cherokee} not in expectedScripts
                         let allInLookalikes = nonASCIILetters.allSatisfy { UnicodeData.lookalikes[$0.value] != nil }
                         guard allInLookalikes else { continue }
@@ -1996,7 +2179,7 @@ nonisolated enum HiddenUnicodeHomoglyphs {
                         let triggers: Bool
                         if onlyScript == .latin {
                             triggers = true
-                        } else if a10SingleNonLatinScripts.contains(onlyScript) {
+                        } else if identifierSingleNonLatinScripts.contains(onlyScript) {
                             triggers = !context.expectedScripts.contains(onlyScript)
                         } else {
                             triggers = false

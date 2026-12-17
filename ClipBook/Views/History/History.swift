@@ -411,6 +411,15 @@ final class History: NSView {
     return hiddenIDs
   }
 
+  /// Sets up again the row or tile of an item whose hidden-character report was
+  /// cached after the row was set up, so its warning badge shows.
+  func reloadRow(forItemID id: UUID) {
+    guard let row = tableRowIndex(forItemID: id) else {
+      return
+    }
+    reloadRows(IndexSet(integer: row))
+  }
+
   private func reloadRows(_ rows: IndexSet) {
     if showsTiles {
       tileGrid.reloadRows(rows)

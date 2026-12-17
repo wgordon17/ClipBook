@@ -271,7 +271,9 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
       // The address says more about a link than its type does. It is truncated
       // in the middle so the host and the end of the path both stay readable.
       // An address with hidden content is named by its type, like any other text.
+      // So is one too long to check on the main thread.
       let showsAddress = !sensitiveContent.hidesContent
+        && item.previewText.utf16.count <= HiddenUnicodeCache.synchronousScanUTF16Limit
       titleField.font = Self.titleFont
       titleField.textColor = Self.titleColor
       titleField.lineBreakMode = .byTruncatingMiddle

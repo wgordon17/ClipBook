@@ -4,6 +4,10 @@ struct PrivacySettingsView: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var coordinator: AppCoordinator
 
+    // The installed sounds are listed once. Reading the directory on every body
+    // evaluation would do file IO each time the settings view redraws.
+    private static let systemSoundNames = SystemSound.names()
+
     var body: some View {
         SettingsSectionGroup() {
             SettingsToggle(title: L10n.string("Show during screen sharing and recordings"), description: L10n.string("When off, the history window stays visible to you but is hidden from screen sharing, screen recordings and screenshots."), isOn: $model.preferences.showDuringScreenSharing)
@@ -92,8 +96,10 @@ struct PrivacySettingsView: View {
     }
 
     private var suspiciousUnicodeAlertSoundPicker: some View {
-        let names = SystemSound.names()
-        let selected = model.forkPreferences.suspiciousUnicodeAlertSound
+        let names = SystemSound.pickerNames(
+            available: Self.systemSoundNames,
+            selected: model.forkPreferences.suspiciousUnicodeAlertSound
+        )
         let selection = Binding<String>(
             get: { model.forkPreferences.suspiciousUnicodeAlertSound },
             set: { name in
@@ -109,9 +115,6 @@ struct PrivacySettingsView: View {
             Divider()
             ForEach(names, id: \.self) { name in
                 Text(name).tag(name)
-            }
-            if !selected.isEmpty && !names.contains(selected) {
-                Text(selected).tag(selected)
             }
         }
         .labelsHidden()

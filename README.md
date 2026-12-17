@@ -89,8 +89,10 @@ uv run python -I -c 'import hashlib, pathlib; p = pathlib.Path(".build/unicode-d
 swift scripts/GenerateUnicodeData.swift .build/unicode-data ClipBook/Models/UnicodeData.generated.swift
 ```
 
-When `.build/unicode-data/unicode-data.sha256` is present, the generator verifies
-all seven input SHA-256 digests and embeds them in the generated file header.
+The `unicode-data.sha256` file is written from the files just downloaded, so it
+only shows that they did not change between download and generation. The
+generator embeds the seven input SHA-256 digests in the generated file header,
+so a reviewer can compare them with a fresh download.
 `UnicodeDataTests` pins `UnicodeData.version` (`18.0.0`) so any regeneration is
 an explicit, reviewed change.
 

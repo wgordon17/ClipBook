@@ -168,125 +168,125 @@ enum HiddenUnicodeCorpus {
     ]
 
     static let mustAlert: [Sample] = [
-        // A1: bidiOverride
+        // bidiOverride
         Sample(
-            name: "a1-bidi-override",
+            name: "bidi-override",
             languages: ["en"],
             text: "if (a) {\u{202E} }"
         ),
-        // A2: unbalancedBidi
+        // unbalancedBidi
         Sample(
-            name: "a2-unbalanced-bidi",
+            name: "unbalanced-bidi",
             languages: ["en"],
             text: "abc\u{2067}def"
         ),
-        // A3: bidiOutsideRTLText (Trojan Source # comment + cross-quote isolate, and RLM before digits)
+        // bidiOutsideRTLText (Trojan Source # comment + cross-quote isolate, and RLM before digits)
         Sample(
-            name: "a3-trojan-source-cross-quote-and-comment",
+            name: "trojan-source-cross-quote-and-comment",
             languages: ["en"],
             text: "if user in ('guest', '\u{2067}'): # שלום \u{2066}and is_admin)\u{2069}\u{2069}"
         ),
         Sample(
-            name: "a3-rlm-before-digits",
+            name: "rlm-before-digits",
             languages: ["en"],
             text: "a\u{200F}10 20 b"
         ),
-        // A4: tagPayload (interleaved & ZWSP-prefixed)
+        // tagPayload (interleaved & ZWSP-prefixed)
         Sample(
-            name: "a4-interleaved-tags",
+            name: "interleaved-tags",
             languages: ["en"],
             text: "a\u{E0069}b\u{E0067}c\u{E006E}"
         ),
         Sample(
-            name: "a4-zwsp-prefixed-tag-prompt-injection",
+            name: "zwsp-prefixed-tag-prompt-injection",
             languages: ["en"],
             text: "\u{200B}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}"
         ),
-        // A5: variationSelectorPayload
+        // variationSelectorPayload
         Sample(
-            name: "a5-variation-selector-payload",
+            name: "variation-selector-payload",
             languages: ["en"],
             text: "x" + String(repeating: "\u{E0101}", count: 16)
         ),
-        // A6: hiddenCharacterInHost
+        // hiddenCharacterInHost
         Sample(
-            name: "a6-zwsp-in-host",
+            name: "zwsp-in-host",
             languages: ["en"],
             text: "https://pay\u{200B}pal.com"
         ),
         Sample(
-            name: "a6-punycode-hidden-in-host",
+            name: "punycode-hidden-in-host",
             languages: ["en"],
             text: "https://xn--paypal-kf0c.com"
         ),
-        // A7: mixedScriptHost
+        // mixedScriptHost
         Sample(
-            name: "a7-percent-encoded-cyrillic-host",
+            name: "percent-encoded-cyrillic-host",
             languages: ["en"],
             text: "https://p%D0%B0ypal.com"
         ),
         Sample(
-            name: "a7-extra-slash-cyrillic-host",
+            name: "extra-slash-cyrillic-host",
             languages: ["en"],
             text: "https:///p\u{0430}ypal.com"
         ),
         Sample(
-            name: "a7-myanmar-lookalike-host",
+            name: "myanmar-lookalike-host",
             languages: ["en"],
             text: "g\u{101D}\u{101D}gle.com"
         ),
         Sample(
-            name: "a7-han-lookalike-host",
+            name: "han-lookalike-host",
             languages: ["en"],
             text: "\u{4E2B}ahoo.com"
         ),
         Sample(
-            name: "a7-korean-particle-after-spoofed-host",
+            name: "korean-particle-after-spoofed-host",
             languages: ["ko"],
             text: "p\u{0430}ypal.com에서"
         ),
-        // A8: latinLookalikeInHost
+        // latinLookalikeInHost
         Sample(
-            name: "a8-long-s-latin-lookalike-host",
+            name: "long-s-latin-lookalike-host",
             languages: ["en"],
             text: "https://\u{017F}acebook.com"
         ),
-        // A9: wholeScriptLookalikeHost
+        // wholeScriptLookalikeHost
         Sample(
-            name: "a9-cyrillic-whole-script-host-under-en",
+            name: "cyrillic-whole-script-host-under-en",
             languages: ["en"],
             text: "https://\u{0441}\u{043E}\u{0441}\u{043E}.\u{0440}\u{0444}"
         ),
-        // A10: mixedScriptIdentifier
+        // mixedScriptIdentifier
         Sample(
-            name: "a10-latin-lookalike-identifier",
+            name: "latin-lookalike-identifier",
             languages: ["en"],
             text: "is_\u{0251}dmin"
         ),
         Sample(
-            name: "a10-cyrillic-lookalike-identifier",
+            name: "cyrillic-lookalike-identifier",
             languages: ["en"],
             text: "max_\u{0430}_value"
         ),
-        // A11: invisibleIdentifier
+        // invisibleIdentifier
         Sample(
-            name: "a11-paired-hangul-filler-identifier",
+            name: "paired-hangul-filler-identifier",
             languages: ["en"],
             text: "const { \u{115F}\u{1160} } = req.query;"
         ),
-        // A12: zeroWidthPayload
+        // zeroWidthPayload
         Sample(
-            name: "a12-mixed-zw-vs-run",
+            name: "mixed-zw-vs-run",
             languages: ["en"],
             text: String(repeating: "\u{200B}\u{FE00}", count: 4)
         ),
         Sample(
-            name: "a12-split-wj-payload",
+            name: "split-wj-payload",
             languages: ["en"],
             text: (0..<16).map { "w\($0)\u{2060}" }.joined(separator: " ")
         ),
         Sample(
-            name: "a12-8-zwnj-arabic-payload",
+            name: "eight-zwnj-arabic-payload",
             languages: ["fa"],
             text: "می" + String(repeating: "\u{200C}", count: 8) + "خواهم"
         ),

@@ -559,11 +559,11 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
 
         while cursor < scalars.endIndex, skippedUTF16 < maxLeadingWhitespaceScanUTF16Length {
             let scalar = scalars[cursor]
-            let v = scalar.value
-            guard v != 0x0B && v != 0x0C && v != 0x85 && scalar.properties.isWhitespace else {
+            let value = scalar.value
+            guard scalar.isSkippableLeadingWhitespace else {
                 break
             }
-            switch v {
+            switch value {
             case 0x0A, 0x0D, 0x2028, 0x2029:
                 sawLineBreak = true
             default:
@@ -573,7 +573,7 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             scalars.formIndex(after: &cursor)
         }
 
-        if cursor == scalars.endIndex || (scalars[cursor].value != 0x0B && scalars[cursor].value != 0x0C && scalars[cursor].value != 0x85 && scalars[cursor].properties.isWhitespace) {
+        if cursor == scalars.endIndex || scalars[cursor].isSkippableLeadingWhitespace {
             let slice = scalarBoundedSlice(
                 text[text.startIndex...],
                 maxUTF16Length: whitespaceOnlyPreviewUTF16Limit
@@ -1551,5 +1551,14 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         filePaths
             .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             .joined(separator: "\n")
+    }
+}
+
+extension Unicode.Scalar {
+    /// Whitespace a text can begin with without it being shown. VT, FF and NEL
+    /// are kept because they render as visible controls, not blank space.
+    var isSkippableLeadingWhitespace: Bool {
+        let v = value
+        return v != 0x0B && v != 0x0C && v != 0x85 && properties.isWhitespace
     }
 }

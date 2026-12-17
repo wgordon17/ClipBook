@@ -356,6 +356,24 @@ enum TestSupport {
         _ = NSApplication.shared
     }
 
+    #if DEBUG
+    /// Returns whether `probe` completes without scanning (a cache hit) after `prime`.
+    /// Another suite's store `close()` can call the nonisolated `HiddenUnicodeCache.removeAll()` between
+    /// the two steps, so a miss re-primes and retries; the result is false only if a hit never happens.
+    @MainActor
+    static func expectsCacheHit(attempts: Int = 3, prime: () -> Void, probe: () -> Void) -> Bool {
+        for _ in 0..<attempts {
+            prime()
+            let before = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+            probe()
+            if HiddenUnicodeCache.scannedUTF16UnitsForTesting == before {
+                return true
+            }
+        }
+        return false
+    }
+    #endif
+
     /// Waits, letting the main actor run, until `condition` holds. Returns whether it did within `timeout`.
     @MainActor
     static func waitUntil(timeout: Duration = .seconds(45), _ condition: () -> Bool) async -> Bool {
@@ -564,8 +582,8 @@ enum TestSupport {
 
         var initialPreferences = AppPreferences()
         initialPreferences.warnOnClearHistory = false
-        // The coordinator's sound service is not injectable, so tests that
-        // delete, paste or merge would otherwise play real audio.
+        // Keeps tests that delete, paste or merge silent. Tests that assert on
+        // sounds inject a recording player.
         initialPreferences.soundEffectsEnabled = false
         // Saving applies launch at login for real. Turned off, a save can only
         // unregister the Debug build, which is never registered, rather than add
@@ -1018,6 +1036,23 @@ struct TestSupportTests {
         #expect(snapshot.pixelHeight == 48 * TestSupport.snapshotScale)
         #expect(probe.observedBackingScale == TestSupport.snapshotBackingScale)
         #expect(!snapshot.pngData.isEmpty)
+    }
+}
+
+nonisolated final class RecordingSoundPlayer: SoundPlaying, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedResources: [String] = []
+    private var recordedURLs: [URL] = []
+
+    var resources: [String] { lock.withLock { recordedResources } }
+    var urls: [URL] { lock.withLock { recordedURLs } }
+
+    func play(resource: (name: String, extension: String)) {
+        lock.withLock { recordedResources.append(resource.name) }
+    }
+
+    func play(url: URL) {
+        lock.withLock { recordedURLs.append(url) }
     }
 }
 

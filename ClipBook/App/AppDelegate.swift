@@ -261,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  var statusItemPresentation: (label: String, isPausedIcon: Bool) {
+  var statusItemPresentation: (label: String, isPausedIcon: Bool, hasWarning: Bool) {
     Self.statusItemPresentation(
       isPaused: model.isPaused,
       storeLockState: model.storeLockState,
@@ -273,16 +273,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     isPaused: Bool,
     storeLockState: StoreLockState,
     hasSuspiciousUnicodeWarning: Bool = false
-  ) -> (label: String, isPausedIcon: Bool) {
+  ) -> (label: String, isPausedIcon: Bool, hasWarning: Bool) {
     let label: String
+    let hasWarning = storeLockState == .unlocked && hasSuspiciousUnicodeWarning
     if storeLockState != .unlocked {
       label = "ClipBook — \(PersistenceErrorLocalization.statusTitle(for: storeLockState))"
-    } else if hasSuspiciousUnicodeWarning {
-      label = L10n.string("ClipBook – a recent copy contains suspicious hidden characters")
+    } else if hasWarning {
+      label = L10n.string("ClipBook — a recent copy contains suspicious hidden characters")
     } else {
       label = "ClipBook"
     }
-    return (label: label, isPausedIcon: isPaused || storeLockState != .unlocked)
+    return (
+      label: label,
+      isPausedIcon: isPaused || storeLockState != .unlocked,
+      hasWarning: hasWarning
+    )
   }
 
   private func configureStatusItem() {
@@ -299,9 +304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let presentation = statusItemPresentation
-    let hasWarning = model.storeLockState == .unlocked && model.hasSuspiciousUnicodeWarning
     let label = presentation.label
-    item.button?.image = Self.statusBarImage(isPaused: presentation.isPausedIcon, hasWarning: hasWarning)
+    item.button?.image = Self.statusBarImage(isPaused: presentation.isPausedIcon, hasWarning: presentation.hasWarning)
     item.button?.imagePosition = .imageOnly
     item.button?.toolTip = label
     item.button?.setAccessibilityLabel(label)

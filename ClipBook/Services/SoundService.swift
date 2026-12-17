@@ -64,6 +64,15 @@ nonisolated enum SystemSound {
     .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
   }
 
+  /// The sound names a picker offers: the installed sounds, plus the saved
+  /// selection when it is no longer installed, so the picker still shows it.
+  static func pickerNames(available: [String], selected: String) -> [String] {
+    guard !selected.isEmpty, !available.contains(selected) else {
+      return available
+    }
+    return available + [selected]
+  }
+
   static func url(
     named name: String,
     directory: URL = Self.directory,
@@ -100,9 +109,19 @@ nonisolated enum SystemSound {
   }
 }
 
+/// What `SoundService` plays through. Tests substitute a recorder so no audio is produced.
+nonisolated protocol SoundPlaying: Sendable {
+  func play(resource: (name: String, extension: String))
+  func play(url: URL)
+}
+
 @MainActor
 final class SoundService {
-  private let player = SoundPlayer()
+  private let player: any SoundPlaying
+
+  init(player: any SoundPlaying = SoundPlayer()) {
+    self.player = player
+  }
 
   func play(_ effect: SoundEffect) {
     player.play(resource: effect.resource)
@@ -121,7 +140,7 @@ final class SoundService {
 /// read. A sound played right after deleting an item kept the list from showing
 /// the item gone until then, so sounds are read and played on a queue of their
 /// own. Only that queue touches the players.
-private nonisolated final class SoundPlayer: @unchecked Sendable {
+nonisolated final class SoundPlayer: SoundPlaying, @unchecked Sendable {
   private let queue = DispatchQueue(label: "com.ikryanov.clipbook.sound", qos: .userInteractive)
   private var playersByName: [String: AVAudioPlayer] = [:]
 

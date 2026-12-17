@@ -4469,6 +4469,183 @@ extension SharedProcessStateTests {
 
         @MainActor
         @Test
+        func previewTokenizesLongTextAfterBackgroundScan() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let longText = String(repeating: "a", count: 20_000) + "\u{200B}b"
+            let controller = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: longText),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            let textView = try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(!textView.string.contains("[ZWSP]"))
+
+            let task = try #require(controller.hiddenUnicodeTokenizingTask)
+            await task.value
+
+            #expect(textView.string.hasSuffix("a[ZWSP]b"))
+            #expect(controller.hiddenUnicodeTokenizingTask == nil)
+        }
+
+        @MainActor
+        @Test
+        func previewKeepsSelectionWhenLongTextTokensArrive() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let longText = String(repeating: "a", count: 10_000) + "\u{200B}" + String(repeating: "c", count: 10_000) + "b"
+            let controller = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: longText),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            let textView = try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            // The last "b", after the hidden character, and a run spanning it.
+            let lastB = NSRange(location: 20_001, length: 1)
+            let spanning = NSRange(location: 9_999, length: 3)
+            textView.selectedRanges = [NSValue(range: spanning), NSValue(range: lastB)]
+
+            let task = try #require(controller.hiddenUnicodeTokenizingTask)
+            await task.value
+
+            let shown = textView.string as NSString
+            let selected = textView.selectedRanges.map(\.rangeValue)
+            #expect(selected.count == 2)
+            #expect(selected.first.map { shown.substring(with: $0) } == "a[ZWSP]c")
+            #expect(selected.last.map { shown.substring(with: $0) } == "b")
+        }
+
+        @MainActor
+        @Test
+        func previewDropsStaleBackgroundScanAfterItemChange() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let longText = String(repeating: "a", count: 20_000) + "\u{200B}b"
+            let controller = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text, text: longText),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            let staleTask = try #require(controller.hiddenUnicodeTokenizingTask)
+
+            controller.update(
+                item: ClipboardItem.fixture(kind: .text, text: "x\u{202E}y"),
+                revealsSensitiveContent: false
+            )
+            #expect(staleTask.isCancelled)
+            #expect(controller.hiddenUnicodeTokenizingTask == nil)
+            await staleTask.value
+
+            let textView = try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(textView.string == "x[RLO]y")
+        }
+
+        @MainActor
+        private func makeLongLinkSheet(_ url: String) -> ItemPreviewDialogController {
+            let controller = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .link, text: url),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .sheet,
+                showsPreview: true,
+                loadContent: { item, _ in item },
+                openExternalURL: { _ in }
+            )
+            controller.showsWebPages = true
+            return controller
+        }
+
+        @MainActor
+        @Test
+        func previewShowsLongCleanLinkPageAfterBackgroundCheck() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let url = "https://example.com/?q=" + String(repeating: "a", count: 20_000)
+            #expect(url.utf16.count > HiddenUnicodeCache.synchronousScanUTF16Limit)
+            let controller = makeLongLinkSheet(url)
+            defer {
+                controller.tearDownContent()
+                TestSupport.drainDelayedPerforms([controller])
+            }
+            _ = controller.view
+            #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+            #expect(allViewDescendants(in: controller.view).contains { $0 is ItemPreviewTextView })
+
+            let task = try #require(controller.hiddenUnicodeLinkCheckTask)
+            await task.value
+
+            #expect(allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+        }
+
+        @MainActor
+        @Test
+        func previewKeepsLongFlaggedLinkAsTextAfterBackgroundCheck() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let url = "https://" + String(repeating: "u", count: 20_000) + "@p\u{0430}ypal.com/late-homoglyph-preview"
+            let controller = makeLongLinkSheet(url)
+            defer {
+                controller.tearDownContent()
+                TestSupport.drainDelayedPerforms([controller])
+            }
+            var changedIDs: [UUID] = []
+            controller.onHiddenUnicodeReportChange = { changedIDs.append($0) }
+            let context = HiddenUnicodeCache.context
+            _ = controller.view
+
+            let task = try #require(controller.hiddenUnicodeLinkCheckTask)
+            await task.value
+
+            #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+            #expect(allViewDescendants(in: controller.view).contains { $0 is ItemPreviewTextView })
+            // Like the history's own check, the alert is remembered and the row told.
+            #expect(changedIDs == [controller.item.id])
+            #expect(HiddenUnicodeCache.isKnownAlertingLink(itemID: controller.item.id, context: context))
+            HiddenUnicodeCache.invalidate(itemID: controller.item.id)
+        }
+
+        @MainActor
+        @Test
+        func previewDropsStaleLinkCheckAfterItemChange() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let url = "https://example.com/?q=" + String(repeating: "a", count: 20_000)
+            let controller = makeLongLinkSheet(url)
+            defer {
+                controller.tearDownContent()
+                TestSupport.drainDelayedPerforms([controller])
+            }
+            _ = controller.view
+            let staleTask = try #require(controller.hiddenUnicodeLinkCheckTask)
+
+            controller.update(
+                item: ClipboardItem.fixture(kind: .text, text: "x\u{202E}y"),
+                revealsSensitiveContent: false
+            )
+            #expect(staleTask.isCancelled)
+            #expect(controller.hiddenUnicodeLinkCheckTask == nil)
+            await staleTask.value
+
+            #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
+            let textView = try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewTextView }.first)
+            #expect(textView.string == "x[RLO]y")
+        }
+
+        @MainActor
+        @Test
         func previewDialogTokenizesTextAndRichTextWhileKeepingSecretsMasked() throws {
             TestSupport.ensureAppKitInitialized()
 
@@ -4503,7 +4680,7 @@ extension SharedProcessStateTests {
             let richTextView = try #require(allViewDescendants(in: richController.view).compactMap { $0 as? ItemPreviewTextView }.first)
             #expect(richTextView.string == "x[RLO]y")
 
-            // Balanced RTL prose RTF with sourceText is exempt (Rule A3) and emits zero chips
+            // Balanced RTL prose RTF with sourceText is exempt and emits zero chips
             let balancedRTL = "\u{202B}مرحبا\u{202C}"
             let balancedRTFSource = NSAttributedString(string: balancedRTL)
             let balancedRTFData = try balancedRTFSource.data(

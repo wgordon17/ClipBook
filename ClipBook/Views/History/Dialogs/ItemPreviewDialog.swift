@@ -192,6 +192,25 @@ final class ItemPreviewDialogController: NSViewController {
   // Counts the texts handed to the highlighter, so colors that come back from
   // the background after the preview moved on are dropped.
   private var syntaxHighlightingGeneration = 0
+  // The background check of a long text for hidden characters. It is cancelled
+  // when the preview moves on, so its result never lands on another item's text.
+  // Readable so tests can await it.
+  private(set) var hiddenUnicodeTokenizingTask: Task<Void, Never>?
+  // A long link whose content was made without its hidden-character check, which
+  // starts when that content is installed.
+  private struct PendingLinkCheck {
+    let item: ClipboardItem
+    let text: String
+    let context: HiddenUnicodeContext
+  }
+  private var pendingLinkCheck: PendingLinkCheck?
+  // The background check of a long link, which swaps its text for its page when
+  // nothing is found. Cancelled like `hiddenUnicodeTokenizingTask`; readable so
+  // tests can await it.
+  private(set) var hiddenUnicodeLinkCheckTask: Task<Void, Never>?
+  // Called with an item whose long link the preview found alerting, so its row can
+  // show the warning badge.
+  var onHiddenUnicodeReportChange: ((ClipboardItem.ID) -> Void)?
   // The details panel can be turned off in the pane, which then gives its
   // room to the preview.
   var showsDetails = true {
@@ -875,7 +894,60 @@ final class ItemPreviewDialogController: NSViewController {
 
   private func installContentView(for content: PreviewContent) {
     tearDownContentView()
+    if let pendingLinkCheck {
+      self.pendingLinkCheck = nil
+      checkLinkForHiddenUnicodeInBackground(pendingLinkCheck)
+    }
     addContentView(makeContentView(for: content, frame: contentFrame))
+  }
+
+  private func checkLinkForHiddenUnicodeInBackground(_ pending: PendingLinkCheck) {
+    let invalidationCount = HiddenUnicodeCache.invalidationCount(itemID: pending.item.id)
+    hiddenUnicodeLinkCheckTask = Task { [weak self] in
+      let scanned = await HiddenUnicodeBackgroundScanner.shared.scan(pending.text, context: pending.context)
+      guard !Task.isCancelled, let self else {
+        return
+      }
+      self.hiddenUnicodeLinkCheckTask = nil
+      let item = pending.item
+      guard let scanned, self.resolvedItem.id == item.id, !self.isEditing, self.showsWebPages else {
+        return
+      }
+      // After an edit saved other text (`invalidate(itemID:)`), the result neither
+      // replaces nor evicts what is cached for the item now, and is not remembered.
+      let report: HiddenUnicodeReport
+      if HiddenUnicodeCache.invalidationCount(itemID: item.id) != invalidationCount {
+        report = HiddenUnicodeCache.uncachedReport(scanned)
+      } else {
+        report = HiddenUnicodeCache.report(
+          for: item,
+          context: pending.context,
+          cachesResult: !item.isStoredEncrypted && !self.resolvedItem.isStoredEncrypted,
+          precomputed: scanned
+        )
+        if HiddenUnicodeCache.recordLinkCheck(report, itemID: item.id, context: pending.context) {
+          self.onHiddenUnicodeReportChange?(item.id)
+        }
+      }
+      let content = Self.makeContent(
+        for: item,
+        showsSVGMarkup: self.showsSVGMarkup,
+        showsWebPages: true,
+        showsLinkCards: self.presentation == .pane,
+        linkReport: report
+      )
+      // Still text: an alert, or no page to show. The text and its tokens stay.
+      if case .text = content {
+        return
+      }
+      if self.presentation == .pane {
+        self.installPaneContentView(for: content)
+      } else {
+        // The sheet keeps the keyboard focus, as `update(item:revealsSensitiveContent:)` does.
+        self.installContentView(for: content)
+        self.view.window?.makeFirstResponder(self.view)
+      }
+    }
   }
 
   /// Stops what the preview has going, such as a page loading, before the
@@ -887,6 +959,10 @@ final class ItemPreviewDialogController: NSViewController {
   }
 
   private func tearDownContentView() {
+    hiddenUnicodeTokenizingTask?.cancel()
+    hiddenUnicodeTokenizingTask = nil
+    hiddenUnicodeLinkCheckTask?.cancel()
+    hiddenUnicodeLinkCheckTask = nil
     if let quickLookView = contentView as? QLPreviewView {
       quickLookView.close()
     }
@@ -934,11 +1010,20 @@ final class ItemPreviewDialogController: NSViewController {
   private func makeContent(for item: ClipboardItem) -> PreviewContent {
     let item = resolveHydratedItem(for: item)
     self.resolvedItem = item
+    pendingLinkCheck = nil
     guard sensitiveContent.hidesContent else {
+      // A long link not checked yet is shown as its text, and its page only once
+      // the background check finds nothing to alert about.
+      let context = HiddenUnicodeCache.context
+      if item.kind == .link,
+         showsWebPages,
+         let text = HiddenUnicodeCache.textNeedingBackgroundScan(for: item, context: context) {
+        pendingLinkCheck = PendingLinkCheck(item: item, text: text, context: context)
+      }
       return Self.makeContent(
         for: item,
         showsSVGMarkup: showsSVGMarkup,
-        showsWebPages: showsWebPages,
+        showsWebPages: showsWebPages && pendingLinkCheck == nil,
         showsLinkCards: presentation == .pane
       )
     }
@@ -997,7 +1082,8 @@ final class ItemPreviewDialogController: NSViewController {
     for item: ClipboardItem,
     showsSVGMarkup: Bool,
     showsWebPages: Bool,
-    showsLinkCards: Bool
+    showsLinkCards: Bool,
+    linkReport: HiddenUnicodeReport? = nil
   ) -> PreviewContent {
     // Text that is an SVG document is previewed as the picture it draws, unless
     // the user switched the preview to its markup.
@@ -1025,10 +1111,10 @@ final class ItemPreviewDialogController: NSViewController {
       }
       return .text(plainTextContent(item.previewText))
     case .link:
-      let hasHiddenUnicodeAlert = HiddenUnicodeCache.report(
+      let hasHiddenUnicodeAlert = showsWebPages && (linkReport ?? HiddenUnicodeCache.report(
         for: item,
         cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
-      ).hasAlert
+      )).hasAlert
       guard showsWebPages,
             !hasHiddenUnicodeAlert,
             let browserURL = item.browserURL,
@@ -1320,12 +1406,34 @@ final class ItemPreviewDialogController: NSViewController {
       let cachesResult = !resolvedItem.isStoredEncrypted
         && !SensitiveContent.shouldEncryptAtRest(resolvedItem)
         && !sensitiveContent.isMasked
-      let tokenizedText = HiddenUnicodeAttributes.tokenized(
-        attributedText,
-        cacheID: "\(resolvedItem.id.uuidString)/preview",
-        cachesResult: cachesResult
-      )
-      return makeTextContentView(attributedText: tokenizedText, frame: frame)
+      let cacheID = "\(resolvedItem.id.uuidString)/preview"
+      let context = HiddenUnicodeCache.context
+      // Text longer than a row preview is shown at once and checked off the main
+      // actor, unless its check is already cached.
+      guard attributedText.length > HiddenUnicodeCache.synchronousScanUTF16Limit,
+            !(cachesResult && HiddenUnicodeCache.hasCachedReport(
+              forText: attributedText.string,
+              cacheID: cacheID,
+              context: context
+            )) else {
+        let tokenizedText = HiddenUnicodeAttributes.tokenized(
+          attributedText,
+          cacheID: cacheID,
+          cachesResult: cachesResult
+        )
+        return makeTextContentView(attributedText: tokenizedText, frame: frame)
+      }
+      let scrollView = makeTextContentView(attributedText: attributedText, frame: frame)
+      if let textView = (scrollView as? NSScrollView)?.documentView as? NSTextView {
+        tokenizeHiddenUnicodeInBackground(
+          of: attributedText,
+          cacheID: cacheID,
+          cachesResult: cachesResult,
+          context: context,
+          in: textView
+        )
+      }
+      return scrollView
     }
   }
 
@@ -1659,64 +1767,171 @@ final class ItemPreviewDialogController: NSViewController {
       return tokens
     }
 
-    func mapStart(_ pos: Int) -> Int {
-      var lo = 0
-      var hi = mappings.count
-      while lo < hi {
-        let mid = (lo + hi) / 2
-        if mappings[mid].origEnd <= pos {
-          lo = mid + 1
-        } else {
-          hi = mid
-        }
-      }
-      if lo < mappings.count, mappings[lo].origStart <= pos {
-        return mappings[lo].dispStart
-      }
-      let delta = lo > 0 ? mappings[lo - 1].deltaAfter : 0
-      return pos + delta
-    }
-
-    func mapEnd(_ pos: Int) -> Int {
-      var lo = 0
-      var hi = mappings.count
-      while lo < hi {
-        let mid = (lo + hi) / 2
-        if mappings[mid].origEnd <= pos {
-          lo = mid + 1
-        } else {
-          hi = mid
-        }
-      }
-      if lo < mappings.count, mappings[lo].origStart < pos {
-        return mappings[lo].dispEnd
-      }
-      let delta = lo > 0 ? mappings[lo - 1].deltaAfter : 0
-      return pos + delta
-    }
-
     return tokens.map { token in
-      let start = mapStart(token.range.location)
-      let end = mapEnd(NSMaxRange(token.range))
-      return SyntaxHighlighter.Token(
-        range: NSRange(location: start, length: max(0, end - start)),
+      SyntaxHighlighter.Token(
+        range: displayRange(ofOriginal: token.range, mappings: mappings),
         kind: token.kind
       )
     }
   }
 
+  /// Where an offset of the original text lands in the text with its hidden
+  /// characters shown as tokens. A start inside a token's characters moves to the
+  /// token's start, and an end inside them to the token's end.
+  private nonisolated static func displayOffset(
+    ofOriginal pos: Int,
+    isEnd: Bool,
+    mappings: [TokenOffsetMapping]
+  ) -> Int {
+    var lo = 0
+    var hi = mappings.count
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if mappings[mid].origEnd <= pos {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    if lo < mappings.count {
+      if !isEnd, mappings[lo].origStart <= pos {
+        return mappings[lo].dispStart
+      }
+      if isEnd, mappings[lo].origStart < pos {
+        return mappings[lo].dispEnd
+      }
+    }
+    let delta = lo > 0 ? mappings[lo - 1].deltaAfter : 0
+    return pos + delta
+  }
+
+  private nonisolated static func displayRange(
+    ofOriginal range: NSRange,
+    mappings: [TokenOffsetMapping]
+  ) -> NSRange {
+    let start = displayOffset(ofOriginal: range.location, isEnd: false, mappings: mappings)
+    guard range.length > 0 else {
+      return NSRange(location: start, length: 0)
+    }
+    let end = displayOffset(ofOriginal: NSMaxRange(range), isEnd: true, mappings: mappings)
+    return NSRange(location: start, length: max(0, end - start))
+  }
+
   private func makeTextContentView(attributedText: NSAttributedString, frame: NSRect) -> NSView {
     let scrollView = makeTextScrollView(frame: frame)
+    if let textStorage = (scrollView.documentView as? NSTextView)?.textStorage {
+      setPreviewText(attributedText, in: textStorage)
+    }
+    return scrollView
+  }
+
+  private func setPreviewText(_ attributedText: NSAttributedString, in textStorage: NSTextStorage) {
     let text = presentation == .pane
       ? Self.scalingFonts(of: attributedText, by: Self.paneTextScale)
       : attributedText
-    if let textStorage = (scrollView.documentView as? NSTextView)?.textStorage {
-      textStorage.setAttributedString(text)
-      let originalText = HiddenUnicodeAttributes.originalString(of: text)
-      let mappings = Self.tokenOffsetMappings(in: text)
-      highlightSyntax(of: originalText, mappings: mappings, in: textStorage)
+    textStorage.setAttributedString(text)
+    let originalText = HiddenUnicodeAttributes.originalString(of: text)
+    let mappings = Self.tokenOffsetMappings(in: text)
+    highlightSyntax(of: originalText, mappings: mappings, in: textStorage)
+  }
+
+  // Shows the hidden characters of a long text once its background check is
+  // done. The colors are applied again, because the marked-up text shifts the
+  // offsets the highlighter used.
+  private func tokenizeHiddenUnicodeInBackground(
+    of attributedText: NSAttributedString,
+    cacheID: String,
+    cachesResult: Bool,
+    context: HiddenUnicodeContext,
+    in textView: NSTextView
+  ) {
+    hiddenUnicodeTokenizingTask?.cancel()
+    let text = attributedText.string
+    let itemID = resolvedItem.id
+    let invalidationCount = HiddenUnicodeCache.invalidationCount(itemID: itemID)
+    hiddenUnicodeTokenizingTask = Task { [weak self, weak textView] in
+      let scanned = await HiddenUnicodeBackgroundScanner.shared.scan(text, context: context)
+      guard !Task.isCancelled, let self else {
+        return
+      }
+      self.hiddenUnicodeTokenizingTask = nil
+      guard let scanned, let textView, let textStorage = textView.textStorage else {
+        return
+      }
+      // After an edit saved other text (`invalidate(itemID:)`), the result neither
+      // replaces nor evicts what is cached for the item now.
+      let report = HiddenUnicodeCache.invalidationCount(itemID: itemID) != invalidationCount
+        ? HiddenUnicodeCache.uncachedReport(scanned)
+        : HiddenUnicodeCache.report(
+          forText: text,
+          cacheID: cacheID,
+          context: context,
+          cachesResult: cachesResult,
+          precomputed: scanned
+        )
+      let tokenizedText = HiddenUnicodeAttributes.tokenized(attributedText, report: report)
+      guard tokenizedText !== attributedText else {
+        return
+      }
+      self.replacePreviewTextKeepingPosition(with: tokenizedText, in: textView, textStorage: textStorage)
     }
-    return scrollView
+  }
+
+  // Swaps the shown text for its marked-up version while the user may already be
+  // reading or selecting it: the selection is moved over the inserted tokens, and
+  // the text at the top of the view stays where it was on screen.
+  private func replacePreviewTextKeepingPosition(
+    with tokenizedText: NSAttributedString,
+    in textView: NSTextView,
+    textStorage: NSTextStorage
+  ) {
+    let mappings = Self.tokenOffsetMappings(in: tokenizedText)
+    let selectedRanges = textView.selectedRanges.map(\.rangeValue)
+    let clipView = textView.enclosingScrollView?.contentView
+    let visibleTop = NSPoint(
+      x: textView.visibleRect.minX + textView.textContainerOrigin.x,
+      y: textView.visibleRect.minY + textView.textContainerOrigin.y
+    )
+    let topIndex = clipView == nil || textStorage.length == 0
+      ? nil
+      : min(textView.characterIndexForInsertion(at: visibleTop), textStorage.length)
+    let topYBefore = topIndex.flatMap { Self.lineMinY(ofCharacterAt: $0, in: textView) }
+
+    setPreviewText(tokenizedText, in: textStorage)
+
+    let length = textStorage.length
+    textView.selectedRanges = selectedRanges.map { range in
+      let mapped = Self.displayRange(ofOriginal: range, mappings: mappings)
+      let location = min(mapped.location, length)
+      return NSValue(range: NSRange(location: location, length: min(mapped.length, length - location)))
+    }
+
+    guard let clipView, let topIndex, let topYBefore else {
+      return
+    }
+    let mappedTop = min(Self.displayOffset(ofOriginal: topIndex, isEnd: false, mappings: mappings), length)
+    guard let topYAfter = Self.lineMinY(ofCharacterAt: mappedTop, in: textView) else {
+      return
+    }
+    var origin = clipView.bounds.origin
+    origin.y += topYAfter - topYBefore
+    let constrained = clipView.constrainBoundsRect(NSRect(origin: origin, size: clipView.bounds.size))
+    clipView.scroll(to: constrained.origin)
+    textView.enclosingScrollView?.reflectScrolledClipView(clipView)
+  }
+
+  /// The top of the line holding the character at `index`, in the text view's
+  /// coordinates, or nil when the view is not in a window.
+  private static func lineMinY(ofCharacterAt index: Int, in textView: NSTextView) -> CGFloat? {
+    guard let window = textView.window else {
+      return nil
+    }
+    let screenRect = textView.firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
+    guard screenRect != .zero else {
+      return nil
+    }
+    let viewRect = textView.convert(window.convertFromScreen(screenRect), from: nil)
+    return viewRect.minY
   }
 
   // Only plain text is colored: rich text has colors of its own, and hidden

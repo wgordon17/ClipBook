@@ -6930,48 +6930,48 @@
         }
       }
     },
-    "ClipBook – a recent copy contains suspicious hidden characters" : {
+    "ClipBook — a recent copy contains suspicious hidden characters" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – eine kürzlich kopierte Textstelle enthält verdächtige unsichtbare Zeichen"
+            "value" : "ClipBook — eine kürzlich kopierte Textstelle enthält verdächtige unsichtbare Zeichen"
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – a recent copy contains suspicious hidden characters"
+            "value" : "ClipBook — a recent copy contains suspicious hidden characters"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook: una copia reciente contiene caracteres ocultos sospechosos"
+            "value" : "ClipBook — una copia reciente contiene caracteres ocultos sospechosos"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – una copia recente contiene caratteri nascosti sospetti"
+            "value" : "ClipBook — una copia recente contiene caratteri nascosti sospetti"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – 最近コピーした内容に不審な非表示文字が含まれています"
+            "value" : "ClipBook — 最近コピーした内容に不審な非表示文字が含まれています"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – uma cópia recente contém caracteres ocultos suspeitos"
+            "value" : "ClipBook — uma cópia recente contém caracteres ocultos suspeitos"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ClipBook – 最近复制的内容包含可疑的隐藏字符"
+            "value" : "ClipBook — 最近复制的内容包含可疑的隐藏字符"
           }
         }
       }

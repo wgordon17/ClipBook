@@ -488,14 +488,11 @@ enum HistoryTextPreviewFormatter {
     var windowStart = 0
 
     while startIdx < scalars.endIndex, windowStart < maxLeadingWhitespaceSkipUTF16 {
-      let s = scalars[startIdx]
-      let v = s.value
-      let isSkippableWhitespace = v != 0x0B && v != 0x0C && v != 0x85
-        && v <= 0x3000 && s.properties.isWhitespace
-      guard isSkippableWhitespace else {
+      let scalar = scalars[startIdx]
+      guard scalar.isSkippableLeadingWhitespace else {
         break
       }
-      windowStart += s.utf16.count
+      windowStart += scalar.utf16.count
       startIdx = scalars.index(after: startIdx)
     }
 
@@ -525,12 +522,12 @@ enum HistoryTextPreviewFormatter {
 
     var extLen = 0
     while endIdx < scalars.endIndex && extLen < lineExtensionUTF16Limit {
-      let s = scalars[endIdx]
-      let v = s.value
-      if v == 0x0A || v == 0x0D || v == 0x85 || v == 0x2028 || v == 0x2029 || (0x1C...0x1E).contains(v) {
+      let scalar = scalars[endIdx]
+      let value = scalar.value
+      if value == 0x0A || value == 0x0D || value == 0x85 || value == 0x2028 || value == 0x2029 || (0x1C...0x1E).contains(value) {
         break
       }
-      let scalarLen = s.utf16.count
+      let scalarLen = scalar.utf16.count
       if extLen + scalarLen > lineExtensionUTF16Limit {
         break
       }
@@ -571,37 +568,37 @@ enum HistoryTextPreviewFormatter {
     var restrictedFindings: [HiddenUnicodeFinding] = []
     let findingStart = lowerBound(report.findings, location: { $0.range.location })
     for i in findingStart..<report.findings.count {
-      let f = report.findings[i]
-      if f.range.location >= windowEnd {
+      let finding = report.findings[i]
+      if finding.range.location >= windowEnd {
         break
       }
-      if !f.isSpan {
-        let clampedEnd = min(NSMaxRange(f.range), windowEnd)
+      if !finding.isSpan {
+        let clampedEnd = min(NSMaxRange(finding.range), windowEnd)
         let shifted = NSRange(
-          location: f.range.location - windowStart,
-          length: clampedEnd - f.range.location
+          location: finding.range.location - windowStart,
+          length: clampedEnd - finding.range.location
         )
-        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: f.rule, label: f.label))
-      } else if NSMaxRange(f.range) <= windowEnd {
-        let shifted = NSRange(location: f.range.location - windowStart, length: f.range.length)
-        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: f.rule, label: f.label))
+        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: finding.rule, label: finding.label))
+      } else if NSMaxRange(finding.range) <= windowEnd {
+        let shifted = NSRange(location: finding.range.location - windowStart, length: finding.range.length)
+        restrictedFindings.append(HiddenUnicodeFinding(range: shifted, rule: finding.rule, label: finding.label))
       }
     }
 
     var restrictedLookalikes: [HiddenUnicodeLookalike] = []
     let lookalikeStart = lowerBound(report.lookalikes, location: { $0.range.location })
     for i in lookalikeStart..<report.lookalikes.count {
-      let l = report.lookalikes[i]
-      if l.range.location >= windowEnd {
+      let lookalike = report.lookalikes[i]
+      if lookalike.range.location >= windowEnd {
         break
       }
-      if NSMaxRange(l.range) <= windowEnd {
-        let shifted = NSRange(location: l.range.location - windowStart, length: l.range.length)
+      if NSMaxRange(lookalike.range) <= windowEnd {
+        let shifted = NSRange(location: lookalike.range.location - windowStart, length: lookalike.range.length)
         restrictedLookalikes.append(HiddenUnicodeLookalike(
           range: shifted,
-          script: l.script,
-          ascii: l.ascii,
-          isEncodedLabel: l.isEncodedLabel
+          script: lookalike.script,
+          ascii: lookalike.ascii,
+          isEncodedLabel: lookalike.isEncodedLabel
         ))
       }
     }

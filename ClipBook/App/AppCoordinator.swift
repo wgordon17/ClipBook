@@ -47,13 +47,22 @@ final class AppCoordinator: ObservableObject {
   private static let v1LicenseKeyPreferenceKey = "license_key"
   #endif
   var linkPreviewFetcher = LinkPreviewFetcher()
-  private var linkPreviewTasksByItemID: [UUID: Task<Void, Never>] = [:]
+  /// Readable so tests can await a link's hidden-character check and page fetch.
+  private(set) var linkPreviewTasksByItemID: [UUID: Task<Void, Never>] = [:]
   private var pendingLinkPreviewModelUpdatesByItemID: [UUID: ClipboardItem] = [:]
   private var linkPreviewModelUpdateTask: Task<Void, Never>?
   var linkPreviewModelUpdateCoalescingDelayForTesting: Duration = .milliseconds(150)
-  private let soundService = SoundService()
+  /// Background checks of long copies for suspicious hidden characters, by item.
+  /// Readable so tests can await them.
+  private(set) var suspiciousUnicodeScanTasksByItemID: [UUID: Task<Void, Never>] = [:]
+  var soundService = SoundService()
   @Published var settingsSection: SettingsSection = .general
   private var historyWindow: HistoryWindow?
+  /// Lets tests decide whether the history counts as visible without creating a window.
+  var historyVisibilityOverrideForTesting: Bool?
+  private var isHistoryVisible: Bool {
+    historyVisibilityOverrideForTesting ?? (historyWindow?.isVisible == true)
+  }
   private var settingsWindow: SettingsWindow?
   private var onboardingWindow: OnboardingWindow?
   /// Where the menu bar icon is on screen, or nil when it isn't showing. The
@@ -78,7 +87,7 @@ final class AppCoordinator: ObservableObject {
   private var deferredRecognitionsDuringArchive: [(id: ClipboardItem.ID, content: RecognizedImageContent)] = []
   private var areGlobalShortcutsSuspended = false
   private var hasBoundLifecycleObservers = false
-  private var managesProcessUnicodeContext = false
+  var managesProcessUnicodeContext = false
   @Published private(set) var licenseState: LicensingService.State = .unavailable
   @Published private(set) var trialNotice: TrialNotice?
   /// Fires when something tried to use an item while the history is read-only,
@@ -88,6 +97,9 @@ final class AppCoordinator: ObservableObject {
   let historyPanelDidShow = PassthroughSubject<Void, Never>()
   /// Fires for every item taken from the clipboard into the history.
   let capturedClipboardItems = PassthroughSubject<ClipboardItem, Never>()
+  /// Fires with an item whose hidden-character report a background check cached
+  /// after its row may have been set up, so the row can show its warning badge.
+  let hiddenUnicodeReportDidChange = PassthroughSubject<ClipboardItem.ID, Never>()
   /// Undoes moving items to the Trash and putting them back. It belongs to
   /// the history rather than to a window, so a deletion can be undone the next
   /// time the history is opened.
@@ -313,6 +325,8 @@ final class AppCoordinator: ObservableObject {
   private func syncStoreLockState() -> StoreLockState {
     let current = historyStore.lockState
     if current != .unlocked {
+      cancelSuspiciousUnicodeScanTasks()
+      cancelInFlightLinkPreviewTasks()
       HiddenUnicodeCache.removeAll()
       model.hasSuspiciousUnicodeWarning = false
     }
@@ -357,6 +371,7 @@ final class AppCoordinator: ObservableObject {
 
   func cancelBackgroundMaintenance() {
     cancelLinkPreviewTasks()
+    cancelSuspiciousUnicodeScanTasks()
     retentionTimer?.invalidate()
     retentionTimer = nil
     expiryTimer?.invalidate()
@@ -516,6 +531,7 @@ final class AppCoordinator: ObservableObject {
 
     hideHistoryPanel()
     cancelLinkPreviewTasks()
+    cancelSuspiciousUnicodeScanTasks()
     cancelOrphanedFileSweeps(waitUntilDone: false)
     isHistoryArchiveOperationRunning = true
     clipboardMonitor.isPaused = true
@@ -677,6 +693,7 @@ final class AppCoordinator: ObservableObject {
     let reportProgress = Self.makeCoalescedArchiveProgressReporter(progress)
     hideHistoryPanel()
     cancelLinkPreviewTasks()
+    cancelSuspiciousUnicodeScanTasks()
     deferredRecognitionsDuringArchive.removeAll()
     isHistoryArchiveOperationRunning = true
     clipboardMonitor.stop()
@@ -696,9 +713,7 @@ final class AppCoordinator: ObservableObject {
             return
           }
           self.deferredRecognitionsDuringArchive.removeAll()
-          HistoryRowTextCache.removeAll()
-          SensitiveContent.removeAll()
-          HiddenUnicodeCache.removeAll()
+          self.invalidateRenderedTextCaches()
           ImageAssetThumbnailLoader.shared.removeThumbnails(inDirectory: self.supportDirectory)
           // Checked before anything can run the retention check again, which
           // would delete the expired items without asking.
@@ -1025,6 +1040,7 @@ final class AppCoordinator: ObservableObject {
       return false
     }
     cancelOrphanedFileSweeps(waitUntilDone: false)
+    cancelSuspiciousUnicodeScanTasks()
     ImageDragFiles.removeCopies(forSupportDirectory: supportDirectory)
     do {
       let keepingItems = model.preferences.keepFavoritesOnClearHistory
@@ -1062,9 +1078,7 @@ final class AppCoordinator: ObservableObject {
         try? fileManager.removeItem(at: linkPreviewsDirectory)
       }
       model.remove(Set(deletedItems.map(\.id)))
-      HistoryRowTextCache.removeAll()
-      SensitiveContent.removeAll()
-      HiddenUnicodeCache.removeAll()
+      invalidateRenderedTextCaches()
       for item in deletedItems where item.isSVGText {
         SVGImageRenderer.shared.removeRendering(for: item.id)
       }
@@ -1638,9 +1652,7 @@ final class AppCoordinator: ObservableObject {
       pendingLinkPreviewModelUpdatesByItemID[id] = nil
     }
     model.remove(deletedItemIDs)
-    HistoryRowTextCache.removeAll()
-    SensitiveContent.removeAll()
-    HiddenUnicodeCache.removeAll()
+    invalidateRenderedTextCaches()
     for id in deletedItemIDs {
       SVGImageRenderer.shared.removeRendering(for: id)
     }
@@ -2229,15 +2241,19 @@ final class AppCoordinator: ObservableObject {
       .publisher(for: NSLocale.currentLocaleDidChangeNotification)
       .receive(on: RunLoop.main)
       .sink { [weak self] _ in
-        guard let self,
-              self.managesProcessUnicodeContext,
-              self.refreshHiddenUnicodeContext() else {
-          return
-        }
-        self.cancelInFlightLinkPreviewTasks()
-        self.model.localizationRevision = UUID()
+        self?.handleLocaleChange()
       }
       .store(in: &cancellables)
+  }
+
+  /// Rebuilds the hidden-character context for the new locale. Only the
+  /// started coordinator manages the process-wide context.
+  func handleLocaleChange() {
+    guard managesProcessUnicodeContext, refreshHiddenUnicodeContext() else {
+      return
+    }
+    cancelInFlightLinkPreviewTasks()
+    model.localizationRevision = UUID()
   }
 
   /// Items also expire while nothing is being copied, so the check repeats
@@ -2928,8 +2944,16 @@ final class AppCoordinator: ObservableObject {
       ).hasAlert
   }
 
+  // Rows pass unloaded items, which are checked here over their bounded header.
+  // `updateLinkPreview` loads the body and checks a long link in the background
+  // before fetching. A loaded long link skips the check here and gets that one.
   func loadLinkPreviewIfNeeded(for item: ClipboardItem) {
-    guard Self.autoLoadsLinkPreview(for: item, showsPreviews: model.preferences.showPreviewForLinks),
+    let context = HiddenUnicodeCache.context
+    guard model.preferences.showPreviewForLinks,
+          item.kind == .link,
+          !HiddenUnicodeCache.isKnownAlertingLink(itemID: item.id, context: context),
+          HiddenUnicodeCache.textNeedingBackgroundScan(for: item, context: context) != nil
+            || Self.autoLoadsLinkPreview(for: item, showsPreviews: true),
           !SensitiveContent.shouldEncryptAtRest(item),
           item.linkPreviewDetails == nil,
           pendingLinkPreviewModelUpdatesByItemID[item.id] == nil else {
@@ -3038,36 +3062,110 @@ final class AppCoordinator: ObservableObject {
     } else {
       resolvedItem = item
     }
-    if !force {
-      guard Self.autoLoadsLinkPreview(for: resolvedItem, showsPreviews: model.preferences.showPreviewForLinks),
-            !SensitiveContent.shouldEncryptAtRest(resolvedItem) else {
+    // A long link that is not checked yet is checked in the background, and its
+    // page is fetched only once the check finds nothing to alert about.
+    let context = HiddenUnicodeCache.context
+    let textToScan: String?
+    if force {
+      textToScan = nil
+    } else {
+      guard model.preferences.showPreviewForLinks,
+            !SensitiveContent.shouldEncryptAtRest(resolvedItem),
+            !HiddenUnicodeCache.isKnownAlertingLink(itemID: item.id, context: context) else {
         return
+      }
+      textToScan = HiddenUnicodeCache.textNeedingBackgroundScan(for: resolvedItem, context: context)
+      if textToScan == nil {
+        guard Self.autoLoadsLinkPreview(for: resolvedItem, showsPreviews: true) else {
+          return
+        }
       }
     }
     guard let url = resolvedItem.browserURL else {
       return
     }
 
+    let invalidationCount = HiddenUnicodeCache.invalidationCount(itemID: item.id)
     linkPreviewTasksByItemID[item.id] = Task { [weak self, linkPreviewFetcher] in
+      if let textToScan {
+        let scanned = await HiddenUnicodeBackgroundScanner.shared.scan(textToScan, context: context)
+        guard let self else {
+          return
+        }
+        // A cancelled task no longer owns the dictionary entry.
+        guard !Task.isCancelled else {
+          return
+        }
+        guard let scanned, self.allowsLinkPreviewFetch(
+          after: scanned,
+          for: resolvedItem,
+          context: context,
+          invalidationCount: invalidationCount
+        ) else {
+          self.linkPreviewTasksByItemID[item.id] = nil
+          return
+        }
+      }
       let preview = await linkPreviewFetcher.fetchPreview(for: url)
       // A cancelled fetch returns no preview, which is not the page having none.
       let isCancelled = Task.isCancelled
       await MainActor.run {
-        guard let self else {
+        // A cancelled task no longer owns the dictionary entry, which may
+        // already belong to a newer task for the same item.
+        guard let self, !isCancelled else {
           return
         }
 
         self.linkPreviewTasksByItemID[item.id] = nil
-        guard !isCancelled else {
-          return
-        }
 
-        self.persistLinkPreview(preview, itemID: item.id, url: url, force: force)
+        self.persistLinkPreview(preview, itemID: item.id, url: url, force: force, checkedText: textToScan)
       }
     }
   }
 
-  private func persistLinkPreview(_ preview: LinkPreview?, itemID: ClipboardItem.ID, url: URL, force: Bool) {
+  // Caches the background check of a long link and says whether its page may
+  // still be fetched: the link is still in the history, the store is unlocked,
+  // previews are on, and the check found nothing to alert about.
+  // The result is cached only while nothing has invalidated the cache since the
+  // scan started, and a link that alerts is remembered so it is not checked again.
+  private func allowsLinkPreviewFetch(
+    after scanned: HiddenUnicodeScanResult,
+    for item: ClipboardItem,
+    context: HiddenUnicodeContext,
+    invalidationCount: UInt64
+  ) -> Bool {
+    guard !isHistoryArchiveOperationRunning,
+          historyStore.lockState == .unlocked,
+          model.preferences.showPreviewForLinks,
+          let current = model.items.first(where: { $0.id == item.id }),
+          current.kind == .link,
+          !current.isCorruptPlaceholder,
+          !SensitiveContent.shouldEncryptAtRest(current),
+          current.browserURL == nil || current.browserURL == item.browserURL,
+          HiddenUnicodeCache.invalidationCount(itemID: item.id) == invalidationCount else {
+      return false
+    }
+    let report = HiddenUnicodeCache.report(
+      for: item,
+      context: context,
+      cachesResult: !item.isStoredEncrypted && !current.isStoredEncrypted,
+      precomputed: scanned
+    )
+    if HiddenUnicodeCache.recordLinkCheck(report, itemID: item.id, context: context) {
+      hiddenUnicodeReportDidChange.send(item.id)
+    }
+    return !report.hasAlert
+  }
+
+  // `checkedText` is the long link text the background check already passed;
+  // the same text is not checked again here on the main thread.
+  private func persistLinkPreview(
+    _ preview: LinkPreview?,
+    itemID: ClipboardItem.ID,
+    url: URL,
+    force: Bool,
+    checkedText: String? = nil
+  ) {
     guard !isHistoryArchiveOperationRunning else {
       return
     }
@@ -3092,8 +3190,17 @@ final class AppCoordinator: ObservableObject {
       return
     }
     if !force {
-      guard Self.autoLoadsLinkPreview(for: latestItem, showsPreviews: model.preferences.showPreviewForLinks) else {
-        return
+      if let checkedText, HiddenUnicodeCache.scannedText(for: latestItem)?.hasSameUTF8(as: checkedText) == true {
+        guard model.preferences.showPreviewForLinks else {
+          return
+        }
+      } else {
+        // Text too long to check here, and not the text the background check
+        // passed, is left unsaved; the next `loadLinkPreviewIfNeeded` checks it.
+        guard HiddenUnicodeCache.textNeedingBackgroundScan(for: latestItem, context: HiddenUnicodeCache.context) == nil,
+              Self.autoLoadsLinkPreview(for: latestItem, showsPreviews: model.preferences.showPreviewForLinks) else {
+          return
+        }
       }
     }
     let wasAlreadyEncrypted = SensitiveContent.shouldEncryptAtRest(updated)
@@ -3149,9 +3256,7 @@ final class AppCoordinator: ObservableObject {
       updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
       let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: false)
       if !wasAlreadyEncrypted && encryptAssets {
-        HistoryRowTextCache.removeAll()
-        SensitiveContent.removeAll()
-        HiddenUnicodeCache.removeAll()
+        invalidateRenderedTextCaches()
       }
       if saved.expiresAt != nil {
         deleteExpiredItems()
@@ -3494,6 +3599,11 @@ final class AppCoordinator: ObservableObject {
     linkPreviewTasksByItemID[id]?.cancel()
     linkPreviewTasksByItemID[id] = nil
     pendingLinkPreviewModelUpdatesByItemID[id] = nil
+  }
+
+  private func cancelSuspiciousUnicodeScanTasks() {
+    suspiciousUnicodeScanTasksByItemID.values.forEach { $0.cancel() }
+    suspiciousUnicodeScanTasksByItemID.removeAll()
   }
 
   private func cancelLinkPreviewTasks() {
@@ -3990,6 +4100,13 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
+  /// Drops everything rendered or scanned from item text.
+  private func invalidateRenderedTextCaches() {
+    HistoryRowTextCache.removeAll()
+    SensitiveContent.removeAll()
+    HiddenUnicodeCache.removeAll()
+  }
+
   @discardableResult
   func refreshHiddenUnicodeContext(preferredLanguages: [String] = Locale.preferredLanguages) -> Bool {
     let next = HiddenUnicodeContext.make(languageIdentifiers: preferredLanguages + [L10n.languageIdentifier])
@@ -4102,21 +4219,84 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       deleteExpiredItems()
     }
     resetPasteNextPointer()
-    let isSuspicious = model.forkPreferences.warnsAboutSuspiciousUnicode
-      && HiddenUnicodeCache.report(
-        for: item,
-        cachesResult: !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
-      ).hasAlert
-    if isSuspicious {
-      soundService.playSystemSound(named: model.forkPreferences.suspiciousUnicodeAlertSound)
-      highlightMenuBarIcon?()
-      if historyWindow?.isVisible != true {
-        model.hasSuspiciousUnicodeWarning = true
-      }
-    } else {
-      playSound(.copy)
-    }
+    alertIfSuspiciousUnicode(in: item)
     capturedClipboardItems.send(item)
+  }
+
+  // A copy holding suspicious hidden characters plays the alert sound instead of
+  // the copy sound. Text longer than a row preview is checked off the main actor,
+  // so a huge copy cannot stall the app, and its sound plays once the check is
+  // done. Its result is dropped when the item has left the history, the store is
+  // locked, or the warning was turned off in the meantime.
+  private func alertIfSuspiciousUnicode(in item: ClipboardItem) {
+    suspiciousUnicodeScanTasksByItemID.removeValue(forKey: item.id)?.cancel()
+    guard model.forkPreferences.warnsAboutSuspiciousUnicode else {
+      playSound(.copy)
+      return
+    }
+
+    let cachesResult = !item.isStoredEncrypted && !SensitiveContent.shouldEncryptAtRest(item)
+    let context = HiddenUnicodeCache.context
+    guard let text = HiddenUnicodeCache.textNeedingBackgroundScan(
+      for: item,
+      context: context,
+      cachesResult: cachesResult
+    ) else {
+      let report = HiddenUnicodeCache.report(for: item, context: context, cachesResult: cachesResult)
+      applySuspiciousUnicodeAlert(isSuspicious: report.hasAlert)
+      return
+    }
+
+    let invalidationCount = HiddenUnicodeCache.invalidationCount(itemID: item.id)
+    suspiciousUnicodeScanTasksByItemID[item.id] = Task { [weak self] in
+      let scanned = await HiddenUnicodeBackgroundScanner.shared.scan(text, context: context)
+      // A cancelled check was replaced by a newer copy of the same item, or by
+      // clearing or locking the history, which own the dictionary entry now.
+      guard !Task.isCancelled, let self else {
+        return
+      }
+      self.suspiciousUnicodeScanTasksByItemID[item.id] = nil
+      // A check that brought no result alerts about nothing; the copy keeps its sound.
+      guard let scanned else {
+        self.playSound(.copy)
+        return
+      }
+      guard self.model.forkPreferences.warnsAboutSuspiciousUnicode,
+            self.historyStore.lockState == .unlocked,
+            let current = self.model.items.first(where: { $0.id == item.id }) else {
+        return
+      }
+      // After an edit saved other text (`invalidate(itemID:)`), the result neither
+      // replaces nor evicts what is cached for the item now.
+      let isStale = HiddenUnicodeCache.invalidationCount(itemID: item.id) != invalidationCount
+      let cachesScannedResult = cachesResult
+        && !current.isStoredEncrypted
+        && !SensitiveContent.shouldEncryptAtRest(current)
+      let report = isStale
+        ? HiddenUnicodeCache.uncachedReport(scanned)
+        : HiddenUnicodeCache.report(
+          for: item,
+          context: context,
+          cachesResult: cachesScannedResult,
+          precomputed: scanned
+        )
+      self.applySuspiciousUnicodeAlert(isSuspicious: report.hasAlert)
+      if cachesScannedResult && !isStale {
+        self.hiddenUnicodeReportDidChange.send(item.id)
+      }
+    }
+  }
+
+  private func applySuspiciousUnicodeAlert(isSuspicious: Bool) {
+    guard isSuspicious else {
+      playSound(.copy)
+      return
+    }
+    soundService.playSystemSound(named: model.forkPreferences.suspiciousUnicodeAlertSound)
+    highlightMenuBarIcon?()
+    if !isHistoryVisible {
+      model.hasSuspiciousUnicodeWarning = true
+    }
   }
 
   func pasteboardMonitor(

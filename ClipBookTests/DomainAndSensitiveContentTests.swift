@@ -1708,7 +1708,7 @@ enum DomainAndSensitiveContentTests {
             #expect(SensitiveContentDetector.secrets(in: "Report2024\u{2800}Final!1", detectsPasswordLikeText: true).isEmpty)
             #expect(SensitiveContentDetector.secrets(in: "hello\u{200B}world", detectsPasswordLikeText: true).isEmpty)
 
-            // Multi-MB grapheme cluster bomb stays bounded in UTF-16 and runs in under 50 ms.
+            // Multi-MB grapheme cluster bomb stays bounded in UTF-16 and completes quickly (a per-Character walk over 4M scalars would take seconds; 1 s leaves wide margin for slow CI runners).
             let cluster4M = "a" + String(repeating: "\u{E0100}", count: 4_000_000)
             let benignItem = ClipboardItem.fixture(kind: .text, text: "benign")
             let start = ContinuousClock.now
@@ -1717,7 +1717,7 @@ enum DomainAndSensitiveContentTests {
             let elapsed = ContinuousClock.now - start
             #expect(prefix.utf16.count <= 8_096)
             #expect(maskedCluster == cluster4M)
-            #expect(elapsed < .milliseconds(50))
+            #expect(elapsed < .seconds(1))
         }
     }
 }

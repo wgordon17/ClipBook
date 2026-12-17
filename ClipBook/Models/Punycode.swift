@@ -115,6 +115,7 @@ nonisolated enum Punycode {
             guard n <= 0x10FFFF, UnicodeScalar(n) != nil else {
                 return nil
             }
+            // Defensive: the 59-byte input cap keeps the output under 63 today.
             guard output.count < maxOutputLength else {
                 return nil
             }

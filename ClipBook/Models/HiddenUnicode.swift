@@ -302,15 +302,18 @@ nonisolated struct HiddenUnicodeDisplay: Equatable {
 }
 
 nonisolated struct HiddenUnicodeContext: Hashable, Sendable {
-    var expectedScripts: Set<UnicodeScript>
-    var languageCodes: Set<String>
+    let expectedScripts: Set<UnicodeScript>
+    let languageCodes: Set<String>
+    let cacheSignature: String
 
     static let none = HiddenUnicodeContext(expectedScripts: [], languageCodes: [])
 
-    var cacheSignature: String {
+    init(expectedScripts: Set<UnicodeScript>, languageCodes: Set<String>) {
+        self.expectedScripts = expectedScripts
+        self.languageCodes = languageCodes
         let scripts = expectedScripts.map { String($0.rawValue) }.sorted().joined(separator: ",")
         let langs = languageCodes.sorted().joined(separator: ",")
-        return "\(scripts)|\(langs)"
+        self.cacheSignature = "\(scripts)|\(langs)"
     }
 }
 
@@ -319,7 +322,7 @@ nonisolated enum HiddenUnicode {
     private static let maxTagPayloadDecodedScalars = 256
     private static let maxBidiDepth = 125
 
-    static func isV1InvisibleScalar(_ scalar: Unicode.Scalar) -> Bool {
+    static func isInvisibleScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
         if (0x180B...0x180D).contains(v) || v == 0x180F {
             return false
@@ -426,17 +429,17 @@ nonisolated enum HiddenUnicode {
             let (findings, lookalikes) = HiddenUnicodeHomoglyphs.scan(
                 text,
                 context: context,
-                phase1Findings: []
+                scannerFindings: []
             )
             return HiddenUnicodeReport(findings: mergeFindings(findings), lookalikes: lookalikes)
         case .needsFullScan:
             var state = ScannerState()
             state.scan(text)
-            let phase1Findings = state.finish()
+            let scannerFindings = state.finish()
             let (findings, lookalikes) = HiddenUnicodeHomoglyphs.scan(
                 text,
                 context: context,
-                phase1Findings: phase1Findings
+                scannerFindings: scannerFindings
             )
             return HiddenUnicodeReport(findings: mergeFindings(findings), lookalikes: lookalikes)
         }
@@ -632,11 +635,11 @@ private nonisolated extension HiddenUnicode {
         let openerScalar: UInt32
     }
 
-    struct PendingItemV1 {
+    struct PendingScalarItem {
         enum Kind {
             case tagScalar(UInt32)
             case variationSelector(UInt32)
-            case otherV1(UInt32)
+            case otherInvisible(UInt32)
             case nonCoalescing(rule: HiddenUnicodeRule, label: String, range: NSRange)
         }
 
@@ -647,10 +650,10 @@ private nonisolated extension HiddenUnicode {
 
     struct ScannerState {
         var allFindings: [HiddenUnicodeFinding] = []
-        var v2Candidates: [(range: NSRange, label: String)] = []
+        var spacingWatermarkCandidates: [(range: NSRange, label: String)] = []
 
-        // A12 / A4 / A5 item-wide buffering
-        var pendingV1Items: [PendingItemV1] = []
+        // Item-wide buffering for tag, variation-selector and zero-width payloads
+        var pendingScalarItems: [PendingScalarItem] = []
         var nonFlagTagScalarCount = 0
 
         // Per-line state
@@ -661,11 +664,11 @@ private nonisolated extension HiddenUnicode {
         var lineHasHangulLetter = false
         var lineHasHangulFiller = false
 
-        // V2 per-line O(N) state
+        // Per-line state for spacing-watermark detection
         var currentWordLetterCount = 0
         var lastNonMarkWasLetter = false
-        var pendingFollowingWordV2: (range: NSRange, label: String)?
-        var awaitingLetterAfterWordV2: [(range: NSRange, label: String)] = []
+        var pendingSpacingCandidate: (range: NSRange, label: String)?
+        var awaitingLetterSpacingCandidates: [(range: NSRange, label: String)] = []
 
         mutating func scan(_ text: String) {
             let scalars = text.unicodeScalars
@@ -674,14 +677,14 @@ private nonisolated extension HiddenUnicode {
 
             var skippedLeadingUTF16 = 0
             while index < scalars.endIndex, skippedLeadingUTF16 < HiddenUnicode.maxScanUTF16Units {
-                let s = scalars[index]
-                let v = s.value
-                guard v <= 0x3000,
-                      s.properties.isWhitespace,
-                      v != 0x0B, v != 0x0C, v != 0x85 else {
+                let scalar = scalars[index]
+                let value = scalar.value
+                guard value <= 0x3000,
+                      scalar.properties.isWhitespace,
+                      value != 0x0B, value != 0x0C, value != 0x85 else {
                     break
                 }
-                let len = s.utf16.count
+                let len = scalar.utf16.count
                 if skippedLeadingUTF16 + len > HiddenUnicode.maxScanUTF16Units {
                     break
                 }
@@ -692,14 +695,13 @@ private nonisolated extension HiddenUnicode {
 
             let scanEndUTF16 = utf16Offset + HiddenUnicode.maxScanUTF16Units
             while index < scalars.endIndex, utf16Offset < scanEndUTF16 {
-                let s = scalars[index]
-                let v = s.value
-                let len = s.utf16.count
+                let scalar = scalars[index]
+                let value = scalar.value
+                let len = scalar.utf16.count
                 let nextIndex = scalars.index(after: index)
                 let nextScalar = nextIndex < scalars.endIndex ? scalars[nextIndex] : nil
 
-                // Check line breaks
-                if v == 0x0D {
+                if value == 0x0D {
                     // CRLF as single line break
                     if let nextScalar, nextScalar.value == 0x0A {
                         resolveCurrentLine()
@@ -712,34 +714,33 @@ private nonisolated extension HiddenUnicode {
                         index = nextIndex
                         continue
                     }
-                } else if v == 0x0A || v == 0x2028 || v == 0x2029 {
+                } else if value == 0x0A || value == 0x2028 || value == 0x2029 {
                     resolveCurrentLine()
                     utf16Offset += len
                     index = nextIndex
                     continue
-                } else if isLineEndingControl(v) {
+                } else if isLineEndingControl(value) {
                     let range = NSRange(location: utf16Offset, length: len)
-                    let lbl = HiddenUnicode.label(for: v)
-                    pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .nonCoalescing(rule: .controlCharacter, label: lbl, range: range)))
+                    let label = HiddenUnicode.label(for: value)
+                    pendingScalarItems.append(PendingScalarItem(range: range, value: value, kind: .nonCoalescing(rule: .controlCharacter, label: label, range: range)))
                     resolveCurrentLine()
                     utf16Offset += len
                     index = nextIndex
                     continue
                 }
 
-                // Check valid flag tag sequence starting at U+1F3F4
-                if v == 0x1F3F4, let flagEnd = matchValidFlagSequence(scalars: scalars, startIndex: index, currentUTF16: utf16Offset) {
+                if value == 0x1F3F4, let flagEnd = matchValidFlagSequence(scalars: scalars, startIndex: index, currentUTF16: utf16Offset) {
                     // Process U+1F3F4 itself for line state (not a letter/mark)
-                    handleNonLetterNonMarkForV2(value: v, utf16Offset: utf16Offset, nextValue: nextScalar?.value)
-                    lineScalars.append(ScalarEntry(value: v, utf16Offset: Int32(utf16Offset)))
+                    trackSpacingWatermarkCandidate(value: value, utf16Offset: utf16Offset, nextValue: nextScalar?.value)
+                    lineScalars.append(ScalarEntry(value: value, utf16Offset: Int32(utf16Offset)))
                     // Consume the flag tag scalars as exempt
                     var flagCursor = nextIndex
                     var flagUTF16 = utf16Offset + len
                     while flagCursor < flagEnd.endIndex, flagUTF16 < scanEndUTF16 {
-                        let fs = scalars[flagCursor]
-                        let flen = fs.utf16.count
-                        lineScalars.append(ScalarEntry(value: fs.value, utf16Offset: Int32(flagUTF16)))
-                        flagUTF16 += flen
+                        let flagScalar = scalars[flagCursor]
+                        let flagScalarLength = flagScalar.utf16.count
+                        lineScalars.append(ScalarEntry(value: flagScalar.value, utf16Offset: Int32(flagUTF16)))
+                        flagUTF16 += flagScalarLength
                         flagCursor = scalars.index(after: flagCursor)
                     }
                     utf16Offset = flagUTF16
@@ -748,31 +749,30 @@ private nonisolated extension HiddenUnicode {
                 }
 
                 let scalarIdxInLine = lineScalars.count
-                lineScalars.append(ScalarEntry(value: v, utf16Offset: Int32(utf16Offset)))
+                lineScalars.append(ScalarEntry(value: value, utf16Offset: Int32(utf16Offset)))
 
-                // Per-line script / letter / mark tracking
-                let isLetter = UnicodeData.isLetter(v)
-                let isMark = !isLetter && UnicodeData.isMark(v)
+                let isLetter = UnicodeData.isLetter(value)
+                let isMark = !isLetter && UnicodeData.isMark(value)
 
                 if isLetter {
                     currentWordLetterCount += 1
                     lastNonMarkWasLetter = true
-                    if !awaitingLetterAfterWordV2.isEmpty {
-                        v2Candidates.append(contentsOf: awaitingLetterAfterWordV2)
-                        awaitingLetterAfterWordV2.removeAll(keepingCapacity: true)
+                    if !awaitingLetterSpacingCandidates.isEmpty {
+                        spacingWatermarkCandidates.append(contentsOf: awaitingLetterSpacingCandidates)
+                        awaitingLetterSpacingCandidates.removeAll(keepingCapacity: true)
                     }
                 } else if !isMark {
-                    handleNonLetterNonMarkForV2(value: v, utf16Offset: utf16Offset, nextValue: nextScalar?.value)
+                    trackSpacingWatermarkCandidate(value: value, utf16Offset: utf16Offset, nextValue: nextScalar?.value)
                 }
 
-                if v >= 0x0590 {
-                    if let script = UnicodeData.script(of: v) {
-                        if !UnicodeData.isDefaultIgnorable(v), UnicodeData.rtlScripts.contains(script) {
+                if value >= 0x0590 {
+                    if let script = UnicodeData.script(of: value) {
+                        if !UnicodeData.isDefaultIgnorable(value), UnicodeData.rtlScripts.contains(script) {
                             if isLetter {
                                 lineHasRTLLetter = true
+                                lineHasRTLCharacter = true
                             }
-                            lineHasRTLCharacter = true
-                        } else if script == .hangul, isLetter, !isHangulFiller(v) {
+                        } else if script == .hangul, isLetter, !isHangulFiller(value) {
                             lineHasHangulLetter = true
                         }
                     }
@@ -780,55 +780,55 @@ private nonisolated extension HiddenUnicode {
 
                 let range = NSRange(location: utf16Offset, length: len)
 
-                // Classify scalar for line-buffered or item-buffered rules
-                if isControlV3(v) {
-                    let lbl = HiddenUnicode.label(for: v)
-                    pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .nonCoalescing(rule: .controlCharacter, label: lbl, range: range)))
-                } else if isBidiControl(v) {
+                // Bidi controls, directional marks and Hangul fillers wait for end-of-line resolution; the rest are buffered for item-wide resolution
+                if isControlCharacterScalar(value) {
+                    let label = HiddenUnicode.label(for: value)
+                    pendingScalarItems.append(PendingScalarItem(range: range, value: value, kind: .nonCoalescing(rule: .controlCharacter, label: label, range: range)))
+                } else if isBidiControl(value) {
                     lineCandidates.append(LineCandidate(
                         scalarIndex: scalarIdxInLine,
                         range: range,
-                        label: HiddenUnicode.label(for: v),
-                        kind: .bidi(v),
+                        label: HiddenUnicode.label(for: value),
+                        kind: .bidi(value),
                         resolvedRule: nil
                     ))
-                } else if isDirectionalMark(v) {
-                    if v == 0x200F || v == 0x061C {
+                } else if isDirectionalMark(value) {
+                    if value == 0x200F || value == 0x061C {
                         lineHasRTLCharacter = true
                     }
                     lineCandidates.append(LineCandidate(
                         scalarIndex: scalarIdxInLine,
                         range: range,
-                        label: HiddenUnicode.label(for: v),
-                        kind: .directionalMark(v),
+                        label: HiddenUnicode.label(for: value),
+                        kind: .directionalMark(value),
                         resolvedRule: nil
                     ))
-                } else if isHangulFiller(v) {
+                } else if isHangulFiller(value) {
                     lineHasHangulFiller = true
                     lineCandidates.append(LineCandidate(
                         scalarIndex: scalarIdxInLine,
                         range: range,
-                        label: HiddenUnicode.label(for: v),
-                        kind: .hangulFiller(v),
+                        label: HiddenUnicode.label(for: value),
+                        kind: .hangulFiller(value),
                         resolvedRule: nil
                     ))
-                } else if isTagScalar(v) {
+                } else if isTagScalar(value) {
                     nonFlagTagScalarCount += 1
-                    pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .tagScalar(v)))
-                } else if isVariationSelector(v) {
-                    if !isExemptSingleVariationSelector(v, lineIndex: scalarIdxInLine, nextValue: nextScalar?.value) {
-                        pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .variationSelector(v)))
+                    pendingScalarItems.append(PendingScalarItem(range: range, value: value, kind: .tagScalar(value)))
+                } else if isVariationSelector(value) {
+                    if !isExemptSingleVariationSelector(value, lineIndex: scalarIdxInLine, nextValue: nextScalar?.value) {
+                        pendingScalarItems.append(PendingScalarItem(range: range, value: value, kind: .variationSelector(value)))
                     }
-                } else if HiddenUnicode.isV1InvisibleScalar(s) {
-                    if !isExemptOtherV1(v, lineIndex: scalarIdxInLine, scalars: scalars, nextIndex: nextIndex, nextValue: nextScalar?.value) {
-                        if v == 0x2800 {
-                            pendingV1Items.append(PendingItemV1(
+                } else if HiddenUnicode.isInvisibleScalar(scalar) {
+                    if !isExemptOtherInvisible(value, lineIndex: scalarIdxInLine, scalars: scalars, nextIndex: nextIndex, nextValue: nextScalar?.value) {
+                        if value == 0x2800 {
+                            pendingScalarItems.append(PendingScalarItem(
                                 range: range,
-                                value: v,
-                                kind: .nonCoalescing(rule: .invisibleCharacter, label: HiddenUnicode.label(for: v), range: range)
+                                value: value,
+                                kind: .nonCoalescing(rule: .invisibleCharacter, label: HiddenUnicode.label(for: value), range: range)
                             ))
                         } else {
-                            pendingV1Items.append(PendingItemV1(range: range, value: v, kind: .otherV1(v)))
+                            pendingScalarItems.append(PendingScalarItem(range: range, value: value, kind: .otherInvisible(value)))
                         }
                     }
                 }
@@ -840,17 +840,17 @@ private nonisolated extension HiddenUnicode {
             resolveCurrentLine()
         }
 
-        private mutating func handleNonLetterNonMarkForV2(value v: UInt32, utf16Offset: Int, nextValue: UInt32?) {
-            if let pending = pendingFollowingWordV2 {
-                awaitingLetterAfterWordV2.append(pending)
-                pendingFollowingWordV2 = nil
+        private mutating func trackSpacingWatermarkCandidate(value v: UInt32, utf16Offset: Int, nextValue: UInt32?) {
+            if let pending = pendingSpacingCandidate {
+                awaitingLetterSpacingCandidates.append(pending)
+                pendingSpacingCandidate = nil
             }
-            if isV2CandidateScalar(v),
+            if isSpacingWatermarkScalar(v),
                lastNonMarkWasLetter,
                currentWordLetterCount >= 4,
                let nextValue,
                UnicodeData.isLetter(nextValue) {
-                pendingFollowingWordV2 = (range: NSRange(location: utf16Offset, length: 1), label: HiddenUnicode.label(for: v))
+                pendingSpacingCandidate = (range: NSRange(location: utf16Offset, length: 1), label: HiddenUnicode.label(for: v))
             }
             currentWordLetterCount = 0
             lastNonMarkWasLetter = false
@@ -878,10 +878,10 @@ private nonisolated extension HiddenUnicode {
             return (scalars.index(after: cursor), ())
         }
 
-        // MARK: - Step 7 No-Token Exemptions
+        // MARK: - Exemptions That Produce No Token
 
         private func isExemptSingleVariationSelector(_ v: UInt32, lineIndex: Int, nextValue: UInt32?) -> Bool {
-            // Check if adjacent to another VS (2+ consecutive VS are handled by A5/VS×n, not single-VS exemption)
+            // Adjacent to another variation selector: runs of 2+ are handled as a variation-selector payload, not as a single-selector exemption
             if lineIndex > 0, isVariationSelector(lineScalars[lineIndex - 1].value) {
                 return false
             }
@@ -913,7 +913,7 @@ private nonisolated extension HiddenUnicode {
             return false
         }
 
-        private func isExemptOtherV1(
+        private func isExemptOtherInvisible(
             _ v: UInt32,
             lineIndex: Int,
             scalars: String.UnicodeScalarView,
@@ -927,10 +927,10 @@ private nonisolated extension HiddenUnicode {
             // ZWNJ (0x200C) / ZWJ (0x200D)
             if v == 0x200C || v == 0x200D {
                 @inline(__always)
-                func isSkippableContextualMark(_ sv: UInt32) -> Bool {
-                    guard !UnicodeData.isDefaultIgnorable(sv),
-                          UnicodeData.isMark(sv),
-                          let script = UnicodeData.script(of: sv) else {
+                func isSkippableContextualMark(_ markValue: UInt32) -> Bool {
+                    guard !UnicodeData.isDefaultIgnorable(markValue),
+                          UnicodeData.isMark(markValue),
+                          let script = UnicodeData.script(of: markValue) else {
                         return false
                     }
                     return script == .inherited || UnicodeData.brahmicScripts.contains(script)
@@ -942,9 +942,9 @@ private nonisolated extension HiddenUnicode {
                     fwdIdx = scalars.index(after: fwdIdx)
                 }
                 if fwdIdx < scalars.endIndex {
-                    let nv = scalars[fwdIdx].value
-                    if UnicodeData.isLetter(nv),
-                       let nextScript = UnicodeData.script(of: nv),
+                    let followingLetterValue = scalars[fwdIdx].value
+                    if UnicodeData.isLetter(followingLetterValue),
+                       let nextScript = UnicodeData.script(of: followingLetterValue),
                        UnicodeData.arabicScripts.contains(nextScript) || UnicodeData.brahmicScripts.contains(nextScript) {
                         // Walk back skipping Inherited or Brahmic non-default-ignorable marks
                         var j = lineIndex - 1
@@ -952,9 +952,9 @@ private nonisolated extension HiddenUnicode {
                             j -= 1
                         }
                         if j >= 0 {
-                            let pv = lineScalars[j].value
-                            if UnicodeData.isLetter(pv),
-                               let prevScript = UnicodeData.script(of: pv),
+                            let precedingValue = lineScalars[j].value
+                            if UnicodeData.isLetter(precedingValue),
+                               let prevScript = UnicodeData.script(of: precedingValue),
                                UnicodeData.arabicScripts.contains(prevScript) || UnicodeData.brahmicScripts.contains(prevScript) {
                                 return true
                             }
@@ -966,8 +966,8 @@ private nonisolated extension HiddenUnicode {
                 if v == 0x200D, let nextValue, UnicodeData.isExtendedPictographic(nextValue) {
                     var j = lineIndex - 1
                     if j >= 0 {
-                        let pv = lineScalars[j].value
-                        if (0x1F3FB...0x1F3FF).contains(pv) || pv == 0xFE0F {
+                        let precedingValue = lineScalars[j].value
+                        if (0x1F3FB...0x1F3FF).contains(precedingValue) || precedingValue == 0xFE0F {
                             j -= 1
                         }
                     }
@@ -993,9 +993,9 @@ private nonisolated extension HiddenUnicode {
             // U+180E between two Mongolian letters
             if v == 0x180E {
                 if lineIndex > 0, let nextValue {
-                    let pv = lineScalars[lineIndex - 1].value
-                    if UnicodeData.isLetter(pv), UnicodeData.isLetter(nextValue),
-                       UnicodeData.script(of: pv) == .mongolian,
+                    let precedingValue = lineScalars[lineIndex - 1].value
+                    if UnicodeData.isLetter(precedingValue), UnicodeData.isLetter(nextValue),
+                       UnicodeData.script(of: precedingValue) == .mongolian,
                        UnicodeData.script(of: nextValue) == .mongolian {
                         return true
                     }
@@ -1006,7 +1006,7 @@ private nonisolated extension HiddenUnicode {
             return false
         }
 
-        // MARK: - Line Resolution (Bidi A1-A3 + Hangul Fillers A11 + V2)
+        // MARK: - Line Resolution (bidi controls, Hangul fillers, spacing watermark state)
 
         private mutating func resolveCurrentLine() {
             defer {
@@ -1018,15 +1018,15 @@ private nonisolated extension HiddenUnicode {
                 lineHasHangulFiller = false
                 currentWordLetterCount = 0
                 lastNonMarkWasLetter = false
-                pendingFollowingWordV2 = nil
-                awaitingLetterAfterWordV2.removeAll(keepingCapacity: true)
+                pendingSpacingCandidate = nil
+                awaitingLetterSpacingCandidates.removeAll(keepingCapacity: true)
             }
 
             guard !lineCandidates.isEmpty else {
                 return
             }
 
-            // 1. Bidi stack simulation (A1 & A2)
+            // 1. Bidi stack simulation (overrides and unbalanced embeddings/isolates)
             var bidiStack: [BidiStackEntry] = []
             var balancedPairs: [BalancedBidiPair] = []
             var overflowIsolateCount = 0
@@ -1147,7 +1147,7 @@ private nonisolated extension HiddenUnicode {
                 }
             }
 
-            // 3. Resolve balanced bidi pairs (A3)
+            // 3. Resolve balanced bidi pairs
             for pair in balancedPairs {
                 let openerIdx = lineCandidates[pair.openerCandidateIndex].scalarIndex
                 let closerIdx = lineCandidates[pair.closerCandidateIndex].scalarIndex
@@ -1184,13 +1184,13 @@ private nonisolated extension HiddenUnicode {
                 }
             }
 
-            // 5. Resolve Hangul fillers (A11)
+            // 5. Resolve Hangul fillers
             resolveHangulFillers(isCodeLike: isCodeLike)
 
-            // 6. Emit resolved line candidates into pendingV1Items
+            // 6. Emit resolved line candidates into pendingScalarItems
             for cand in lineCandidates {
                 if let rule = cand.resolvedRule {
-                    pendingV1Items.append(PendingItemV1(
+                    pendingScalarItems.append(PendingScalarItem(
                         range: cand.range,
                         value: lineScalars[cand.scalarIndex].value,
                         kind: .nonCoalescing(rule: rule, label: cand.label, range: cand.range)
@@ -1253,16 +1253,16 @@ private nonisolated extension HiddenUnicode {
                 for i in cIdx...runEndCand {
                     let sIdx = lineCandidates[i].scalarIndex
                     let v = lineScalars[sIdx].value
-                    let pv = sIdx > 0 ? lineScalars[sIdx - 1].value : nil
-                    let nv = sIdx + 1 < lineScalars.count ? lineScalars[sIdx + 1].value : nil
+                    let previousValue = sIdx > 0 ? lineScalars[sIdx - 1].value : nil
+                    let nextValue = sIdx + 1 < lineScalars.count ? lineScalars[sIdx + 1].value : nil
 
-                    if (v == 0x115F || v == 0x1160) && ((pv.map(isNonFillerHangulJamo) ?? false) || (nv.map(isNonFillerHangulJamo) ?? false)) {
+                    if (v == 0x115F || v == 0x1160) && ((previousValue.map(isNonFillerHangulJamo) ?? false) || (nextValue.map(isNonFillerHangulJamo) ?? false)) {
                         lineCandidates[i].resolvedRule = nil
                         continue
                     }
 
-                    let adjASCII = (pv.map(isASCIIIdentifierChar) ?? false) || (nv.map(isASCIIIdentifierChar) ?? false)
-                    let adjHangul = (pv.map(isHangulLetter) ?? false) || (nv.map(isHangulLetter) ?? false)
+                    let adjASCII = (previousValue.map(isASCIIIdentifierChar) ?? false) || (nextValue.map(isASCIIIdentifierChar) ?? false)
+                    let adjHangul = (previousValue.map(isHangulLetter) ?? false) || (nextValue.map(isHangulLetter) ?? false)
                     if adjASCII && !adjHangul {
                         lineCandidates[i].resolvedRule = .invisibleIdentifier
                     } else {
@@ -1276,7 +1276,7 @@ private nonisolated extension HiddenUnicode {
 
         @inline(__always)
         private func isStrippedCodeLikeScalar(_ v: UInt32) -> Bool {
-            !isHangulFiller(v) && (UnicodeScalar(v).map(HiddenUnicode.isV1InvisibleScalar) ?? false)
+            !isHangulFiller(v) && (UnicodeScalar(v).map(HiddenUnicode.isInvisibleScalar) ?? false)
         }
 
         @inline(__always)
@@ -1430,11 +1430,11 @@ private nonisolated extension HiddenUnicode {
             return spans
         }
 
-        // MARK: - Item-Wide Resolution (V2, A4, A5, A12)
+        // MARK: - Item-Wide Resolution (spacing watermark, tag, variation-selector and zero-width payloads)
 
         mutating func finish() -> [HiddenUnicodeFinding] {
-            if v2Candidates.count >= 3 {
-                for cand in v2Candidates {
+            if spacingWatermarkCandidates.count >= 3 {
+                for cand in spacingWatermarkCandidates {
                     allFindings.append(HiddenUnicodeFinding(
                         range: cand.range,
                         rule: .spacingWatermark,
@@ -1443,24 +1443,24 @@ private nonisolated extension HiddenUnicode {
                 }
             }
 
-            guard !pendingV1Items.isEmpty else {
+            guard !pendingScalarItems.isEmpty else {
                 return allFindings
             }
 
-            // Sort pendingV1Items by range.location (they are already nearly sorted, but ensure strict order)
-            pendingV1Items.sort { $0.range.location < $1.range.location }
+            // Sort pendingScalarItems by range.location (they are already nearly sorted, but ensure strict order)
+            pendingScalarItems.sort { $0.range.location < $1.range.location }
 
-            let useA4TagPayload = nonFlagTagScalarCount >= 3
+            let useTagPayload = nonFlagTagScalarCount >= 3
 
-            // First pass: resolve A4 contiguous tag runs (when >= 3) and non-coalescing items,
-            // while grouping coalescable V1 scalars into maximal contiguous UTF-16 runs.
+            // First pass: resolve contiguous tag runs (when >= 3) and non-coalescing items,
+            // while grouping coalescable invisible scalars into maximal contiguous UTF-16 runs.
             var idx = 0
-            // Items after A4 & A12(a) & A5: (finding, a12bEligibleScalarCount)
-            var resolvedItems: [(finding: HiddenUnicodeFinding, a12bCount: Int)] = []
-            var totalA12bCount = 0
+            // Resolved findings after tag, variation-selector and run resolution, each with its count toward the item-wide zero-width threshold
+            var resolvedItems: [(finding: HiddenUnicodeFinding, itemWideCount: Int)] = []
+            var totalItemWideCount = 0
 
-            while idx < pendingV1Items.count {
-                let item = pendingV1Items[idx]
+            while idx < pendingScalarItems.count {
+                let item = pendingScalarItems[idx]
 
                 // 1. Non-coalescing (bidi, hangul filler, control)
                 if case .nonCoalescing(let rule, let label, let range) = item.kind {
@@ -1469,14 +1469,14 @@ private nonisolated extension HiddenUnicode {
                     continue
                 }
 
-                // 2. A4 tag payload run
-                if useA4TagPayload, case .tagScalar = item.kind {
+                // 2. Tag payload run
+                if useTagPayload, case .tagScalar = item.kind {
                     var endIdx = idx + 1
                     var expectedNextLoc = NSMaxRange(item.range)
-                    while endIdx < pendingV1Items.count,
-                          case .tagScalar = pendingV1Items[endIdx].kind,
-                          pendingV1Items[endIdx].range.location == expectedNextLoc {
-                        expectedNextLoc = NSMaxRange(pendingV1Items[endIdx].range)
+                    while endIdx < pendingScalarItems.count,
+                          case .tagScalar = pendingScalarItems[endIdx].kind,
+                          pendingScalarItems[endIdx].range.location == expectedNextLoc {
+                        expectedNextLoc = NSMaxRange(pendingScalarItems[endIdx].range)
                         endIdx += 1
                     }
                     let count = endIdx - idx
@@ -1484,8 +1484,8 @@ private nonisolated extension HiddenUnicode {
                     var decodedCount = 0
                     var truncated = false
                     for k in idx..<endIdx {
-                        let tv = pendingV1Items[k].value
-                        if (0xE0020...0xE007E).contains(tv), let ascii = UnicodeScalar(tv - 0xE0000) {
+                        let tagValue = pendingScalarItems[k].value
+                        if (0xE0020...0xE007E).contains(tagValue), let ascii = UnicodeScalar(tagValue - 0xE0000) {
                             if decodedCount < HiddenUnicode.maxTagPayloadDecodedScalars {
                                 decoded.unicodeScalars.append(ascii)
                                 decodedCount += 1
@@ -1498,7 +1498,7 @@ private nonisolated extension HiddenUnicode {
                         decoded.append("…")
                     }
                     let startLoc = item.range.location
-                    let totalLen = NSMaxRange(pendingV1Items[endIdx - 1].range) - startLoc
+                    let totalLen = NSMaxRange(pendingScalarItems[endIdx - 1].range) - startLoc
                     allFindings.append(HiddenUnicodeFinding(
                         range: NSRange(location: startLoc, length: totalLen),
                         rule: .tagPayload(decoded: decoded),
@@ -1508,12 +1508,12 @@ private nonisolated extension HiddenUnicode {
                     continue
                 }
 
-                // 3. Maximal contiguous run of remaining A12-eligible V1 scalars
-                // (tagScalar when < 3, variationSelector, otherV1)
+                // 3. Maximal contiguous run of remaining invisible scalars eligible for the zero-width payload rule
+                // (tagScalar when < 3, variationSelector, otherInvisible)
                 var endIdx = idx + 1
                 var expectedNextLoc = NSMaxRange(item.range)
-                while endIdx < pendingV1Items.count {
-                    let next = pendingV1Items[endIdx]
+                while endIdx < pendingScalarItems.count {
+                    let next = pendingScalarItems[endIdx]
                     if next.range.location != expectedNextLoc {
                         break
                     }
@@ -1521,13 +1521,13 @@ private nonisolated extension HiddenUnicode {
                     case .nonCoalescing:
                         break
                     case .tagScalar:
-                        if useA4TagPayload {
+                        if useTagPayload {
                             break
                         }
                         expectedNextLoc = NSMaxRange(next.range)
                         endIdx += 1
                         continue
-                    case .variationSelector, .otherV1:
+                    case .variationSelector, .otherInvisible:
                         expectedNextLoc = NSMaxRange(next.range)
                         endIdx += 1
                         continue
@@ -1538,7 +1538,7 @@ private nonisolated extension HiddenUnicode {
                 let runCount = endIdx - idx
                 var onlyVS = true
                 for k in idx..<endIdx {
-                    if case .variationSelector = pendingV1Items[k].kind {
+                    if case .variationSelector = pendingScalarItems[k].kind {
                         continue
                     }
                     onlyVS = false
@@ -1547,7 +1547,7 @@ private nonisolated extension HiddenUnicode {
 
                 if runCount >= 8 && !onlyVS {
                     let startLoc = item.range.location
-                    let totalLen = NSMaxRange(pendingV1Items[endIdx - 1].range) - startLoc
+                    let totalLen = NSMaxRange(pendingScalarItems[endIdx - 1].range) - startLoc
                     allFindings.append(HiddenUnicodeFinding(
                         range: NSRange(location: startLoc, length: totalLen),
                         rule: .zeroWidthPayload(count: runCount),
@@ -1557,19 +1557,19 @@ private nonisolated extension HiddenUnicode {
                     continue
                 }
 
-                // Otherwise, process sub-runs of variation selectors (A5) and singletons
+                // Otherwise, process sub-runs of variation selectors and singletons
                 var subIdx = idx
                 while subIdx < endIdx {
-                    let sub = pendingV1Items[subIdx]
+                    let sub = pendingScalarItems[subIdx]
                     if case .variationSelector = sub.kind {
                         var vsEnd = subIdx + 1
-                        while vsEnd < endIdx, case .variationSelector = pendingV1Items[vsEnd].kind {
+                        while vsEnd < endIdx, case .variationSelector = pendingScalarItems[vsEnd].kind {
                             vsEnd += 1
                         }
                         let vsCount = vsEnd - subIdx
                         let vsRange = NSRange(
                             location: sub.range.location,
-                            length: NSMaxRange(pendingV1Items[vsEnd - 1].range) - sub.range.location
+                            length: NSMaxRange(pendingScalarItems[vsEnd - 1].range) - sub.range.location
                         )
                         if vsCount >= 4 {
                             allFindings.append(HiddenUnicodeFinding(
@@ -1578,26 +1578,26 @@ private nonisolated extension HiddenUnicode {
                                 label: "VS ×\(vsCount)"
                             ))
                         } else if vsCount >= 2 {
-                            totalA12bCount += vsCount
+                            totalItemWideCount += vsCount
                             resolvedItems.append((
                                 finding: HiddenUnicodeFinding(range: vsRange, rule: .invisibleCharacter, label: "VS ×\(vsCount)"),
-                                a12bCount: vsCount
+                                itemWideCount: vsCount
                             ))
                         } else {
-                            totalA12bCount += 1
+                            totalItemWideCount += 1
                             resolvedItems.append((
                                 finding: HiddenUnicodeFinding(range: vsRange, rule: .invisibleCharacter, label: HiddenUnicode.label(for: sub.value)),
-                                a12bCount: 1
+                                itemWideCount: 1
                             ))
                         }
                         subIdx = vsEnd
                     } else {
-                        let isExcludedFromA12b = (sub.value == 0x200B || sub.value == 0x00AD)
-                        let a12b = isExcludedFromA12b ? 0 : 1
-                        totalA12bCount += a12b
+                        let isExcludedFromItemWideCount = (sub.value == 0x200B || sub.value == 0x00AD)
+                        let itemWideContribution = isExcludedFromItemWideCount ? 0 : 1
+                        totalItemWideCount += itemWideContribution
                         resolvedItems.append((
                             finding: HiddenUnicodeFinding(range: sub.range, rule: .invisibleCharacter, label: HiddenUnicode.label(for: sub.value)),
-                            a12bCount: a12b
+                            itemWideCount: itemWideContribution
                         ))
                         subIdx += 1
                     }
@@ -1606,13 +1606,13 @@ private nonisolated extension HiddenUnicode {
                 idx = endIdx
             }
 
-            // A12(b): item-wide >= 16 non-ZWSP/SHY scalars outside A4/A5/A12(a)
-            let upgradeA12b = totalA12bCount >= 16
+            // Item-wide: 16 or more invisible scalars other than ZWSP and SHY outside tag, variation-selector and run findings upgrade to zero-width payload
+            let upgradeToZeroWidthPayload = totalItemWideCount >= 16
             for entry in resolvedItems {
-                if upgradeA12b && entry.a12bCount > 0 {
+                if upgradeToZeroWidthPayload && entry.itemWideCount > 0 {
                     allFindings.append(HiddenUnicodeFinding(
                         range: entry.finding.range,
-                        rule: .zeroWidthPayload(count: entry.a12bCount),
+                        rule: .zeroWidthPayload(count: entry.itemWideCount),
                         label: entry.finding.label
                     ))
                 } else {
@@ -1626,7 +1626,7 @@ private nonisolated extension HiddenUnicode {
         // MARK: - Character Class Helpers
 
         @inline(__always)
-        private func isControlV3(_ v: UInt32) -> Bool {
+        private func isControlCharacterScalar(_ v: UInt32) -> Bool {
             (v <= 0x08) || v == 0x0B || v == 0x0C || (0x0E...0x1F).contains(v) || v == 0x7F || (0x80...0x9F).contains(v)
         }
 
@@ -1689,7 +1689,7 @@ private nonisolated extension HiddenUnicode {
         }
 
         @inline(__always)
-        private func isV2CandidateScalar(_ v: UInt32) -> Bool {
+        private func isSpacingWatermarkScalar(_ v: UInt32) -> Bool {
             v == 0x00A0 || v == 0x202F || (0x2000...0x200A).contains(v) || v == 0x205F
         }
 

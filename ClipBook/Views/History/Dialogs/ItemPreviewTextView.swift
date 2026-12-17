@@ -202,25 +202,40 @@ enum HiddenUnicodeAttributes {
       )
     }
 
+    return tokenized(attributedText, report: report)
+  }
+
+  // Built in one forward pass, so a text with many hidden characters costs one
+  // copy of the text instead of one per character.
+  static func tokenized(
+    _ attributedText: NSAttributedString,
+    report: HiddenUnicodeReport
+  ) -> NSAttributedString {
     let display = HiddenUnicodeDisplay.make(text: attributedText.string, report: report)
     guard !display.tokens.isEmpty || !display.spans.isEmpty else {
       return attributedText
     }
 
-    let result = NSMutableAttributedString(attributedString: attributedText)
+    let sourceLength = attributedText.length
+    let result = NSMutableAttributedString()
     let charFindings = report.characterFindings.sorted { $0.range.location < $1.range.location }
 
     result.beginEditing()
 
-    for (finding, token) in zip(charFindings, display.tokens).reversed() {
-      let location = max(0, min(finding.range.location, result.length))
-      let end = max(location, min(NSMaxRange(finding.range), result.length))
-      let origRange = NSRange(location: location, length: end - location)
+    var cursor = 0
+    for (finding, token) in zip(charFindings, display.tokens) {
+      let location = max(cursor, min(finding.range.location, sourceLength))
+      let end = max(location, min(NSMaxRange(finding.range), sourceLength))
+      if location > cursor {
+        result.append(attributedText.attributedSubstring(
+          from: NSRange(location: cursor, length: location - cursor)
+        ))
+      }
 
-      var attrs: [NSAttributedString.Key: Any] = if location < result.length {
-        result.attributes(at: location, effectiveRange: nil)
-      } else if result.length > 0 {
-        result.attributes(at: result.length - 1, effectiveRange: nil)
+      var attrs: [NSAttributedString.Key: Any] = if location < sourceLength {
+        attributedText.attributes(at: location, effectiveRange: nil)
+      } else if sourceLength > 0 {
+        attributedText.attributes(at: sourceLength - 1, effectiveRange: nil)
       } else {
         [:]
       }
@@ -247,7 +262,13 @@ enum HiddenUnicodeAttributes {
       attrs[.toolTip] = tooltip(for: token)
 
       let replacement = "[\(finding.label)]"
-      result.replaceCharacters(in: origRange, with: NSAttributedString(string: replacement, attributes: attrs))
+      result.append(NSAttributedString(string: replacement, attributes: attrs))
+      cursor = end
+    }
+    if cursor < sourceLength {
+      result.append(attributedText.attributedSubstring(
+        from: NSRange(location: cursor, length: sourceLength - cursor)
+      ))
     }
 
     let lookalikeAttrs = HiddenUnicodeTokenStyle.lookalikeAttributes(in: nil)

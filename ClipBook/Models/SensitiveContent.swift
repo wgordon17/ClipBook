@@ -182,7 +182,7 @@ nonisolated enum SensitiveContent {
         var skippedUTF16 = 0
         while cursor < scalars.endIndex, skippedUTF16 < HiddenUnicode.maxScanUTF16Units {
             let scalar = scalars[cursor]
-            guard scalar.value <= 0x3000, scalar.properties.isWhitespace else {
+            guard scalar.isSkippableLeadingWhitespace else {
                 break
             }
             skippedUTF16 += scalar.utf16.count
@@ -637,7 +637,7 @@ nonisolated enum SensitiveContentDetector {
     }
 
     private static func isSecretIgnorableScalar(_ scalar: Unicode.Scalar) -> Bool {
-        HiddenUnicode.isV1InvisibleScalar(scalar) && scalar.value != 0x2800
+        HiddenUnicode.isInvisibleScalar(scalar) && scalar.value != 0x2800
     }
 
     /// The secrets in `text`, in order and without overlaps.
@@ -667,9 +667,9 @@ nonisolated enum SensitiveContentDetector {
         var scalarIndex = scalars.startIndex
         while scalarIndex < scalars.endIndex {
             let scalar = scalars[scalarIndex]
-            let len = scalar.utf16.count
+            let scalarLength = scalar.utf16.count
             if isSecretIgnorableScalar(scalar) {
-                let delta = (utf16Offset + len) - strippedUTF16Offset
+                let delta = (utf16Offset + scalarLength) - strippedUTF16Offset
                 if let last = strippedRuns.last, last.strippedUTF16Offset == strippedUTF16Offset {
                     strippedRuns[strippedRuns.count - 1].delta = delta
                 } else {
@@ -677,9 +677,9 @@ nonisolated enum SensitiveContentDetector {
                 }
             } else {
                 strippedText.unicodeScalars.append(scalar)
-                strippedUTF16Offset += len
+                strippedUTF16Offset += scalarLength
             }
-            utf16Offset += len
+            utf16Offset += scalarLength
             scalarIndex = scalars.index(after: scalarIndex)
         }
 
@@ -770,15 +770,14 @@ nonisolated enum SensitiveContentDetector {
         at idx: String.UnicodeScalarView.Index,
         in scalars: String.UnicodeScalarView
     ) -> Bool {
-        let v = scalars[idx].value
-        // Check valid flag tag sequence ending at U+E007F
-        if v == 0xE007F {
+        let value = scalars[idx].value
+        if value == 0xE007F {
             var cursor = idx
             var tagCount = 0
             while cursor > scalars.startIndex, tagCount < 6 {
                 let prev = scalars.index(before: cursor)
-                let pv = scalars[prev].value
-                if (0xE0030...0xE0039).contains(pv) || (0xE0061...0xE007A).contains(pv) {
+                let previousValue = scalars[prev].value
+                if (0xE0030...0xE0039).contains(previousValue) || (0xE0061...0xE007A).contains(previousValue) {
                     tagCount += 1
                     cursor = prev
                 } else {
@@ -794,12 +793,11 @@ nonisolated enum SensitiveContentDetector {
             return false
         }
 
-        // Check single variation selector attached to preceding emoji or Han scalar
-        if (0xFE00...0xFE0F).contains(v) || (0xE0100...0xE01EF).contains(v) {
+        if (0xFE00...0xFE0F).contains(value) || (0xE0100...0xE01EF).contains(value) {
             let nextIdx = scalars.index(after: idx)
             if nextIdx < scalars.endIndex {
-                let nv = scalars[nextIdx].value
-                if (0xFE00...0xFE0F).contains(nv) || (0xE0100...0xE01EF).contains(nv) {
+                let nextValue = scalars[nextIdx].value
+                if (0xFE00...0xFE0F).contains(nextValue) || (0xE0100...0xE01EF).contains(nextValue) {
                     return false
                 }
             }
@@ -807,15 +805,15 @@ nonisolated enum SensitiveContentDetector {
                 return false
             }
             let prevIdx = scalars.index(before: idx)
-            let pv = scalars[prevIdx].value
-            if (0xFE00...0xFE0F).contains(pv) || (0xE0100...0xE01EF).contains(pv) {
+            let previousValue = scalars[prevIdx].value
+            if (0xFE00...0xFE0F).contains(previousValue) || (0xE0100...0xE01EF).contains(previousValue) {
                 return false
             }
-            if (v == 0xFE0E || v == 0xFE0F), pv > 0x7F, UnicodeData.isEmoji(pv) {
+            if (value == 0xFE0E || value == 0xFE0F), previousValue > 0x7F, UnicodeData.isEmoji(previousValue) {
                 return true
             }
-            if (0xE0100...0xE01EF).contains(v) || (0xFE00...0xFE02).contains(v),
-               UnicodeData.script(of: pv) == .han {
+            if (0xE0100...0xE01EF).contains(value) || (0xFE00...0xFE02).contains(value),
+               UnicodeData.script(of: previousValue) == .han {
                 return true
             }
         }
@@ -827,11 +825,11 @@ nonisolated enum SensitiveContentDetector {
         at idx: String.UnicodeScalarView.Index,
         in scalars: String.UnicodeScalarView
     ) -> Bool {
-        let v = scalars[idx].value
-        if v == 0xFE0E || v == 0xFE0F, idx > scalars.startIndex {
-            let pv = scalars[scalars.index(before: idx)].value
+        let value = scalars[idx].value
+        if value == 0xFE0E || value == 0xFE0F, idx > scalars.startIndex {
+            let previousValue = scalars[scalars.index(before: idx)].value
             let nextIdx = scalars.index(after: idx)
-            if ((0x30...0x39).contains(pv) || pv == 0x23 || pv == 0x2A),
+            if ((0x30...0x39).contains(previousValue) || previousValue == 0x23 || previousValue == 0x2A),
                nextIdx < scalars.endIndex,
                scalars[nextIdx].value == 0x20E3 {
                 return true
