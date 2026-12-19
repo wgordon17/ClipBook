@@ -68,18 +68,13 @@ nonisolated struct CronExpression: Equatable, Sendable {
         }
 
         let tokens = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        let parsed: ParsedCron?
         switch tokens.count {
         case 1:
-            guard let parsed = Self.parseMacro(tokens[0]) else {
-                return nil
-            }
-            self.rawExpression = trimmed
-            self.humanDescription = parsed.description
-            self.fields = parsed.fields
-            self.schedule = parsed.schedule
+            parsed = Self.parseMacro(tokens[0])
 
         case 5:
-            guard let parsed = Self.parseFields(
+            parsed = Self.parseFields(
                 secondToken: nil,
                 minuteToken: tokens[0],
                 hourToken: tokens[1],
@@ -87,20 +82,13 @@ nonisolated struct CronExpression: Equatable, Sendable {
                 monthToken: tokens[3],
                 dayOfWeekToken: tokens[4],
                 yearToken: nil
-            ) else {
-                return nil
-            }
-            self.rawExpression = trimmed
-            self.humanDescription = parsed.description
-            self.fields = parsed.fields
-            self.schedule = parsed.schedule
+            )
 
         case 6:
             let preferYearForm = Self.containsFourDigitYear(tokens[5])
                 || Self.containsMonthName(tokens[3])
                 || Self.containsQuartzDOMSyntax(tokens[2])
 
-            let parsed: ParsedCron?
             if preferYearForm {
                 parsed = Self.parseFields(
                     secondToken: nil,
@@ -139,16 +127,8 @@ nonisolated struct CronExpression: Equatable, Sendable {
                 ) : nil)
             }
 
-            guard let parsed else {
-                return nil
-            }
-            self.rawExpression = trimmed
-            self.humanDescription = parsed.description
-            self.fields = parsed.fields
-            self.schedule = parsed.schedule
-
         case 7:
-            guard let parsed = Self.parseFields(
+            parsed = Self.parseFields(
                 secondToken: tokens[0],
                 minuteToken: tokens[1],
                 hourToken: tokens[2],
@@ -156,17 +136,19 @@ nonisolated struct CronExpression: Equatable, Sendable {
                 monthToken: tokens[4],
                 dayOfWeekToken: tokens[5],
                 yearToken: tokens[6]
-            ) else {
-                return nil
-            }
-            self.rawExpression = trimmed
-            self.humanDescription = parsed.description
-            self.fields = parsed.fields
-            self.schedule = parsed.schedule
+            )
 
         default:
+            parsed = nil
+        }
+
+        guard let parsed else {
             return nil
         }
+        self.rawExpression = trimmed
+        self.humanDescription = parsed.description
+        self.fields = parsed.fields
+        self.schedule = parsed.schedule
     }
 
     func nextRuns(after referenceDate: Date = .now, count: Int = 3, calendar inputCalendar: Calendar = .current) -> [Date] {
@@ -929,15 +911,10 @@ private nonisolated extension CronExpression {
             seconds: seconds,
             minuteToken: minuteToken,
             minutes: minutes,
-            hourToken: hourToken,
             hours: hours,
-            dayOfMonthToken: dayOfMonthToken,
             domSpec: domSpec,
-            monthToken: monthToken,
             months: months,
-            dayOfWeekToken: dayOfWeekToken,
             dowSpec: dowSpec,
-            yearToken: yearToken,
             years: years
         )
 
@@ -1214,15 +1191,10 @@ private nonisolated extension CronExpression {
         seconds: Set<Int>,
         minuteToken: String,
         minutes: Set<Int>,
-        hourToken: String,
         hours: Set<Int>,
-        dayOfMonthToken: String,
         domSpec: DayOfMonthSpec,
-        monthToken: String,
         months: Set<Int>,
-        dayOfWeekToken: String,
         dowSpec: DayOfWeekSpec,
-        yearToken: String?,
         years: Set<Int>?
     ) -> String {
         let dateUnconstrained = domSpec.isUnconstrained

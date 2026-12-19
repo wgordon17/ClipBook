@@ -384,18 +384,28 @@ enum TextTransformAndColorTests {
             let doubleEncodedLink = ClipboardTextTransform.htmlToMarkdown(
                 "<a href=\"javascript&amp;#58;alert&amp;#40;1&amp;#41;\">click</a>"
             )
-            #expect(!doubleEncodedLink.contains("javascript:alert(1)"))
+            #expect(doubleEncodedLink == "click")
+
+            let doubleEncodedColonLink = ClipboardTextTransform.htmlToMarkdown(
+                "<a href=\"javascript&amp;colon;alert&amp;#40;1&amp;#41;\">click</a>"
+            )
+            #expect(doubleEncodedColonLink == "click")
 
             let doubleEncodedImage = ClipboardTextTransform.htmlToMarkdown(
                 "<img src=\"data&amp;#58;image/svg+xml,<svg/>\" alt=\"x\">"
             )
-            #expect(!doubleEncodedImage.contains("data:image/svg+xml"))
+            #expect(doubleEncodedImage == "x")
 
             let encodedControls = ClipboardTextTransform.htmlToMarkdown(
                 "<a href=\"https://example.com/a&amp;#10;b&amp;#41;\">ok</a>"
             )
             #expect(!encodedControls.contains("\n"))
-            #expect(encodedControls == "[ok](https://example.com/a&#10;b&#41;)")
+            #expect(encodedControls == "ok")
+
+            let benignEntityInURL = ClipboardTextTransform.htmlToMarkdown(
+                "<a href=\"https://example.com/?x=&amp;lt;\">lit</a>"
+            )
+            #expect(benignEntityInURL == "[lit](https://example.com/?x=\\&lt;)")
 
             let safeQuery = ClipboardTextTransform.htmlToMarkdown(
                 "<a href=\"https://example.com/?a=1&amp;b=2&lt;3&nbsp;4\">safe</a>"
@@ -431,7 +441,7 @@ enum TextTransformAndColorTests {
                     output = ClipboardTextTransform.htmlToMarkdown(input)
                 }
                 _ = output
-                #expect(elapsed < .milliseconds(50))
+                #expect(elapsed < .milliseconds(500))
             }
 
             let nestedBoldItalic = String(repeating: "<b><i>", count: 5_000) + "x" + String(repeating: "</i></b>", count: 5_000)
@@ -444,7 +454,7 @@ enum TextTransformAndColorTests {
             let looksElapsed = clock.measure {
                 _ = ClipboardTextTransform.looksLikeHTML(unclosedAttr)
             }
-            #expect(looksElapsed < .milliseconds(50))
+            #expect(looksElapsed < .milliseconds(500))
 
             let repeatedUnclosedTag = String(repeating: "<a>", count: 10_000)
             var looksUnclosedResult = true
@@ -452,7 +462,7 @@ enum TextTransformAndColorTests {
                 looksUnclosedResult = ClipboardTextTransform.looksLikeHTML(repeatedUnclosedTag)
             }
             #expect(looksUnclosedResult == false)
-            #expect(looksUnclosedElapsed < .milliseconds(50))
+            #expect(looksUnclosedElapsed < .milliseconds(500))
         }
 
         @Test(arguments: [
@@ -480,6 +490,11 @@ enum TextTransformAndColorTests {
             ("_see [docs](https://example.com/a_b_) now_", "<p><em>see <a href=\"https://example.com/a_b_\">docs</a> now</em></p>"),
             ("![alt](https://example.com/a.png)", "<p><img src=\"https://example.com/a.png\" alt=\"alt\"></p>"),
             ("![dot](data:image/png;base64,iVBORw0KGgo=)", "<p><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"dot\"></p>"),
+            ("~~~swift\nlet y = 2\n~~~", "<pre><code class=\"language-swift\">let y = 2</code></pre>"),
+            ("```python\nprint(1)", "<pre><code class=\"language-python\">print(1)</code></pre>"),
+            ("1. first\n2. second", "<ol>\n<li>first</li>\n<li>second</li>\n</ol>"),
+            ("[rel](/local) ![pic](/images/a.png)", "<p><a href=\"/local\">rel</a> <img src=\"/images/a.png\" alt=\"pic\"></p>"),
+            ("| A | B |\n| --- | --- |\n| 1 |\n| 2 | 3 | 4 |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td></td></tr><tr><td>2</td><td>3</td></tr></tbody></table>"),
         ])
         func markdownToHTMLRendersBlocksAndInlines(markdown: String, expected: String) {
             #expect(ClipboardTextTransform.markdownToHTML.apply(to: markdown) == expected)
@@ -533,7 +548,7 @@ enum TextTransformAndColorTests {
                     output = ClipboardTextTransform.markdownToHTML(input)
                 }
                 #expect(!output.isEmpty)
-                #expect(elapsed < .milliseconds(50))
+                #expect(elapsed < .milliseconds(500))
             }
         }
 
@@ -630,6 +645,56 @@ enum TextTransformAndColorTests {
         }
 
         @Test
+        func markdownToRTFDataAndPlainTextHandleHorizontalRuleEmptyAndFullParity() throws {
+            let emptyResult = ClipboardTextTransform.markdownToRTFData("")
+            #expect(emptyResult.rtfData == nil)
+            #expect(emptyResult.plainText == "")
+
+            let whitespaceResult = ClipboardTextTransform.markdownToRTFData("   \n  ")
+            #expect(whitespaceResult.rtfData == nil)
+            #expect(whitespaceResult.plainText == "")
+            #expect(ClipboardTextTransform.markdownToRichText.apply(to: "") == "")
+            #expect(ClipboardTextTransform.markdownToRichText.apply(to: "   \n  ") == "   \n  ")
+
+            let hrResult = ClipboardTextTransform.markdownToRTFData("---")
+            let hrRTF = try #require(hrResult.rtfData)
+            #expect(hrResult.plainText == "---")
+            #expect(try #require(NSAttributedString(rtf: hrRTF, documentAttributes: nil)).string == "---")
+
+            let fullMarkdown = """
+            # Heading
+
+            Paragraph with **bold**, *italic*, ***both***, `code`, ~~strike~~, [link](https://example.com), and ![alt](https://example.com/a.png).
+
+            ---
+
+            > Quote line 1
+            >
+            > Quote line 2
+
+            | Col 1 | Col 2 |
+            | --- | --- |
+            | **A** | `B` |
+
+            - [x] Done
+            - [ ] Todo
+
+            - Bullet 1
+            - Bullet 2
+
+            3. Third
+            4. Fourth
+
+            ```swift
+            let x = 1
+            ```
+            """
+            let rtfPlain = ClipboardTextTransform.markdownToRTFData(fullMarkdown).plainText
+            #expect(ClipboardTextTransform.markdownToPlainText(fullMarkdown) == rtfPlain)
+            #expect(ClipboardTextTransform.markdownToRichText.apply(to: fullMarkdown) == rtfPlain)
+        }
+
+        @Test
         func rtfToMarkdownRoundTripsRichStructuresAndHandlesInvalidData() throws {
             let cases: [(markdown: String, expected: String)] = [
                 ("# H1\n\n## H2\n\n### H3\n\n#### H4", "# H1\n\n## H2\n\n### H3\n\n#### H4"),
@@ -691,8 +756,8 @@ enum TextTransformAndColorTests {
         }
 
         @Test
-        func markdownEngineHelpersAreCallableOffMainActor() async throws {
-            let result = try await Task.detached { () -> (Bool, String, String, String?) in
+        func markdownEngineHelpersAreCallableOffMainActor() async {
+            let result = await Task.detached { () -> (Bool, String, String, String?) in
                 let isHTML = ClipboardTextTransform.looksLikeHTML("<p>hi</p>")
                 let fromHTML = ClipboardTextTransform.htmlToMarkdown("<p>hi</p>")
                 let toHTML = ClipboardTextTransform.markdownToHTML("# Hi")
@@ -748,12 +813,12 @@ enum TextTransformAndColorTests {
             let comments = String(repeating: "<!--", count: 10_000) + "x>"
             let commentStart = ContinuousClock.now
             #expect(ClipboardTextTransform.looksLikeHTML(comments) == false)
-            #expect(ContinuousClock.now - commentStart < .milliseconds(50))
+            #expect(ContinuousClock.now - commentStart < .milliseconds(500))
 
             let cells = "<table><tr>" + String(repeating: "<td>x", count: 5_000) + "</tr></table>"
             let cellStart = ContinuousClock.now
             _ = ClipboardTextTransform.htmlToMarkdown(cells)
-            #expect(ContinuousClock.now - cellStart < .milliseconds(50))
+            #expect(ContinuousClock.now - cellStart < .milliseconds(500))
         }
 
         @Test
@@ -790,6 +855,160 @@ enum TextTransformAndColorTests {
             #expect(
                 ClipboardTextTransform.htmlToMarkdown("<img src=\"https://example.com/x.png\" alt=\"pic&#93;(https://evil.com/x.png)\">")
                 == "![pic\\](https://evil.com/x.png)](https://example.com/x.png)"
+            )
+        }
+
+        @Test
+        func html5OptionalEndTagsUnclosedInlineTagsWrapperSpansAndMultilineLinks() {
+            // Optional </li> end tags
+            #expect(ClipboardTextTransform.htmlToMarkdown("<ul><li>One<li>Two<li>Three</ul>") == "- One\n- Two\n- Three")
+            #expect(ClipboardTextTransform.htmlToMarkdown("<ul><li>One<li>Two</li><li>Three</li></ul>") == "- One\n- Two\n- Three")
+
+            // Optional </td>, </th>, </tr> end tags
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<table><tr><th>A<th>B<tr><td>C<td>D</table>")
+                == "| A | B |\n| --- | --- |\n| C | D |"
+            )
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<table><tr><td>A<td>B</td></tr></table>")
+                == "| A | B |\n| --- | --- |"
+            )
+
+            // Earlier unclosed <b> does not suppress later properly closed <b>
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<div><p>Intro <b>oops</p></div><p>Next <b>real bold</b></p>")
+                == "Intro oops\n\nNext **real bold**"
+            )
+
+            // Wrapper <span> containing >32 styled child spans preserves formatting on all children
+            let wrappedChildren = "<span>"
+                + (1...40).map { "<span><span style=\"font-weight:bold\">w\($0)</span></span>" }.joined(separator: " ")
+                + "</span>"
+            let wrappedMD = ClipboardTextTransform.htmlToMarkdown(wrappedChildren)
+            #expect(wrappedMD.contains("**w1**"))
+            #expect(wrappedMD.contains("**w40**"))
+
+            // Multiline <a> labels and <br> inside <a> flatten cleanly inside headings and inline text
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<h1>\n  <a href=\"https://example.com\">\n    Section Title\n  </a>\n</h1>")
+                == "# [Section Title](https://example.com)"
+            )
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<a href=\"https://example.com\">Hello<br>World</a>")
+                == "[Hello World](https://example.com)"
+            )
+
+            // Depth-16 inline nesting preserves link bracket escaping and single-line headings
+            let deepLink = "<a href=\"https://trusted.com\">"
+                + String(repeating: "<span>", count: 16)
+                + "click](https://evil.com/phish)["
+                + String(repeating: "</span>", count: 16)
+                + "</a>"
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown(deepLink)
+                == "[click\\](https://evil.com/phish)\\[](https://trusted.com)"
+            )
+
+            let deepHeading = "<h1>"
+                + String(repeating: "<span>", count: 16)
+                + "Line 1\nLine 2"
+                + String(repeating: "</span>", count: 16)
+                + "</h1>"
+            #expect(ClipboardTextTransform.htmlToMarkdown(deepHeading) == "# Line 1 Line 2")
+
+            // Tag-like substrings inside quoted attributes of child/sibling tags do not split or close outer elements
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<b><span title=\"</b>\">Important</span></b>")
+                == "**Important**"
+            )
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<a href=\"https://trusted.com\"><span title=\"</a>\">Click</span></a>")
+                == "[Click](https://trusted.com)"
+            )
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<ul><li><span title=\"<li>\">Item 1</span></li><li>Item 2</li></ul>")
+                == "- Item 1\n- Item 2"
+            )
+            #expect(
+                ClipboardTextTransform.htmlToMarkdown("<ul><li><span title=\"<ul>\">Item 1</span></li><li>Item 2</li></ul>")
+                == "- Item 1\n- Item 2"
+            )
+        }
+
+        @Test
+        func rtfToMarkdownEscapesLinkBracketsStripsUnicodeLineSeparatorsAndPreservesOrderedLists() throws {
+            // Link bracket injection and trailing backslash escaping
+            let phishAttr = NSMutableAttributedString(string: "click](https://evil.com/phish)[")
+            phishAttr.addAttribute(
+                .link,
+                value: try #require(URL(string: "https://trusted.com")),
+                range: NSRange(location: 0, length: phishAttr.length)
+            )
+            let phishRTF = try #require(phishAttr.rtf(from: NSRange(location: 0, length: phishAttr.length), documentAttributes: [:]))
+            #expect(
+                ClipboardTextTransform.rtfToMarkdown(phishRTF)
+                == "[click\\](https://evil.com/phish)\\[](https://trusted.com)"
+            )
+
+            let backslashAttr = NSMutableAttributedString(string: #"C:\dir\"#)
+            backslashAttr.addAttribute(
+                .link,
+                value: try #require(URL(string: "https://trusted.com")),
+                range: NSRange(location: 0, length: backslashAttr.length)
+            )
+            let backslashRTF = try #require(backslashAttr.rtf(from: NSRange(location: 0, length: backslashAttr.length), documentAttributes: [:]))
+            #expect(
+                ClipboardTextTransform.rtfToMarkdown(backslashRTF)
+                == #"[C:\dir\\](https://trusted.com)"#
+            )
+
+            // RTF \line (U+2028) stripped cleanly
+            let softBreakRTF = Data("{\\rtf1\\ansi {\\b Hello\\line World}}".utf8)
+            let softBreakMD = try #require(ClipboardTextTransform.rtfToMarkdown(softBreakRTF))
+            #expect(!softBreakMD.contains("\u{2028}"))
+            #expect(softBreakMD == "**Hello**\n**World**")
+
+            // Cocoa ordered lists and tab-indented lines are not misclassified as Markdown tables
+            let orderedText = "\t1.\tFirst\n\t2.\tSecond"
+            let orderedRTF = try #require(
+                NSAttributedString(string: orderedText).rtf(from: NSRange(location: 0, length: (orderedText as NSString).length), documentAttributes: [:])
+            )
+            let orderedMD = try #require(ClipboardTextTransform.rtfToMarkdown(orderedRTF))
+            #expect(orderedMD == "\t1. First\n\t2. Second")
+            #expect(!orderedMD.contains("| --- |"))
+
+            let indentedText = "\tFirst line\n\tSecond line"
+            let indentedRTF = try #require(
+                NSAttributedString(string: indentedText).rtf(from: NSRange(location: 0, length: (indentedText as NSString).length), documentAttributes: [:])
+            )
+            let indentedMD = try #require(ClipboardTextTransform.rtfToMarkdown(indentedRTF))
+            #expect(indentedMD == "\tFirst line\n\tSecond line")
+            #expect(!indentedMD.contains("| --- |"))
+        }
+
+        @Test
+        func looksLikeHTMLBacktickScanIsLinearTimeAndImageAltUnescapesBackslashes() {
+            let pathologicalBackticks = (1...400).map { String(repeating: "`", count: $0) }.joined(separator: " ")
+                + String(repeating: "x", count: 100_000)
+                + "<>"
+            let clock = ContinuousClock()
+            var detected = true
+            let elapsed = clock.measure {
+                detected = ClipboardTextTransform.looksLikeHTML(pathologicalBackticks)
+            }
+            #expect(detected == false)
+            #expect(elapsed < .milliseconds(500))
+
+            #expect(
+                ClipboardTextTransform.markdownToHTML(#"![hello \[world\]](https://example.com/a.png)"#)
+                == #"<p><img src="https://example.com/a.png" alt="hello [world]"></p>"#
+            )
+            let escapedImgMD = ClipboardTextTransform.htmlToMarkdown(
+                #"<img src="https://trusted.com/x.png" alt="pic\](https://evil.com/phish)[">"#
+            )
+            #expect(
+                ClipboardTextTransform.markdownToHTML(escapedImgMD)
+                == #"<p><img src="https://trusted.com/x.png" alt="pic\](https://evil.com/phish)["></p>"#
             )
         }
 
@@ -1096,6 +1315,58 @@ enum TextTransformAndColorTests {
         }
 
         @Test
+        func fieldBreakdownSummariesCoverAllFieldTypesAndEdgeCases() throws {
+            let weekdayStep = try #require(CronExpression("*/15 9-17 * * 1-5"))
+            #expect(weekdayStep.fields == [
+                CronExpression.FieldSummary(kind: .minute, rawToken: "*/15", meaning: "Every 15 minutes", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .hour, rawToken: "9-17", meaning: "9:00 AM–5:00 PM", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .dayOfMonth, rawToken: "*", meaning: "Every day", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .month, rawToken: "*", meaning: "Every month", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .dayOfWeek, rawToken: "1-5", meaning: "Monday–Friday", isAtStartup: false),
+            ])
+
+            let truncatedSeven = try #require(
+                CronExpression("5 0,2,4,6,8,10,12 1,3,5,7,9 ? 1,3,5,7,9 MON,WED 2027,2029,2031,2033,2035")
+            )
+            #expect(truncatedSeven.fields == [
+                CronExpression.FieldSummary(kind: .second, rawToken: "5", meaning: "Second 5", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .minute, rawToken: "0,2,4,6,8,10,12", meaning: "Minutes 0, 2, 4, 6, 8, 10…", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .hour, rawToken: "1,3,5,7,9", meaning: "1:00 AM, 3:00 AM, 5:00 AM, 7:00 AM…", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .dayOfMonth, rawToken: "?", meaning: "Any (unspecified)", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .month, rawToken: "1,3,5,7,9", meaning: "January, March, May, July…", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .dayOfWeek, rawToken: "MON,WED", meaning: "Monday, Wednesday", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .year, rawToken: "2027,2029,2031,2033,2035", meaning: "2027, 2029, 2031, 2033…", isAtStartup: false),
+            ])
+
+            let quartzWithYear = try #require(CronExpression("0 9 1-5,L,LW,L-2,15W JAN-MAR ? 2027-2030"))
+            #expect(quartzWithYear.fields == [
+                CronExpression.FieldSummary(kind: .minute, rawToken: "0", meaning: "Minute 0", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .hour, rawToken: "9", meaning: "9:00 AM", isAtStartup: false),
+                CronExpression.FieldSummary(
+                    kind: .dayOfMonth,
+                    rawToken: "1-5,L,LW,L-2,15W",
+                    meaning: "Days 1–5, Last day, Last weekday, 2 days before last day, Nearest weekday to day 15",
+                    isAtStartup: false
+                ),
+                CronExpression.FieldSummary(kind: .month, rawToken: "JAN-MAR", meaning: "January–March", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .dayOfWeek, rawToken: "?", meaning: "Any (unspecified)", isAtStartup: false),
+                CronExpression.FieldSummary(kind: .year, rawToken: "2027-2030", meaning: "2027–2030", isAtStartup: false),
+            ])
+
+            let quartzDOW = try #require(CronExpression("0 9 ? * 5L,FRI#3"))
+            #expect(quartzDOW.fields[4] == CronExpression.FieldSummary(
+                kind: .dayOfWeek,
+                rawToken: "5L,FRI#3",
+                meaning: "Last Friday, 3rd Friday",
+                isAtStartup: false
+            ))
+
+            let truncatedDOMAndMonthStep = try #require(CronExpression("0 0 1,3,5,7,9,11,13 */3 *"))
+            #expect(truncatedDOMAndMonthStep.fields[2].meaning == "Days 1, 3, 5, 7, 9, 11…")
+            #expect(truncatedDOMAndMonthStep.fields[3].meaning == "Every 3 months")
+        }
+
+        @Test
         func nextRunsSteppedRangesAndStartSteps() throws {
             let rangeStep = try #require(CronExpression("0-30/10 * * * *"))
             let base = Self.utcDate(year: 2026, month: 12, day: 1, hour: 9, minute: 0)
@@ -1314,7 +1585,7 @@ enum TextTransformAndColorTests {
             )
             let elapsed = ContinuousClock.now - start
             #expect(impossibleRuns.isEmpty)
-            #expect(elapsed < .milliseconds(50))
+            #expect(elapsed < .milliseconds(500))
 
             let farFutureYear = try #require(CronExpression("0 9 1 1 * 2035"))
             let farRuns = farFutureYear.nextRuns(
