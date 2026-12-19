@@ -76,6 +76,13 @@ enum ClipboardTextTransform: CaseIterable {
   case removeLineBreaks
   case removeEmptyLines
   case trimSurroundingWhitespaces
+  case escapeMarkdown
+  case unescapeMarkdown
+  case csvToMarkdownTable
+  case wrapInCodeBlock
+  case wrapInInlineCode
+  case markdownBlockquote
+  case markdownTaskList
 
   // Menus and the command palette both list the transforms in the order of
   // their names, in whichever language the app is running in.
@@ -240,6 +247,20 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Remove Empty Lines")
     case .trimSurroundingWhitespaces:
       return L10n.string("Trim Surrounding Whitespaces")
+    case .escapeMarkdown:
+      return L10n.string("Escape Markdown")
+    case .unescapeMarkdown:
+      return L10n.string("Unescape Markdown")
+    case .csvToMarkdownTable:
+      return L10n.string("CSV to Markdown Table")
+    case .wrapInCodeBlock:
+      return L10n.string("Wrap in Code Block")
+    case .wrapInInlineCode:
+      return L10n.string("Wrap in Inline Code")
+    case .markdownBlockquote:
+      return L10n.string("Markdown Blockquote")
+    case .markdownTaskList:
+      return L10n.string("Markdown Task List")
     }
   }
 
@@ -393,6 +414,20 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Collapse consecutive empty lines into one.")
     case .trimSurroundingWhitespaces:
       return L10n.string("Remove whitespace from the beginning and end.")
+    case .escapeMarkdown:
+      return L10n.string("Escape special Markdown characters with backslashes.")
+    case .unescapeMarkdown:
+      return L10n.string("Remove backslash escapes from Markdown characters.")
+    case .csvToMarkdownTable:
+      return L10n.string("Convert CSV or TSV rows into a Markdown table.")
+    case .wrapInCodeBlock:
+      return L10n.string("Wrap the text in a fenced Markdown code block.")
+    case .wrapInInlineCode:
+      return L10n.string("Wrap the text in Markdown inline code backticks.")
+    case .markdownBlockquote:
+      return L10n.string("Add a Markdown blockquote prefix to each line.")
+    case .markdownTaskList:
+      return L10n.string("Add a Markdown task list checkbox to each line.")
     }
   }
 
@@ -549,6 +584,20 @@ enum ClipboardTextTransform: CaseIterable {
       return Self.collapsingEmptyLines(in: text)
     case .trimSurroundingWhitespaces:
       return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    case .escapeMarkdown:
+      return Self.escapeMarkdown(text)
+    case .unescapeMarkdown:
+      return Self.unescapeMarkdown(text)
+    case .csvToMarkdownTable:
+      return Self.csvToMarkdownTable(text)
+    case .wrapInCodeBlock:
+      return Self.wrapInCodeBlock(text)
+    case .wrapInInlineCode:
+      return Self.wrapInInlineCode(text)
+    case .markdownBlockquote:
+      return Self.markdownBlockquote(text)
+    case .markdownTaskList:
+      return Self.markdownTaskList(text)
     }
   }
 
@@ -558,7 +607,7 @@ enum ClipboardTextTransform: CaseIterable {
     return characters
   }()
 
-  private static func lines(in text: String) -> [String] {
+  private nonisolated static func lines(in text: String) -> [String] {
     text
       .replacingOccurrences(of: "\r\n", with: "\n")
       .replacingOccurrences(of: "\r", with: "\n")
@@ -1011,5 +1060,243 @@ enum ClipboardTextTransform: CaseIterable {
     }
 
     return String(text[captureRange])
+  }
+
+  private nonisolated static let markdownEscapableCharacters: Set<Character> = Set(#"\`*_{}[]<>()#+-.!|~"#)
+
+  nonisolated static func backtickRunLengths(in text: String) -> Set<Int> {
+    var lengths: Set<Int> = []
+    var currentRun = 0
+    for character in text {
+      if character == "`" {
+        currentRun += 1
+      } else if currentRun > 0 {
+        lengths.insert(currentRun)
+        currentRun = 0
+      }
+    }
+    if currentRun > 0 {
+      lengths.insert(currentRun)
+    }
+    return lengths
+  }
+
+  nonisolated static func formatMarkdownTable(rows: [[String]]) -> String {
+    let maxColumns = rows.map(\.count).max() ?? 0
+    guard maxColumns > 0 else {
+      return ""
+    }
+
+    let cappedColumns = rows.count * maxColumns > 500_000
+      ? max(1, 500_000 / rows.count)
+      : maxColumns
+
+    func formattedRow(_ row: [String]) -> String {
+      var cells: [String] = []
+      cells.reserveCapacity(cappedColumns)
+      for columnIndex in 0..<cappedColumns {
+        let rawCell = columnIndex < row.count ? row[columnIndex] : ""
+        let normalizedCell = rawCell
+          .replacingOccurrences(of: "\r\n", with: " ")
+          .replacingOccurrences(of: "\r", with: " ")
+          .replacingOccurrences(of: "\n", with: " ")
+          .replacingOccurrences(of: "|", with: "\\|")
+        cells.append(normalizedCell)
+      }
+      return "| " + cells.joined(separator: " | ") + " |"
+    }
+
+    let headerLine = formattedRow(rows[0])
+    let separatorLine = "| " + Array(repeating: "---", count: cappedColumns).joined(separator: " | ") + " |"
+    var outputLines = [headerLine, separatorLine]
+    outputLines.reserveCapacity(rows.count + 1)
+    for row in rows.dropFirst() {
+      outputLines.append(formattedRow(row))
+    }
+    return outputLines.joined(separator: "\n")
+  }
+
+  private nonisolated static func escapeMarkdown(_ text: String) -> String {
+    var result = ""
+    result.reserveCapacity(text.count)
+    for character in text {
+      if markdownEscapableCharacters.contains(character) {
+        result.append("\\")
+      }
+      result.append(character)
+    }
+    return result
+  }
+
+  private nonisolated static func unescapeMarkdown(_ text: String) -> String {
+    var result = ""
+    result.reserveCapacity(text.count)
+    var index = text.startIndex
+    while index < text.endIndex {
+      let character = text[index]
+      if character == "\\" {
+        let nextIndex = text.index(after: index)
+        if nextIndex < text.endIndex, markdownEscapableCharacters.contains(text[nextIndex]) {
+          result.append(text[nextIndex])
+          index = text.index(after: nextIndex)
+          continue
+        }
+      }
+      result.append(character)
+      index = text.index(after: index)
+    }
+    return result
+  }
+
+  private nonisolated static func csvToMarkdownTable(_ text: String) -> String {
+    var rawLines = lines(in: text)
+    while let last = rawLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+      rawLines.removeLast()
+    }
+    let nonEmptyLines = rawLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    guard !nonEmptyLines.isEmpty else {
+      return ""
+    }
+
+    let isTSV = nonEmptyLines.contains { $0.contains("\t") }
+    let rows: [[String]]
+    if isTSV {
+      rows = nonEmptyLines.map {
+        $0.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+      }
+    } else {
+      rows = nonEmptyLines.map { parseCSVRow($0) }
+    }
+
+    return formatMarkdownTable(rows: rows)
+  }
+
+  private nonisolated static func parseCSVRow(_ line: String) -> [String] {
+    var fields: [String] = []
+    var current = ""
+    var inQuotes = false
+    var atFieldStart = true
+    var closedQuotedField = false
+    var index = line.startIndex
+
+    while index < line.endIndex {
+      let character = line[index]
+      if inQuotes {
+        if character == "\"" {
+          let nextIndex = line.index(after: index)
+          if nextIndex < line.endIndex, line[nextIndex] == "\"" {
+            current.append("\"")
+            index = line.index(after: nextIndex)
+            continue
+          } else {
+            inQuotes = false
+            closedQuotedField = true
+          }
+        } else {
+          current.append(character)
+        }
+      } else {
+        if character == "\"", atFieldStart, !closedQuotedField {
+          current.removeAll(keepingCapacity: true)
+          inQuotes = true
+          atFieldStart = false
+        } else if character == "," {
+          fields.append(current.trimmingCharacters(in: .whitespaces))
+          current.removeAll(keepingCapacity: true)
+          atFieldStart = true
+          closedQuotedField = false
+        } else {
+          if !character.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) {
+            atFieldStart = false
+          }
+          current.append(character)
+        }
+      }
+      index = line.index(after: index)
+    }
+
+    fields.append(current.trimmingCharacters(in: .whitespaces))
+    return fields
+  }
+
+  private nonisolated static func wrapInCodeBlock(_ text: String) -> String {
+    let normalized = lines(in: text).joined(separator: "\n")
+    let maxRun = backtickRunLengths(in: normalized).max() ?? 0
+    let fence = String(repeating: "`", count: max(3, maxRun + 1))
+    return "\(fence)\n\(normalized)\n\(fence)"
+  }
+
+  private nonisolated static func wrapInInlineCode(_ text: String) -> String {
+    let normalized = lines(in: text).joined(separator: " ")
+    guard !normalized.isEmpty else {
+      return "``"
+    }
+
+    let runLengths = backtickRunLengths(in: normalized)
+    var tickCount = 1
+    while runLengths.contains(tickCount) {
+      tickCount += 1
+    }
+    let delimiter = String(repeating: "`", count: tickCount)
+
+    let needsPadding = normalized.first == "`"
+      || normalized.last == "`"
+      || normalized.first == " "
+      || normalized.last == " "
+    if needsPadding {
+      return "\(delimiter) \(normalized) \(delimiter)"
+    }
+    return "\(delimiter)\(normalized)\(delimiter)"
+  }
+
+  private nonisolated static func markdownBlockquote(_ text: String) -> String {
+    lines(in: text)
+      .map { $0.isEmpty ? ">" : "> \($0)" }
+      .joined(separator: "\n")
+  }
+
+  private nonisolated static func markdownTaskList(_ text: String) -> String {
+    lines(in: text).map { line in
+      guard !line.trimmingCharacters(in: .whitespaces).isEmpty else {
+        return line
+      }
+
+      let indentEnd = line.firstIndex(where: { $0 != " " && $0 != "\t" }) ?? line.endIndex
+      let indent = String(line[..<indentEnd])
+      let content = String(line[indentEnd...])
+
+      if content.hasPrefix("- [ ] ") || content.hasPrefix("- [x] ") || content.hasPrefix("- [X] ") {
+        return line
+      }
+
+      let stripped = stripListPrefix(from: content)
+      return "\(indent)- [ ] \(stripped)"
+    }
+    .joined(separator: "\n")
+  }
+
+  private nonisolated static func stripListPrefix(from content: String) -> String {
+    for prefix in ["- ", "* ", "+ ", "• "] {
+      if content.hasPrefix(prefix) {
+        return String(content.dropFirst(prefix.count))
+      }
+    }
+
+    var index = content.startIndex
+    while index < content.endIndex, content[index].isASCII, content[index].isNumber {
+      index = content.index(after: index)
+    }
+    if index > content.startIndex, index < content.endIndex, content[index] == "." {
+      let afterDot = content.index(after: index)
+      var wsEnd = afterDot
+      while wsEnd < content.endIndex, (content[wsEnd] == " " || content[wsEnd] == "\t") {
+        wsEnd = content.index(after: wsEnd)
+      }
+      if wsEnd > afterDot {
+        return String(content[wsEnd...])
+      }
+    }
+
+    return content
   }
 }

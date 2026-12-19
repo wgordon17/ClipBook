@@ -92,7 +92,104 @@ enum TextTransformAndColorTests {
             Row(.base64Decode, Data("ClipBook".utf8).base64EncodedString(), "ClipBook"),
         ]
 
-        @Test(arguments: trimmingRows + htmlDecodeRows + identifierRows + otherRows)
+        private static let markdownRows = [
+            // escapeMarkdown
+            Row(.escapeMarkdown, "plain text 123", "plain text 123"),
+            Row(
+                .escapeMarkdown,
+                ##"\_*{}[]<>()#+-.!|~`"##,
+                ##"\\\_\*\{\}\[\]\<\>\(\)\#\+\-\.\!\|\~\`"##
+            ),
+            // unescapeMarkdown
+            Row(.unescapeMarkdown, #"\\*"#, #"\*"#),
+            Row(.unescapeMarkdown, #"trailing\"#, #"trailing\"#),
+            Row(.unescapeMarkdown, #"keep \a literal"#, #"keep \a literal"#),
+            // csvToMarkdownTable
+            Row(
+                .csvToMarkdownTable,
+                "Name,Age\nAlice,30\nBob,25",
+                "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "Name,Bio\n\"Smith, Alice\",\"Said \"\"hi\"\"\"",
+                "| Name | Bio |\n| --- | --- |\n| Smith, Alice | Said \"hi\" |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "Expr,Result\na|b,c|d",
+                "| Expr | Result |\n| --- | --- |\n| a\\|b | c\\|d |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "Col1\tCol2\nval1\tval2",
+                "| Col1 | Col2 |\n| --- | --- |\n| val1 | val2 |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B,C\n1\n2,3",
+                "| A | B | C |\n| --- | --- | --- |\n| 1 |  |  |\n| 2 | 3 |  |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "Only,Header",
+                "| Only | Header |\n| --- | --- |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,2\n\n   \n",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |"
+            ),
+            Row(.csvToMarkdownTable, "", ""),
+            Row(.csvToMarkdownTable, "   \n  ", ""),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"unclosed,field",
+                "| A | B |\n| --- | --- |\n| 1 | unclosed,field |"
+            ),
+            // wrapInCodeBlock
+            Row(.wrapInCodeBlock, "let x = 1", "```\nlet x = 1\n```"),
+            Row(.wrapInCodeBlock, "line1\r\nline2\rline3", "```\nline1\nline2\nline3\n```"),
+            Row(.wrapInCodeBlock, "before\n```\ninside\n```\nafter", "````\nbefore\n```\ninside\n```\nafter\n````"),
+            Row(.wrapInCodeBlock, "````\ncode\n````", "`````\n````\ncode\n````\n`````"),
+            Row(.wrapInCodeBlock, "", "```\n\n```"),
+            // wrapInInlineCode
+            Row(.wrapInInlineCode, "hello", "`hello`"),
+            Row(.wrapInInlineCode, "a\r\nb\rc\nd", "`a b c d`"),
+            Row(.wrapInInlineCode, "a`b", "``a`b``"),
+            Row(.wrapInInlineCode, "a``b", "`a``b`"),
+            Row(.wrapInInlineCode, "`leading", "`` `leading ``"),
+            Row(.wrapInInlineCode, "trailing`", "`` trailing` ``"),
+            Row(.wrapInInlineCode, " padded", "`  padded `"),
+            Row(.wrapInInlineCode, "padded ", "` padded  `"),
+            Row(.wrapInInlineCode, "", "``"),
+            // markdownBlockquote
+            Row(.markdownBlockquote, "first\n\nsecond", "> first\n>\n> second"),
+            Row(.markdownBlockquote, "first\r\n\r\nsecond", "> first\n>\n> second"),
+            // markdownTaskList
+            Row(
+                .markdownTaskList,
+                "plain\n- dash\n* star\n+ plus\n• bullet\n12. numbered",
+                "- [ ] plain\n- [ ] dash\n- [ ] star\n- [ ] plus\n- [ ] bullet\n- [ ] numbered"
+            ),
+            Row(
+                .markdownTaskList,
+                "  indented\n\t\ttabbed",
+                "  - [ ] indented\n\t\t- [ ] tabbed"
+            ),
+            Row(
+                .markdownTaskList,
+                "- [ ] open\n- [x] done\n- [X] upper\n  - [x] nested",
+                "- [ ] open\n- [x] done\n- [X] upper\n  - [x] nested"
+            ),
+            Row(
+                .markdownTaskList,
+                "first\n\n   \nsecond",
+                "- [ ] first\n\n   \n- [ ] second"
+            ),
+        ]
+
+        @Test(arguments: trimmingRows + htmlDecodeRows + identifierRows + otherRows + markdownRows)
         func transformRewritesTextAsExpected(row: Row) {
             #expect(row.transform.apply(to: row.input) == row.expected)
         }
@@ -137,6 +234,58 @@ enum TextTransformAndColorTests {
         func shuffleLinesKeepsEveryLine() {
             let shuffled = ClipboardTextTransform.shuffleLines.apply(to: "alpha\nbeta\ngamma")
             #expect(shuffled.components(separatedBy: "\n").sorted() == ["alpha", "beta", "gamma"])
+        }
+
+        @Test
+        func markdownTransformsAreIncludedInAllCases() {
+            let expected: Set<ClipboardTextTransform> = [
+                .escapeMarkdown,
+                .unescapeMarkdown,
+                .csvToMarkdownTable,
+                .wrapInCodeBlock,
+                .wrapInInlineCode,
+                .markdownBlockquote,
+                .markdownTaskList,
+            ]
+            #expect(expected.isSubset(of: ClipboardTextTransform.allCases))
+        }
+
+        @Test(arguments: [
+            #"\_*{}[]<>()#+-.!|~`"#,
+            "Hello *world* [link](https://example.com) & `code`!",
+            "plain text without punctuation",
+        ])
+        func escapeAndUnescapeMarkdownRoundTrip(sample: String) {
+            let escaped = ClipboardTextTransform.escapeMarkdown.apply(to: sample)
+            let roundTripped = ClipboardTextTransform.unescapeMarkdown.apply(to: escaped)
+            #expect(roundTripped == sample)
+        }
+
+        @Test
+        func csvToMarkdownTableHandlesPathologicalQuotesInLinearTime() {
+            let manyQuotes = String(repeating: "\"", count: 10_000)
+            let input = "H1,H2\n\(manyQuotes),ok"
+            let clock = ContinuousClock()
+            var result = ""
+            let elapsed = clock.measure {
+                result = ClipboardTextTransform.csvToMarkdownTable.apply(to: input)
+            }
+            #expect(!result.isEmpty)
+            #expect(elapsed < .seconds(2))
+        }
+
+        @Test
+        func csvToMarkdownTableCapsPaddedCellsAbove500k() {
+            // 1,001 rows with a max of 600 columns -> 600,600 > 500,000, so columns are capped to 500_000 / 1001 = 499.
+            let wideHeader = (0..<600).map { "c\($0)" }.joined(separator: ",")
+            let narrowRows = Array(repeating: "x", count: 1_000).joined(separator: "\n")
+            let input = "\(wideHeader)\n\(narrowRows)"
+            let output = ClipboardTextTransform.csvToMarkdownTable.apply(to: input)
+            let outputLines = output.components(separatedBy: "\n")
+            // 1 header + 1 separator + 1,000 data rows = 1,002 lines.
+            #expect(outputLines.count == 1_002)
+            let separatorCells = outputLines[1].components(separatedBy: " | ")
+            #expect(separatorCells.count == 499)
         }
     }
 
