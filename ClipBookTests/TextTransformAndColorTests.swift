@@ -1,3 +1,4 @@
+import AppKit
 @testable import ClipBook
 import Foundation
 import Testing
@@ -286,6 +287,294 @@ enum TextTransformAndColorTests {
             #expect(outputLines.count == 1_002)
             let separatorCells = outputLines[1].components(separatedBy: " | ")
             #expect(separatorCells.count == 499)
+        }
+
+        // MARK: - Component 2: HTML / RTF / Markdown Engine
+
+        @Test
+        func htmlRtfMarkdownTransformsAreIncludedInAllCases() {
+            let expected: Set<ClipboardTextTransform> = [
+                .convertToMarkdown,
+                .markdownToHTML,
+                .markdownToRichText,
+            ]
+            #expect(expected.isSubset(of: ClipboardTextTransform.allCases))
+        }
+
+        @Test(arguments: [
+            ("<p>hi</p>", true),
+            ("<!DOCTYPE html>", true),
+            ("<div>", true),
+            ("<!-- comment -->", true),
+            ("<br/>", true),
+            ("<a href=\"https://example.com\">link</a>", true),
+            ("• Use Array<Int> and <token>", false),
+            ("a < b && c > d", false),
+            ("<!-- unclosed", false),
+            ("plain text without tags", false),
+        ])
+        func looksLikeHTMLDetectsHTMLAndRejectsGenerics(input: String, expected: Bool) {
+            #expect(ClipboardTextTransform.looksLikeHTML(input) == expected)
+        }
+
+        @Test(arguments: [
+            ("<h1>H1</h1>", "# H1"),
+            ("<h2>H2</h2>", "## H2"),
+            ("<h3>H3</h3>", "### H3"),
+            ("<h4>H4</h4>", "#### H4"),
+            ("<h5>H5</h5>", "##### H5"),
+            ("<h6>H6</h6>", "###### H6"),
+            ("<strong>bold</strong> and <b>b</b>", "**bold** and **b**"),
+            ("<em>italic</em> and <i>i</i>", "*italic* and *i*"),
+            ("<del>del</del> <s>s</s> <strike>strike</strike>", "~~del~~ ~~s~~ ~~strike~~"),
+            ("Use <code>Array&lt;Int&gt;</code> and <code>&lt;div&gt;</code>", "Use `Array<Int>` and `<div>`"),
+            ("<pre><code>let x: Array&lt;Int&gt; = []\n&lt;div&gt;ok&lt;/div&gt;</code></pre>", "```\nlet x: Array<Int> = []\n<div>ok</div>\n```"),
+            ("<h1>Array&lt;Int&gt;</h1>", "# Array<Int>"),
+            ("<h1>A &amp;lt; B</h1>", "# A &lt; B"),
+            ("<a href=\"https://example.com/my path(1)\">click</a>", "[click](https://example.com/my%20path%281%29)"),
+            ("<img src=\"https://example.com/a(1) b.png\" alt=\"pic\">", "![pic](https://example.com/a%281%29%20b.png)"),
+            ("<ul><li>one</li><li>two</li></ul>", "- one\n- two"),
+            ("<ol><li>first</li><li>second</li></ol>", "1. first\n2. second"),
+            ("<ul><li><input type=\"checkbox\" checked> Done</li><li><input type=\"checkbox\"> Todo</li></ul>", "- [x] Done\n- [ ] Todo"),
+            ("<blockquote><p>First</p>\n<p>Second</p></blockquote>", "> First\n>\n> Second"),
+            ("<table><thead><tr><th>A | B</th><th>Code</th></tr></thead><tbody><tr><td><p>x</p><div>y<br>z</div></td><td>&lt;tag&gt;</td></tr></tbody></table>", "| A \\| B | Code |\n| --- | --- |\n| x y z | <tag> |"),
+            ("<head><title>Ignored</title><style>body{}</style></head><script>alert(1)</script><!-- hidden --><p>Visible</p>", "Visible"),
+            ("<p>a&nbsp;b&NBSP;c\u{00A0}d</p>", "a b c d"),
+            ("<span style=\"font-weight: bold; font-style: italic; text-decoration: line-through\">text</span>", "***~~text~~***"),
+        ])
+        func htmlToMarkdownConvertsElementsAccurately(html: String, expected: String) {
+            #expect(ClipboardTextTransform.htmlToMarkdown(html) == expected)
+        }
+
+        @Test(arguments: [
+            ("<a href=\"javascript:alert(1)\">click</a>", "click"),
+            ("<a href=\"JavaScript:alert(1)\">click</a>", "click"),
+            ("<a href=\"vbscript:msgbox(1)\">click</a>", "click"),
+            ("<a href=\"data:text/html,<script>alert(1)</script>\">click</a>", "click"),
+            ("<a href=\"javascript&#X3A;alert(1)\">click</a>", "click"),
+            ("<a href=\"&#106;avascript:alert(1)\">click</a>", "click"),
+            ("<a href=\"jav&#x09;ascript:alert(1)\">click</a>", "click"),
+            ("<img src=\"data:image/svg+xml,<svg/>\" alt=\"badge\">", "badge"),
+            ("<img src=\"javascript:alert(1)\" alt=\"img\">", "img"),
+        ])
+        func htmlToMarkdownSanitizesUnsafeURLs(html: String, expected: String) {
+            #expect(ClipboardTextTransform.htmlToMarkdown(html) == expected)
+        }
+
+        @Test
+        func convertToMarkdownDispatchesHTMLAndNormalizesPlainTextBullets() {
+            let htmlResult = ClipboardTextTransform.convertToMarkdown.apply(to: "<p>Hello <strong>world</strong></p>")
+            #expect(htmlResult == "Hello **world**")
+
+            let plainInput = "• First\n  ◦ Second\n▪ Third\n•NoSpace"
+            let plainResult = ClipboardTextTransform.convertToMarkdown.apply(to: plainInput)
+            #expect(plainResult == "- First\n  - Second\n- Third\n•NoSpace")
+        }
+
+        @Test
+        func htmlToMarkdownHandlesPathologicalInputsInLinearTime() {
+            let clock = ContinuousClock()
+            let inputs = [
+                String(repeating: "<script", count: 20_000),
+                String(repeating: "<!--", count: 20_000),
+                String(repeating: "<div ", count: 10_000) + "<foo>",
+                String(repeating: "<span>", count: 5_000) + "x" + String(repeating: "</span>", count: 5_000),
+                String(repeating: "<", count: 10_000) + "a>",
+            ]
+
+            for input in inputs {
+                var output = ""
+                let elapsed = clock.measure {
+                    output = ClipboardTextTransform.htmlToMarkdown(input)
+                }
+                _ = output
+                #expect(elapsed < .milliseconds(50))
+            }
+        }
+
+        @Test(arguments: [
+            ("```swift\nlet x = 1\n```", "<pre><code class=\"language-swift\">let x = 1</code></pre>"),
+            ("```\nplain\n```", "<pre><code>plain</code></pre>"),
+            ("```swift\" onclick=\"alert(1)\ncode\n```", "<pre><code class=\"language-swift\">code</code></pre>"),
+            ("# Heading\n\n---\n\n> quote 1\n> quote 2", "<h1>Heading</h1>\n<hr>\n<blockquote><p>quote 1<br>quote 2</p></blockquote>"),
+            ("| A | B |\n| --- | --- |\n| 1 | 2 |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"),
+            ("- [x] Done\n- [ ] Todo", "<ul>\n<li><input type=\"checkbox\" checked disabled> Done</li>\n<li><input type=\"checkbox\" disabled> Todo</li>\n</ul>"),
+            ("- one\n- two", "<ul>\n<li>one</li>\n<li>two</li>\n</ul>"),
+            ("2. two\n3. three", "<ol start=\"2\">\n<li>two</li>\n<li>three</li>\n</ol>"),
+            ("Paragraph text", "<p>Paragraph text</p>"),
+            ("Use `Array<Int>` and \\*escaped\\*", "<p>Use <code>Array&lt;Int&gt;</code> and *escaped*</p>"),
+            ("[docs](https://example.com/a_b_c~1)", "<p><a href=\"https://example.com/a_b_c~1\">docs</a></p>"),
+            ("[*a](https://example.com) *bold*", "<p><a href=\"https://example.com\">*a</a> <em>bold</em></p>"),
+            ("***both*** **bold** *italic* ~~strike~~", "<p><strong><em>both</em></strong> <strong>bold</strong> <em>italic</em> <del>strike</del></p>"),
+        ])
+        func markdownToHTMLRendersBlocksAndInlines(markdown: String, expected: String) {
+            #expect(ClipboardTextTransform.markdownToHTML.apply(to: markdown) == expected)
+        }
+
+        @Test
+        func markdownToHTMLEscapesXSSRejectsUnsafeSchemesAndPreservesSentinels() {
+            let xss = "<script>alert(1)</script>"
+            let escaped = "&lt;script&gt;alert(1)&lt;/script&gt;"
+
+            #expect(ClipboardTextTransform.markdownToHTML(xss) == "<p>\(escaped)</p>")
+            #expect(ClipboardTextTransform.markdownToHTML("# \(xss)") == "<h1>\(escaped)</h1>")
+            #expect(
+                ClipboardTextTransform.markdownToHTML("[\(xss)](https://example.com)")
+                    == "<p><a href=\"https://example.com\">\(escaped)</a></p>"
+            )
+            #expect(ClipboardTextTransform.markdownToHTML("[\(xss)](javascript:alert(1))") == "<p>\(escaped)</p>")
+            #expect(ClipboardTextTransform.markdownToHTML("![\(xss)](javascript:alert(1))") == "<p>\(escaped)</p>")
+            #expect(ClipboardTextTransform.markdownToHTML("`\(xss)`") == "<p><code>\(escaped)</code></p>")
+            #expect(ClipboardTextTransform.markdownToHTML("```\n\(xss)\n```") == "<pre><code>\(escaped)</code></pre>")
+
+            let unsafeSchemes = [
+                "javascript:alert(1)",
+                "   java\tscript:alert(1)",
+                "vbscript:msgbox(1)",
+                "data:text/html,<script>alert(1)</script>",
+                "data:image/svg+xml,<svg/>",
+                "file:///etc/passwd",
+            ]
+            for scheme in unsafeSchemes {
+                #expect(ClipboardTextTransform.markdownToHTML("[lbl](\(scheme))") == "<p>lbl</p>")
+                #expect(ClipboardTextTransform.markdownToHTML("![alt](\(scheme))") == "<p>alt</p>")
+            }
+
+            let sentinelLike = "\u{0001}INL0\u{0002}"
+            #expect(ClipboardTextTransform.markdownToHTML(sentinelLike) == "<p>\(sentinelLike)</p>")
+        }
+
+        @Test
+        func markdownToHTMLHandlesPathologicalInputsInLinearTime() {
+            let clock = ContinuousClock()
+            let inputs = [
+                String(repeating: "[a](", count: 10_000),
+                String(repeating: "*_~`", count: 5_000),
+            ]
+            for input in inputs {
+                var output = ""
+                let elapsed = clock.measure {
+                    output = ClipboardTextTransform.markdownToHTML(input)
+                }
+                #expect(!output.isEmpty)
+                #expect(elapsed < .milliseconds(50))
+            }
+        }
+
+        @Test
+        func markdownToRTFDataProducesValidAttributedStringWithExpectedAttributes() throws {
+            let md = """
+            # Title
+
+            **Bold** *italic* `code` ~~gone~~ [safe](https://example.com) [mail](mailto:hi@example.com) [bad](javascript:alert(1)) [rel](/local)
+
+            ```
+            let a = 1
+            let b = 2
+            ```
+            """
+            let result = ClipboardTextTransform.markdownToRTFData(md)
+            let rtfData = try #require(result.rtfData)
+            #expect(!result.plainText.isEmpty)
+            #expect(ClipboardTextTransform.markdownToRichText.apply(to: md) == result.plainText)
+
+            let parsed = try #require(NSAttributedString(rtf: rtfData, documentAttributes: nil))
+            let fullString = parsed.string as NSString
+
+            // Heading font traits & size (22pt bold)
+            let titleRange = fullString.range(of: "Title")
+            #expect(titleRange.location != NSNotFound)
+            let titleFont = try #require(parsed.attribute(.font, at: titleRange.location, effectiveRange: nil) as? NSFont)
+            #expect(titleFont.fontDescriptor.symbolicTraits.contains(.bold))
+            #expect(abs(titleFont.pointSize - 22) <= 0.5)
+
+            // Foreground color attribute present
+            let fgColor = parsed.attribute(.foregroundColor, at: titleRange.location, effectiveRange: nil) as? NSColor
+            #expect(fgColor != nil)
+
+            // Inline bold & italic
+            let boldRange = fullString.range(of: "Bold")
+            let boldFont = try #require(parsed.attribute(.font, at: boldRange.location, effectiveRange: nil) as? NSFont)
+            #expect(boldFont.fontDescriptor.symbolicTraits.contains(.bold))
+
+            let italicRange = fullString.range(of: "italic")
+            let italicFont = try #require(parsed.attribute(.font, at: italicRange.location, effectiveRange: nil) as? NSFont)
+            #expect(italicFont.fontDescriptor.symbolicTraits.contains(.italic))
+
+            // Monospaced inline code & code block
+            let inlineCodeRange = fullString.range(of: "code")
+            let inlineCodeFont = try #require(parsed.attribute(.font, at: inlineCodeRange.location, effectiveRange: nil) as? NSFont)
+            #expect(inlineCodeFont.fontDescriptor.symbolicTraits.contains(.monoSpace))
+
+            let blockCodeRange = fullString.range(of: "let a = 1")
+            let blockCodeFont = try #require(parsed.attribute(.font, at: blockCodeRange.location, effectiveRange: nil) as? NSFont)
+            #expect(blockCodeFont.fontDescriptor.symbolicTraits.contains(.monoSpace))
+
+            // Strikethrough
+            let strikeRange = fullString.range(of: "gone")
+            let strikeVal = (parsed.attribute(.strikethroughStyle, at: strikeRange.location, effectiveRange: nil) as? NSNumber)?.intValue ?? 0
+            #expect(strikeVal != 0)
+
+            // Links: http/https/mailto accepted, javascript: and relative rejected
+            let safeRange = fullString.range(of: "safe")
+            let safeLink = parsed.attribute(.link, at: safeRange.location, effectiveRange: nil)
+            #expect((safeLink as? URL)?.absoluteString == "https://example.com")
+
+            let mailRange = fullString.range(of: "mail")
+            let mailLink = parsed.attribute(.link, at: mailRange.location, effectiveRange: nil)
+            #expect((mailLink as? URL)?.absoluteString == "mailto:hi@example.com")
+
+            let badRange = fullString.range(of: "bad")
+            #expect(parsed.attribute(.link, at: badRange.location, effectiveRange: nil) == nil)
+
+            let relRange = fullString.range(of: "rel")
+            #expect(parsed.attribute(.link, at: relRange.location, effectiveRange: nil) == nil)
+
+            // Block newline separation
+            #expect(parsed.string.contains("Title\n\nBold"))
+        }
+
+        @Test
+        func rtfToMarkdownRoundTripsRichStructuresAndHandlesInvalidData() throws {
+            let cases: [(markdown: String, expected: String)] = [
+                ("# H1\n\n## H2\n\n### H3\n\n#### H4", "# H1\n\n## H2\n\n### H3\n\n#### H4"),
+                ("```\nline 1\nline 2\n```", "```\nline 1\nline 2\n```"),
+                ("Use `code` here", "Use `code` here"),
+                ("**bold** *italic* ***both*** ~~strike~~", "**bold** *italic* ***both*** ~~strike~~"),
+                ("[ClipBook](https://example.com)", "[ClipBook](https://example.com)"),
+                ("- one\n- two", "- one\n- two"),
+                ("1. first\n2. second", "1. first\n2. second"),
+                ("- [ ] todo\n- [x] done", "- [ ] todo\n- [x] done"),
+                ("> quoted one\n> quoted two", "> quoted one\n> quoted two"),
+                ("| Name | Note |\n| --- | --- |\n| **Ada** | `ok` |", "| Name | Note |\n| --- | --- |\n| **Ada** | `ok` |"),
+                ("Para 1\n\nPara 2", "Para 1\n\nPara 2"),
+            ]
+
+            for (markdown, expected) in cases {
+                let rtfData = try #require(ClipboardTextTransform.markdownToRTFData(markdown).rtfData)
+                let roundTripped = try #require(ClipboardTextTransform.rtfToMarkdown(rtfData))
+                #expect(roundTripped == expected)
+            }
+
+            #expect(ClipboardTextTransform.rtfToMarkdown(Data()) == nil)
+            #expect(ClipboardTextTransform.rtfToMarkdown(Data("not rtf".utf8)) == nil)
+        }
+
+        @Test
+        func markdownEngineHelpersAreCallableOffMainActor() async throws {
+            let result = try await Task.detached { () -> (Bool, String, String, String?) in
+                let isHTML = ClipboardTextTransform.looksLikeHTML("<p>hi</p>")
+                let fromHTML = ClipboardTextTransform.htmlToMarkdown("<p>hi</p>")
+                let toHTML = ClipboardTextTransform.markdownToHTML("# Hi")
+                let rtf = ClipboardTextTransform.markdownToRTFData("**Hi**").rtfData
+                let back = rtf.flatMap { ClipboardTextTransform.rtfToMarkdown($0) }
+                return (isHTML, fromHTML, toHTML, back)
+            }.value
+
+            #expect(result.0 == true)
+            #expect(result.1 == "hi")
+            #expect(result.2 == "<h1>Hi</h1>")
+            #expect(result.3 == "**Hi**")
         }
     }
 
