@@ -830,31 +830,40 @@ enum ClipboardTextTransform: CaseIterable {
       .replacingOccurrences(of: ">", with: "&gt;")
   }
 
-  nonisolated static func decodeHTMLEntities(_ text: String) -> String {
-    let namedEntities: [String: String] = [
-      "nbsp": "\u{00A0}",
-      "mdash": "—",
-      "ndash": "–",
-      "hellip": "…",
-      "copy": "©",
-      "reg": "®",
-      "trade": "™",
-      "lsquo": "‘",
-      "rsquo": "’",
-      "ldquo": "“",
-      "rdquo": "”",
-      "bull": "•",
-      "quot": "\"",
-      "apos": "'",
-      "lt": "<",
-      "gt": ">",
-      "amp": "&"
-    ]
+  private nonisolated static let htmlNamedEntities: [String: String] = [
+    "nbsp": "\u{00A0}",
+    "mdash": "—",
+    "ndash": "–",
+    "hellip": "…",
+    "copy": "©",
+    "reg": "®",
+    "trade": "™",
+    "lsquo": "‘",
+    "rsquo": "’",
+    "ldquo": "“",
+    "rdquo": "”",
+    "bull": "•",
+    "quot": "\"",
+    "apos": "'",
+    "lt": "<",
+    "gt": ">",
+    "amp": "&",
+    "colon": ":",
+    "Tab": "\t",
+    "tab": "\t",
+    "NewLine": "\n",
+    "newline": "\n"
+  ]
 
+  private nonisolated static let htmlEntityRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));"#
+  )
+
+  nonisolated static func decodeHTMLEntities(_ text: String) -> String {
     // Single pass: every entity is decoded exactly once, so the output of one
     // decode (e.g. the "&lt;" in "&#38;lt;") is never decoded again.
     guard text.contains("&"),
-          let regex = try? NSRegularExpression(pattern: #"&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));"#) else {
+          let regex = htmlEntityRegex else {
       return text
     }
 
@@ -868,7 +877,7 @@ enum ClipboardTextTransform: CaseIterable {
       } else if match.range(at: 2).location != NSNotFound {
         replacement = htmlEntityScalar(nsText.substring(with: match.range(at: 2)), radix: 16)
       } else {
-        replacement = namedEntities[nsText.substring(with: match.range(at: 3))]
+        replacement = htmlNamedEntities[nsText.substring(with: match.range(at: 3))]
       }
 
       guard let replacement else {
@@ -1179,11 +1188,7 @@ enum ClipboardTextTransform: CaseIterable {
   }
 
   private nonisolated static func csvToMarkdownTable(_ text: String) -> String {
-    var rawLines = lines(in: text)
-    while let last = rawLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-      rawLines.removeLast()
-    }
-    let nonEmptyLines = rawLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    let nonEmptyLines = lines(in: text).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     guard !nonEmptyLines.isEmpty else {
       return ""
     }
@@ -1269,10 +1274,10 @@ enum ClipboardTextTransform: CaseIterable {
     }
     let delimiter = String(repeating: "`", count: tickCount)
 
+    let hasNonSpace = normalized.contains(where: { $0 != " " })
     let needsPadding = normalized.first == "`"
       || normalized.last == "`"
-      || normalized.first == " "
-      || normalized.last == " "
+      || (hasNonSpace && (normalized.first == " " || normalized.last == " "))
     if needsPadding {
       return "\(delimiter) \(normalized) \(delimiter)"
     }
@@ -1295,8 +1300,11 @@ enum ClipboardTextTransform: CaseIterable {
       let indent = String(line[..<indentEnd])
       let content = String(line[indentEnd...])
 
-      if content.hasPrefix("- [ ] ") || content.hasPrefix("- [x] ") || content.hasPrefix("- [X] ") {
-        return line
+      if content.hasPrefix("- ") || content.hasPrefix("* ") || content.hasPrefix("+ ") {
+        let afterBullet = content.dropFirst(2)
+        if afterBullet.hasPrefix("[ ] ") || afterBullet.hasPrefix("[x] ") || afterBullet.hasPrefix("[X] ") {
+          return line
+        }
       }
 
       let stripped = stripListPrefix(from: content)
@@ -1404,8 +1412,10 @@ enum ClipboardTextTransform: CaseIterable {
     if context == .markdownLink || context == .markdownImage {
       return trimmed
         .replacingOccurrences(of: " ", with: "%20")
+        .replacingOccurrences(of: "\u{00A0}", with: "%20")
         .replacingOccurrences(of: "(", with: "%28")
         .replacingOccurrences(of: ")", with: "%29")
+        .replacingOccurrences(of: "|", with: "%7C")
     }
 
     return trimmed
@@ -1815,7 +1825,12 @@ enum ClipboardTextTransform: CaseIterable {
   private nonisolated static func parseOrderedListItem(_ line: String) -> (number: Int, content: String)? {
     let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
     var cursor = trimmed.startIndex
+    var digitCount = 0
     while cursor < trimmed.endIndex, trimmed[cursor].isASCII, trimmed[cursor].isNumber {
+      digitCount += 1
+      if digitCount > 9 {
+        return nil
+      }
       cursor = trimmed.index(after: cursor)
     }
     guard cursor > trimmed.startIndex, cursor < trimmed.endIndex, trimmed[cursor] == "." else {
@@ -1825,7 +1840,7 @@ enum ClipboardTextTransform: CaseIterable {
     guard afterDot < trimmed.endIndex, trimmed[afterDot] == " " || trimmed[afterDot] == "\t" else {
       return nil
     }
-    let number = Int(trimmed[..<cursor]) ?? 1
+    let number = min(max(Int(trimmed[..<cursor]) ?? 1, 0), 999_999_999)
     let content = String(trimmed[afterDot...].drop(while: { $0 == " " || $0 == "\t" }))
     return (number, content)
   }
@@ -1835,17 +1850,38 @@ enum ClipboardTextTransform: CaseIterable {
   private nonisolated struct LinkMatch {
     let closeBracket: Int
     let closeParen: Int
-    let destination: String
   }
 
-  private nonisolated enum InlineDelimiterKey: Hashable {
-    case tripleStar
-    case doubleStar
-    case singleStar
-    case tripleUnderscore
-    case doubleUnderscore
-    case singleUnderscore
-    case doubleTilde
+  private nonisolated struct DelimiterOpener {
+    let start: Int
+    var remaining: Int
+    let origLen: Int
+  }
+
+  private nonisolated struct DelimiterMatch {
+    let marker: Character
+    let closePos: Int
+    let length: Int
+  }
+
+  private nonisolated static func extractLinkDestination(
+    chars: [Character],
+    openParen: Int,
+    closeParen: Int
+  ) -> String {
+    var dest = ""
+    var cursor = openParen + 1
+    while cursor < closeParen {
+      let ch = chars[cursor]
+      if ch == "\\", cursor + 1 < closeParen {
+        dest.append(chars[cursor + 1])
+        cursor += 2
+        continue
+      }
+      dest.append(ch)
+      cursor += 1
+    }
+    return dest
   }
 
   private nonisolated static func parseMarkdownInlines(_ text: String, allowLinks: Bool = true) -> [MarkdownInline] {
@@ -1855,24 +1891,29 @@ enum ClipboardTextTransform: CaseIterable {
     let chars = Array(text)
     let count = chars.count
 
-    // Precompute matching backtick spans in O(N)
+    // Precompute matching backtick spans in O(N), tracking odd-backslash escapes
     var backtickRunLengthAt = [Int: Int]()
-    var backtickRuns: [(start: Int, length: Int)] = []
+    var backtickRuns: [(start: Int, length: Int, isEscaped: Bool)] = []
     var scan = 0
+    var consecutiveBackslashes = 0
     while scan < count {
       if chars[scan] == "\\" {
-        scan += 2
+        consecutiveBackslashes += 1
+        scan += 1
         continue
       }
       if chars[scan] == "`" {
+        let isEscaped = (consecutiveBackslashes % 2) == 1
+        consecutiveBackslashes = 0
         let start = scan
         while scan < count, chars[scan] == "`" {
           scan += 1
         }
         let length = scan - start
         backtickRunLengthAt[start] = length
-        backtickRuns.append((start, length))
+        backtickRuns.append((start, length, isEscaped))
       } else {
+        consecutiveBackslashes = 0
         scan += 1
       }
     }
@@ -1881,7 +1922,7 @@ enum ClipboardTextTransform: CaseIterable {
     var nextRunByLength = [Int: Int]()
     for runIndex in stride(from: backtickRuns.count - 1, through: 0, by: -1) {
       let run = backtickRuns[runIndex]
-      if let closeStart = nextRunByLength[run.length] {
+      if !run.isEscaped, let closeStart = nextRunByLength[run.length] {
         matchingBacktickClose[run.start] = closeStart
       }
       nextRunByLength[run.length] = run.start
@@ -1932,69 +1973,133 @@ enum ClipboardTextTransform: CaseIterable {
     }
 
     var linkMatches = [Int: LinkMatch]()
+    var linkDestSkipEnd = [Int: Int]()
     for (openBracket, closeBracket) in matchingCloseBracket {
       let parenStart = closeBracket + 1
       guard parenStart < count, chars[parenStart] == "(",
             let closeParen = matchingCloseParen[parenStart] else {
         continue
       }
-      var dest = ""
-      var cursor = parenStart + 1
-      while cursor < closeParen {
-        let ch = chars[cursor]
-        if ch == "\\", cursor + 1 < closeParen {
-          dest.append(chars[cursor + 1])
-          cursor += 2
-          continue
-        }
-        dest.append(ch)
-        cursor += 1
-      }
       linkMatches[openBracket] = LinkMatch(
         closeBracket: closeBracket,
-        closeParen: closeParen,
-        destination: dest
+        closeParen: closeParen
       )
+      linkDestSkipEnd[parenStart] = closeParen + 1
     }
 
-    // Precompute sorted closing-delimiter candidate positions in O(N)
-    var closingCandidates = [InlineDelimiterKey: [Int]]()
-    scan = 0
-    while scan < count {
-      if chars[scan] == "\\" {
-        scan += 2
-        continue
-      }
-      if let runLength = backtickRunLengthAt[scan], let closeStart = matchingBacktickClose[scan] {
-        scan = closeStart + runLength
-        continue
-      }
-      let ch = chars[scan]
-      if ch == "~" {
-        let runEnd = skipSameChar(chars, from: scan, limit: count, target: "~")
-        if runEnd - scan >= 2,
-           canCloseDelimiter(chars, at: scan, length: 2, end: count, isUnderscore: false) {
-          closingCandidates[.doubleTilde, default: []].append(scan)
-        }
-        scan = runEnd
-        continue
-      }
-      if ch == "*" || ch == "_" {
-        let runEnd = skipSameChar(chars, from: scan, limit: count, target: ch)
-        let runLen = runEnd - scan
-        let isUnderscore = (ch == "_")
-        for tryLen in 1...min(3, runLen) {
-          if canCloseDelimiter(chars, at: scan, length: tryLen, end: count, isUnderscore: isUnderscore) {
-            closingCandidates[delimiterKey(for: ch, length: tryLen), default: []].append(scan)
+    // Precompute matched emphasis/strikethrough delimiters in O(N) using delimiter stacks
+    func computeMatchedDelimiters(in rangeStart: Int, to rangeEnd: Int, skippingLinks: Bool) -> [Int: DelimiterMatch] {
+      var starOpeners: [DelimiterOpener] = []
+      var underscoreOpeners: [DelimiterOpener] = []
+      var tildeOpeners: [DelimiterOpener] = []
+      var matchedDelimiters = [Int: DelimiterMatch]()
+
+      func processDelimiterRun(
+        openers: inout [DelimiterOpener],
+        marker ch: Character,
+        scan: Int,
+        runLen: Int,
+        canOpen: Bool,
+        canClose: Bool
+      ) {
+        var closeCursor = scan
+        var closeRemaining = runLen
+
+        if canClose && !openers.isEmpty {
+          while closeRemaining > 0, !openers.isEmpty {
+            let lastIdx = openers.count - 1
+            let opener = openers[lastIdx]
+            let use: Int
+            if ch == "~" {
+              use = 2
+            } else if opener.remaining == 3 && closeRemaining == 3 && opener.origLen == 3 && runLen == 3 {
+              use = 3
+            } else {
+              use = min(2, min(opener.remaining, closeRemaining))
+            }
+            let openPos = opener.start + (opener.remaining - use)
+            matchedDelimiters[openPos] = DelimiterMatch(marker: ch, closePos: closeCursor, length: use)
+            let remaining = opener.remaining - use
+            if remaining == 0 {
+              openers.removeLast()
+            } else {
+              openers[lastIdx].remaining = remaining
+            }
+            closeCursor += use
+            closeRemaining -= use
           }
         }
-        scan = runEnd
-        continue
+
+        if closeRemaining > 0 && canOpen {
+          openers.append(DelimiterOpener(start: closeCursor, remaining: closeRemaining, origLen: closeRemaining))
+        }
       }
-      scan += 1
+
+      var scanPos = rangeStart
+      while scanPos < rangeEnd {
+        if chars[scanPos] == "\\" {
+          scanPos += 2
+          continue
+        }
+        if let runLength = backtickRunLengthAt[scanPos], let closeStart = matchingBacktickClose[scanPos], closeStart + runLength <= rangeEnd {
+          scanPos = closeStart + runLength
+          continue
+        }
+        if chars[scanPos] == "!", scanPos + 1 < rangeEnd, chars[scanPos + 1] == "[",
+           let match = linkMatches[scanPos + 1], match.closeParen < rangeEnd {
+          scanPos = match.closeParen + 1
+          continue
+        }
+        if skippingLinks {
+          if chars[scanPos] == "[", let match = linkMatches[scanPos], match.closeParen < rangeEnd {
+            scanPos = match.closeParen + 1
+            continue
+          }
+          if let skipEnd = linkDestSkipEnd[scanPos], skipEnd <= rangeEnd {
+            scanPos = skipEnd
+            continue
+          }
+        }
+        let ch = chars[scanPos]
+        if ch == "*" || ch == "_" || ch == "~" {
+          let runEnd = skipSameChar(chars, from: scanPos, limit: rangeEnd, target: ch)
+          let runLen = runEnd - scanPos
+          if ch == "~" && runLen != 2 {
+            scanPos = runEnd
+            continue
+          }
+          let isUnderscore = (ch == "_")
+          let canOpen = canOpenDelimiterRun(chars, start: scanPos, end: runEnd, limit: rangeEnd, isUnderscore: isUnderscore)
+          let canClose = canCloseDelimiterRun(chars, start: scanPos, end: runEnd, limit: rangeEnd, isUnderscore: isUnderscore)
+
+          switch ch {
+          case "*":
+            processDelimiterRun(openers: &starOpeners, marker: ch, scan: scanPos, runLen: runLen, canOpen: canOpen, canClose: canClose)
+          case "_":
+            processDelimiterRun(openers: &underscoreOpeners, marker: ch, scan: scanPos, runLen: runLen, canOpen: canOpen, canClose: canClose)
+          case "~":
+            processDelimiterRun(openers: &tildeOpeners, marker: ch, scan: scanPos, runLen: runLen, canOpen: canOpen, canClose: canClose)
+          default:
+            break
+          }
+          scanPos = runEnd
+          continue
+        }
+        scanPos += 1
+      }
+
+      return matchedDelimiters
     }
 
-    func parseRange(_ start: Int, _ end: Int, allowLinksRange: Bool, depth: Int) -> [MarkdownInline] {
+    let outerMatchedDelimiters = computeMatchedDelimiters(in: 0, to: count, skippingLinks: allowLinks)
+
+    func parseRange(
+      _ start: Int,
+      _ end: Int,
+      allowLinksRange: Bool,
+      depth: Int,
+      activeDelimiters: [Int: DelimiterMatch]
+    ) -> [MarkdownInline] {
       guard depth < 32 else {
         return start < end ? [.text(String(chars[start..<end]))] : []
       }
@@ -2043,7 +2148,8 @@ enum ClipboardTextTransform: CaseIterable {
            let match = linkMatches[i + 1], match.closeParen < end {
           flushPlain()
           let altText = String(chars[(i + 2)..<match.closeBracket])
-          result.append(.image(alt: altText, source: match.destination))
+          let source = extractLinkDestination(chars: chars, openParen: match.closeBracket + 1, closeParen: match.closeParen)
+          result.append(.image(alt: altText, source: source))
           i = match.closeParen + 1
           continue
         }
@@ -2052,77 +2158,45 @@ enum ClipboardTextTransform: CaseIterable {
         if allowLinksRange, ch == "[",
            let match = linkMatches[i], match.closeParen < end {
           flushPlain()
-          let labelInlines = parseRange(i + 1, match.closeBracket, allowLinksRange: false, depth: depth + 1)
-          result.append(.link(label: labelInlines, destination: match.destination))
+          let labelDelimiters = computeMatchedDelimiters(in: i + 1, to: match.closeBracket, skippingLinks: false)
+          let labelInlines = parseRange(
+            i + 1,
+            match.closeBracket,
+            allowLinksRange: false,
+            depth: depth + 1,
+            activeDelimiters: labelDelimiters
+          )
+          let destination = extractLinkDestination(chars: chars, openParen: match.closeBracket + 1, closeParen: match.closeParen)
+          result.append(.link(label: labelInlines, destination: destination))
           i = match.closeParen + 1
           continue
         }
 
-        // Strikethrough ~~...~~
-        if ch == "~", i + 1 < end, chars[i + 1] == "~" {
-          let runEnd = skipSameChar(chars, from: i, limit: end, target: "~")
-          if runEnd - i == 2,
-             canOpenDelimiter(chars, at: i, length: 2, end: end),
-             let candidates = closingCandidates[.doubleTilde],
-             let closeIdx = findClosingCandidate(
-               in: candidates,
-               chars: chars,
-               length: 2,
-               after: i + 2,
-               end: end,
-               isUnderscore: false
-             ) {
-            flushPlain()
-            let inner = parseRange(i + 2, closeIdx, allowLinksRange: allowLinksRange, depth: depth + 1)
+        // Matched emphasis / strikethrough delimiter
+        if (ch == "*" || ch == "_" || ch == "~"),
+           let match = activeDelimiters[i],
+           match.closePos + match.length <= end {
+          flushPlain()
+          let inner = parseRange(
+            i + match.length,
+            match.closePos,
+            allowLinksRange: allowLinksRange,
+            depth: depth + 1,
+            activeDelimiters: activeDelimiters
+          )
+          if match.marker == "~" {
             result.append(.strikethrough(inner))
-            i = closeIdx + 2
-            continue
-          }
-          plainBuffer.append(contentsOf: chars[i..<runEnd])
-          i = runEnd
-          continue
-        }
-
-        // Emphasis * or _
-        if ch == "*" || ch == "_" {
-          let runEnd = skipSameChar(chars, from: i, limit: end, target: ch)
-          let runLen = runEnd - i
-          if runLen <= 3 {
-            var matched = false
-            for tryLen in stride(from: runLen, through: 1, by: -1) {
-              if canOpenDelimiter(chars, at: i, length: tryLen, end: end, isUnderscore: ch == "_") {
-                let key = delimiterKey(for: ch, length: tryLen)
-                if let candidates = closingCandidates[key],
-                   let closeIdx = findClosingCandidate(
-                     in: candidates,
-                     chars: chars,
-                     length: tryLen,
-                     after: i + tryLen,
-                     end: end,
-                     isUnderscore: ch == "_"
-                   ) {
-                  flushPlain()
-                  let inner = parseRange(i + tryLen, closeIdx, allowLinksRange: allowLinksRange, depth: depth + 1)
-                  switch tryLen {
-                  case 3:
-                    result.append(.boldItalic(inner))
-                  case 2:
-                    result.append(.bold(inner))
-                  default:
-                    result.append(.italic(inner))
-                  }
-                  i = closeIdx + tryLen
-                  matched = true
-                  break
-                }
-              }
-            }
-            if matched {
-              continue
+          } else {
+            switch match.length {
+            case 3:
+              result.append(.boldItalic(inner))
+            case 2:
+              result.append(.bold(inner))
+            default:
+              result.append(.italic(inner))
             }
           }
-          plainBuffer.append(contentsOf: chars[i..<runEnd])
-          i = runEnd
+          i = match.closePos + match.length
           continue
         }
 
@@ -2134,7 +2208,7 @@ enum ClipboardTextTransform: CaseIterable {
       return result
     }
 
-    return parseRange(0, count, allowLinksRange: allowLinks, depth: 0)
+    return parseRange(0, count, allowLinksRange: allowLinks, depth: 0, activeDelimiters: outerMatchedDelimiters)
   }
 
   private nonisolated static func skipSameChar(_ chars: [Character], from start: Int, limit: Int, target: Character) -> Int {
@@ -2145,93 +2219,48 @@ enum ClipboardTextTransform: CaseIterable {
     return idx
   }
 
-  private nonisolated static func delimiterKey(for marker: Character, length: Int) -> InlineDelimiterKey {
-    switch (marker, length) {
-    case ("*", 3): return .tripleStar
-    case ("*", 2): return .doubleStar
-    case ("*", _): return .singleStar
-    case ("_", 3): return .tripleUnderscore
-    case ("_", 2): return .doubleUnderscore
-    default: return .singleUnderscore
-    }
-  }
-
   private nonisolated static func isWordCharacter(_ ch: Character) -> Bool {
     ch.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "_" }
   }
 
-  private nonisolated static func canOpenDelimiter(
+  private nonisolated static func canOpenDelimiterRun(
     _ chars: [Character],
-    at index: Int,
-    length: Int,
+    start: Int,
     end: Int,
-    isUnderscore: Bool = false
+    limit: Int,
+    isUnderscore: Bool
   ) -> Bool {
-    let afterIndex = index + length
-    guard afterIndex < end else {
+    guard end < limit else {
       return false
     }
-    let next = chars[afterIndex]
+    let next = chars[end]
     guard !next.isWhitespace && !next.isNewline else {
       return false
     }
-    if isUnderscore, index > 0, isWordCharacter(chars[index - 1]) {
+    if isUnderscore, start > 0, isWordCharacter(chars[start - 1]) {
       return false
     }
     return true
   }
 
-  private nonisolated static func canCloseDelimiter(
+  private nonisolated static func canCloseDelimiterRun(
     _ chars: [Character],
-    at index: Int,
-    length: Int,
+    start: Int,
     end: Int,
-    isUnderscore: Bool = false
+    limit: Int,
+    isUnderscore: Bool
   ) -> Bool {
-    guard index > 0 else {
+    guard start > 0 else {
       return false
     }
-    let prev = chars[index - 1]
+    let prev = chars[start - 1]
     guard !prev.isWhitespace && !prev.isNewline else {
       return false
     }
-    if isUnderscore, index + length < end, isWordCharacter(chars[index + length]) {
+    if isUnderscore, end < limit, isWordCharacter(chars[end]) {
       return false
     }
     return true
-  }
-
-  private nonisolated static func findClosingCandidate(
-    in candidates: [Int],
-    chars: [Character],
-    length: Int,
-    after contentStart: Int,
-    end: Int,
-    isUnderscore: Bool
-  ) -> Int? {
-    var low = 0
-    var high = candidates.count
-    while low < high {
-      let mid = low + (high - low) / 2
-      if candidates[mid] <= contentStart {
-        low = mid + 1
-      } else {
-        high = mid
-      }
-    }
-
-    var idx = low
-    while idx < candidates.count {
-      let candidate = candidates[idx]
-      guard candidate + length <= end else {
-        return nil
-      }
-      if canCloseDelimiter(chars, at: candidate, length: length, end: end, isUnderscore: isUnderscore) {
-        return candidate
-      }
-      idx += 1
-    }
-    return nil
   }
 
   // MARK: - Markdown to HTML
@@ -2343,47 +2372,31 @@ enum ClipboardTextTransform: CaseIterable {
       linkURL: URL? = nil,
       paragraphStyle: NSParagraphStyle? = nil
     ) {
+      func appendStyled(_ string: String, font: NSFont) {
+        var attrs: [NSAttributedString.Key: Any] = [
+          .font: font,
+          .foregroundColor: NSColor.labelColor
+        ]
+        if isStrike {
+          attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if let linkURL {
+          attrs[.link] = linkURL
+        }
+        if let paragraphStyle {
+          attrs[.paragraphStyle] = paragraphStyle
+        }
+        appendText(string, attributes: attrs)
+      }
+
       for inline in inlines {
         switch inline {
         case let .text(text):
-          var attrs: [NSAttributedString.Key: Any] = [
-            .font: currentFont,
-            .foregroundColor: NSColor.labelColor
-          ]
-          if isStrike {
-            attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-          }
-          if let linkURL {
-            attrs[.link] = linkURL
-          }
-          if let paragraphStyle {
-            attrs[.paragraphStyle] = paragraphStyle
-          }
-          appendText(text, attributes: attrs)
+          appendStyled(text, font: currentFont)
         case let .code(code):
-          var attrs: [NSAttributedString.Key: Any] = [
-            .font: codeFont,
-            .foregroundColor: NSColor.labelColor
-          ]
-          if isStrike {
-            attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-          }
-          if let linkURL {
-            attrs[.link] = linkURL
-          }
-          if let paragraphStyle {
-            attrs[.paragraphStyle] = paragraphStyle
-          }
-          appendText(code, attributes: attrs)
+          appendStyled(code, font: codeFont)
         case let .image(alt, _):
-          var attrs: [NSAttributedString.Key: Any] = [
-            .font: currentFont,
-            .foregroundColor: NSColor.labelColor
-          ]
-          if let paragraphStyle {
-            attrs[.paragraphStyle] = paragraphStyle
-          }
-          appendText(alt, attributes: attrs)
+          appendStyled(alt, font: currentFont)
         case let .link(label, destination):
           let safeURL = sanitizedURL(destination, context: .rtfLink).flatMap { URL(string: $0) }
           appendInlines(
@@ -2483,7 +2496,9 @@ enum ClipboardTextTransform: CaseIterable {
           if itemIndex > 0 {
             appendText("\n", attributes: baseAttributes)
           }
-          appendText("\(start + itemIndex). ", attributes: baseAttributes)
+          let (num, overflow) = start.addingReportingOverflow(itemIndex)
+          let displayNum = overflow ? Int.max : num
+          appendText("\(displayNum). ", attributes: baseAttributes)
           appendInlines(item, currentFont: baseFont)
         }
       case let .paragraph(inlines):
@@ -2509,6 +2524,14 @@ enum ClipboardTextTransform: CaseIterable {
     "figure", "figcaption", "dl", "dt", "dd", "sup", "sub", "mark", "small", "details", "summary"
   ]
 
+  private nonisolated static let voidOrDoctypeHTMLTags: Set<String> = [
+    "!doctype", "br", "hr", "img", "input"
+  ]
+
+  private nonisolated static let singleLetterHTMLTags: Set<String> = [
+    "a", "b", "i", "p", "s", "u"
+  ]
+
   nonisolated static func looksLikeHTML(_ text: String) -> Bool {
     let bytes = Array(text.utf8)
     let count = bytes.count
@@ -2530,37 +2553,118 @@ enum ClipboardTextTransform: CaseIterable {
         return false
       }
 
-      // Check for complete HTML comment <!-- ... -->
-      var i = 0
-      while i + 3 < count {
-        if ptr[i] == 0x3C && ptr[i + 1] == 0x21 && ptr[i + 2] == 0x2D && ptr[i + 3] == 0x2D {
-          var j = i + 4
-          while j + 2 < count {
-            if ptr[j] == 0x2D && ptr[j + 1] == 0x2D && ptr[j + 2] == 0x3E {
-              return true
-            }
-            j += 1
-          }
-          break
-        }
-        i += 1
-      }
-
       var cursor = 0
-      while cursor < count {
-        while cursor < count && ptr[cursor] != 0x3C {
-          cursor += 1
-        }
-        guard cursor < count else { break }
+      var consecutiveBackslashes = 0
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
+      var noCommentClose = false
+      var openTags = Set<String>()
 
-        var nameStart = cursor + 1
-        if nameStart < count && ptr[nameStart] == 0x2F {
-          nameStart += 1
+      while cursor < count {
+        let b = ptr[cursor]
+        if b == 0x5C { // '\'
+          consecutiveBackslashes += 1
+          cursor += 1
+          continue
         }
+        if b == 0x60 { // '`'
+          let isEscaped = (consecutiveBackslashes % 2) == 1
+          consecutiveBackslashes = 0
+          let tickStart = cursor
+          while cursor < count && ptr[cursor] == 0x60 {
+            cursor += 1
+          }
+          let tickLen = cursor - tickStart
+          if !isEscaped {
+            var scan = cursor
+            while scan < count {
+              if ptr[scan] == 0x60 {
+                let closeStart = scan
+                while scan < count && ptr[scan] == 0x60 {
+                  scan += 1
+                }
+                if scan - closeStart == tickLen {
+                  cursor = scan
+                  break
+                }
+              } else {
+                scan += 1
+              }
+            }
+          }
+          continue
+        }
+        consecutiveBackslashes = 0
+
+        guard b == 0x3C else {
+          cursor += 1
+          continue
+        }
+
+        // Check for complete HTML comment <!-- ... -->
+        if cursor + 3 < count && ptr[cursor + 1] == 0x21 && ptr[cursor + 2] == 0x2D && ptr[cursor + 3] == 0x2D {
+          if !noCommentClose {
+            var j = cursor + 4
+            while j + 2 < count {
+              if ptr[j] == 0x2D && ptr[j + 1] == 0x2D && ptr[j + 2] == 0x3E {
+                return true
+              }
+              j += 1
+            }
+            noCommentClose = true
+          }
+          cursor += 4
+          continue
+        }
+
+        let nameStart = cursor + 1
+        // Check closing tag '</tag>' against previously opened recognized non-void tags
+        // before the identifier-prefixed '<' generic check (e.g. "hi</p>" has 'i' before '<').
+        if nameStart < count && ptr[nameStart] == 0x2F {
+          let closeNameStart = nameStart + 1
+          var closeNameEnd = closeNameStart
+          while closeNameEnd < count {
+            let nb = ptr[closeNameEnd]
+            if isASCIIAlphaNum(nb) || nb == 0x21 {
+              closeNameEnd += 1
+            } else {
+              break
+            }
+          }
+          if closeNameEnd > closeNameStart && closeNameEnd < count && isHTMLTagDelimiter(ptr[closeNameEnd], allowSlash: false) {
+            let nameLen = closeNameEnd - closeNameStart
+            if nameLen <= 10 {
+              var lowerBytes = [UInt8](repeating: 0, count: nameLen)
+              for k in 0..<nameLen {
+                lowerBytes[k] = asciiLowercased(ptr[closeNameStart + k])
+              }
+              let tagName = String(decoding: lowerBytes, as: UTF8.self)
+              if openTags.contains(tagName) {
+                var j = closeNameEnd
+                while j < count && ptr[j] != 0x3E && ptr[j] != 0x3C {
+                  j += 1
+                }
+                if j < count && ptr[j] == 0x3E {
+                  return true
+                }
+                if j < count && ptr[j] == 0x3C {
+                  cursor = j
+                  continue
+                }
+                return false
+              }
+            }
+          }
+          cursor = closeNameEnd > closeNameStart ? closeNameEnd : closeNameStart
+          continue
+        }
+
+        let precededByIdentifier = cursor > 0 && (isASCIIAlphaNum(ptr[cursor - 1]) || ptr[cursor - 1] == 0x5F)
+
         var nameEnd = nameStart
         while nameEnd < count {
-          let b = ptr[nameEnd]
-          if isASCIIAlphaNum(b) || b == 0x21 {
+          let nb = ptr[nameEnd]
+          if isASCIIAlphaNum(nb) || nb == 0x21 {
             nameEnd += 1
           } else {
             break
@@ -2576,9 +2680,34 @@ enum ClipboardTextTransform: CaseIterable {
             }
             let tagName = String(decoding: lowerBytes, as: UTF8.self)
             if recognizedHTMLTags.contains(tagName) {
-              switch scanHTMLTagEnd(in: ptr, count: count, from: nameEnd) {
-              case .found:
-                return true
+              switch scanHTMLTagEnd(
+                in: ptr,
+                count: count,
+                from: nameEnd,
+                noClosingDoubleQuote: &noClosingDoubleQuote,
+                noClosingSingleQuote: &noClosingSingleQuote
+              ) {
+              case .found(let closeGT):
+                if voidOrDoctypeHTMLTags.contains(tagName) {
+                  let isSelfClosing = closeGT > nameEnd && ptr[closeGT - 1] == 0x2F
+                  if precededByIdentifier && tagName != "!doctype" && !isSelfClosing && !hasQuotedHTMLAttribute(in: ptr, from: nameEnd, to: closeGT) {
+                    let startsUppercase = ptr[nameStart] >= 0x41 && ptr[nameStart] <= 0x5A
+                    if startsUppercase {
+                      cursor = closeGT + 1
+                      continue
+                    }
+                  }
+                  return true
+                }
+                if !singleLetterHTMLTags.contains(tagName) {
+                  let isSelfClosing = closeGT > nameEnd && ptr[closeGT - 1] == 0x2F
+                  if isSelfClosing || hasQuotedHTMLAttribute(in: ptr, from: nameEnd, to: closeGT) {
+                    return true
+                  }
+                }
+                openTags.insert(tagName)
+                cursor = closeGT + 1
+                continue
               case .interrupted(let nextLT):
                 cursor = nextLT
                 continue
@@ -2597,6 +2726,34 @@ enum ClipboardTextTransform: CaseIterable {
 
       return false
     }
+  }
+
+  private nonisolated static func hasQuotedHTMLAttribute(
+    in ptr: UnsafePointer<UInt8>,
+    from start: Int,
+    to end: Int
+  ) -> Bool {
+    var i = start
+    while i < end {
+      if ptr[i] == 0x3D { // '='
+        var j = i + 1
+        while j < end && (ptr[j] == 0x20 || ptr[j] == 0x09 || ptr[j] == 0x0A || ptr[j] == 0x0D) {
+          j += 1
+        }
+        if j < end && (ptr[j] == 0x22 || ptr[j] == 0x27) {
+          let quote = ptr[j]
+          var k = j + 1
+          while k < end {
+            if ptr[k] == quote {
+              return true
+            }
+            k += 1
+          }
+        }
+      }
+      i += 1
+    }
+    return false
   }
 
   nonisolated static func convertToMarkdown(_ text: String) -> String {
@@ -2658,6 +2815,7 @@ enum ClipboardTextTransform: CaseIterable {
     static let inlineMask: HTMLTagMask = [.img, .a, .strong, .b, .em, .i, .del, .s, .strike, .span]
   }
 
+  @inline(__always)
   private nonisolated static func asciiLowercased(_ byte: UInt8) -> UInt8 {
     (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
   }
@@ -2675,16 +2833,31 @@ enum ClipboardTextTransform: CaseIterable {
       || byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C
   }
 
+  @inline(__always)
+  private nonisolated static func matchesASCIICaseInsensitive(
+    _ ptr: UnsafePointer<UInt8>,
+    _ lowerPattern: UnsafePointer<UInt8>,
+    count: Int
+  ) -> Bool {
+    var k = 0
+    while k < count {
+      if asciiLowercased(ptr[k]) != lowerPattern[k] {
+        return false
+      }
+      k += 1
+    }
+    return true
+  }
+
+  @inline(__always)
   private nonisolated static func matchesASCIICaseInsensitive(
     _ ptr: UnsafePointer<UInt8>,
     _ lowerPattern: [UInt8]
   ) -> Bool {
-    for k in 0..<lowerPattern.count {
-      if asciiLowercased(ptr[k]) != lowerPattern[k] {
-        return false
-      }
+    lowerPattern.withUnsafeBufferPointer { buf in
+      guard let base = buf.baseAddress else { return true }
+      return matchesASCIICaseInsensitive(ptr, base, count: buf.count)
     }
-    return true
   }
 
   private nonisolated enum HTMLTagScanResult {
@@ -2696,7 +2869,9 @@ enum ClipboardTextTransform: CaseIterable {
   private nonisolated static func scanHTMLTagEnd(
     in ptr: UnsafePointer<UInt8>,
     count: Int,
-    from start: Int
+    from start: Int,
+    noClosingDoubleQuote: inout Bool,
+    noClosingSingleQuote: inout Bool
   ) -> HTMLTagScanResult {
     var i = start
     var quote: UInt8 = 0
@@ -2709,13 +2884,20 @@ enum ClipboardTextTransform: CaseIterable {
         if b == 0x3C {
           return .interrupted(i)
         }
-        if b == 0x22 || b == 0x27 {
+        if b == 0x22 && !noClosingDoubleQuote {
+          quote = b
+        } else if b == 0x27 && !noClosingSingleQuote {
           quote = b
         }
       } else if b == quote {
         quote = 0
       }
       i += 1
+    }
+    if quote == 0x22 {
+      noClosingDoubleQuote = true
+    } else if quote == 0x27 {
+      noClosingSingleQuote = true
     }
     return .eof(inQuote: quote != 0)
   }
@@ -2854,6 +3036,9 @@ enum ClipboardTextTransform: CaseIterable {
       placeholders.append(value)
       return "\(sentinelPrefix)\(idx)_END"
     }
+    func resolvePlaceholders(_ text: String) -> String {
+      placeholders.isEmpty ? text : restorePlaceholders(in: text, prefix: sentinelPrefix, placeholders: placeholders)
+    }
 
     let mask = htmlTagMask(in: html)
     var result = mask.contains(.comment) ? removingHTMLComments(from: html) : html
@@ -2861,10 +3046,10 @@ enum ClipboardTextTransform: CaseIterable {
       result = removingHTMLElements(named: "head", in: result)
     }
     if mask.contains(.style) {
-      result = removingHTMLElements(named: "style", in: result)
+      result = removingHTMLElements(named: "style", in: result, rawText: true)
     }
     if mask.contains(.script) {
-      result = removingHTMLElements(named: "script", in: result)
+      result = removingHTMLElements(named: "script", in: result, rawText: true)
     }
 
     // Extract <pre> blocks (including <pre><code>...</code></pre>)
@@ -2887,29 +3072,48 @@ enum ClipboardTextTransform: CaseIterable {
     // Convert tables before block/paragraph tags
     if mask.contains(.table) {
       result = replacingHTMLElements(named: "table", in: result) { _, inner in
-        let tableMD = convertHTMLTable(inner)
-        return tableMD.isEmpty ? "" : "\n\n\(tableMD)\n\n"
+        let tableMD = convertHTMLTable(inner, makePlaceholder: makePlaceholder, resolvePlaceholders: resolvePlaceholders)
+        return tableMD.isEmpty ? "" : "\n\n\(makePlaceholder(tableMD))\n\n"
       }
     }
 
     // Convert lists
     if mask.contains(.ul) {
       result = replacingHTMLElements(named: "ul", in: result) { _, inner in
-        let itemsMD = convertHTMLListItems(inner, ordered: false)
+        let itemsMD = convertHTMLListItems(inner, ordered: false, makePlaceholder: makePlaceholder)
         return itemsMD.isEmpty ? "" : "\n\n\(itemsMD)\n\n"
       }
     }
     if mask.contains(.ol) {
       result = replacingHTMLElements(named: "ol", in: result) { _, inner in
-        let itemsMD = convertHTMLListItems(inner, ordered: true)
+        let itemsMD = convertHTMLListItems(inner, ordered: true, makePlaceholder: makePlaceholder)
         return itemsMD.isEmpty ? "" : "\n\n\(itemsMD)\n\n"
+      }
+    }
+
+    // Convert headings h1..h6 before blockquotes so headings inside blockquotes are preserved
+    let headingSpecs: [(HTMLTagMask, String, String)] = [
+      (.h1, "h1", "#"),
+      (.h2, "h2", "##"),
+      (.h3, "h3", "###"),
+      (.h4, "h4", "####"),
+      (.h5, "h5", "#####"),
+      (.h6, "h6", "######"),
+    ]
+    for (headingMask, tagName, hashes) in headingSpecs where mask.contains(headingMask) {
+      result = replacingHTMLElements(named: tagName, in: result) { _, inner in
+        var text = convertInlineHTMLElements(inner, makePlaceholder: makePlaceholder)
+        text = flatteningBlockAndBreakTags(in: text)
+        text = collapsingWhitespace(in: strippingHTMLTagsLinearly(text))
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "" : "\n\n\(hashes) \(text)\n\n"
       }
     }
 
     // Convert blockquotes
     if mask.contains(.blockquote) {
       result = replacingHTMLElements(named: "blockquote", in: result) { _, inner in
-        var body = convertInlineHTMLElements(inner)
+        var body = convertInlineHTMLElements(inner, makePlaceholder: makePlaceholder)
         body = replacingVoidTag(named: "br", in: body, with: "\n")
         body = replacingClosingTag(named: "p", in: body, with: "\n\n")
         body = replacingClosingTag(named: "div", in: body, with: "\n\n")
@@ -2935,24 +3139,6 @@ enum ClipboardTextTransform: CaseIterable {
       }
     }
 
-    // Convert headings h1..h6
-    let headingSpecs: [(HTMLTagMask, String, String)] = [
-      (.h1, "h1", "#"),
-      (.h2, "h2", "##"),
-      (.h3, "h3", "###"),
-      (.h4, "h4", "####"),
-      (.h5, "h5", "#####"),
-      (.h6, "h6", "######"),
-    ]
-    for (headingMask, tagName, hashes) in headingSpecs where mask.contains(headingMask) {
-      result = replacingHTMLElements(named: tagName, in: result) { _, inner in
-        let inlineConverted = convertInlineHTMLElements(inner)
-        let text = strippingHTMLTagsLinearly(inlineConverted)
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? "" : "\n\n\(hashes) \(text)\n\n"
-      }
-    }
-
     // Convert <hr>
     if mask.contains(.hr) {
       result = replacingVoidTag(named: "hr", in: result, with: "\n\n---\n\n")
@@ -2960,7 +3146,7 @@ enum ClipboardTextTransform: CaseIterable {
 
     // Convert inline elements
     if !mask.isDisjoint(with: .inlineMask) {
-      result = convertInlineHTMLElements(result)
+      result = convertInlineHTMLElements(result, makePlaceholder: makePlaceholder)
     }
 
     // Line breaks and block endings
@@ -2994,14 +3180,68 @@ enum ClipboardTextTransform: CaseIterable {
     return result
   }
 
+  private nonisolated static func escapingMarkdownBrackets(_ text: String) -> String {
+    guard text.contains("[") || text.contains("]") || text.hasSuffix("\\") else {
+      return text
+    }
+    var escaped = ""
+    escaped.reserveCapacity(text.count + 4)
+    var pendingBackslashes = 0
+    for ch in text {
+      if ch == "\\" {
+        pendingBackslashes += 1
+      } else if ch == "[" || ch == "]" {
+        if pendingBackslashes > 0 {
+          escaped.append(String(repeating: "\\", count: pendingBackslashes * 2))
+          pendingBackslashes = 0
+        }
+        escaped.append("\\")
+        escaped.append(ch)
+      } else {
+        if pendingBackslashes > 0 {
+          escaped.append(String(repeating: "\\", count: pendingBackslashes))
+          pendingBackslashes = 0
+        }
+        escaped.append(ch)
+      }
+    }
+    if pendingBackslashes > 0 {
+      escaped.append(String(repeating: "\\", count: pendingBackslashes * 2))
+    }
+    return escaped
+  }
+
   private nonisolated static func convertInlineHTMLElements(
     _ html: String,
-    depth: Int = 0,
-    maskHint: HTMLTagMask? = nil
+    makePlaceholder: (String) -> String
   ) -> String {
-    guard depth < 16 else {
+    var unusedBudget = 32
+    return convertInlineHTMLElements(
+      html,
+      depth: 0,
+      remainingInSubtree: &unusedBudget,
+      maskHint: nil,
+      makePlaceholder: makePlaceholder
+    )
+  }
+
+  private nonisolated static func convertInlineHTMLElements(
+    _ html: String,
+    depth: Int,
+    remainingInSubtree: inout Int,
+    maskHint: HTMLTagMask?,
+    makePlaceholder: (String) -> String
+  ) -> String {
+    guard html.utf8.contains(0x3C), depth < 16 else {
       return html
     }
+    if depth > 0 {
+      guard remainingInSubtree > 0 else {
+        return html
+      }
+      remainingInSubtree -= 1
+    }
+
     let mask: HTMLTagMask
     if let maskHint, maskHint.rawValue.nonzeroBitCount <= 1 {
       mask = maskHint
@@ -3018,19 +3258,46 @@ enum ClipboardTextTransform: CaseIterable {
       result = replacingVoidTagWithAttributes(named: "img", in: result) { attrs in
         let rawSrc = htmlAttribute("src", in: attrs) ?? ""
         let rawAlt = htmlAttribute("alt", in: attrs) ?? ""
+        let decodedAlt = decodeHTMLText(rawAlt)
+          .replacingOccurrences(of: "\r\n", with: " ")
+          .replacingOccurrences(of: "\n", with: " ")
+          .replacingOccurrences(of: "\r", with: " ")
+        let escapedAlt = escapingMarkdownBrackets(decodedAlt)
         if let safeSrc = sanitizedURL(rawSrc, context: .markdownImage, decodeEntities: true) {
-          return "![\(rawAlt)](\(safeSrc))"
+          return makePlaceholder("![\(escapedAlt)](\(safeSrc))")
         }
-        return rawAlt
+        return makePlaceholder(escapedAlt)
       }
     }
 
     if inlineMask.contains(.a) {
       result = replacingHTMLElements(named: "a", in: result) { attrs, inner in
-        let innerConverted = convertInlineHTMLElements(inner, depth: depth + 1, maskHint: inlineMask)
+        let innerConverted: String
+        if !inner.utf8.contains(0x3C) {
+          innerConverted = inner
+        } else if depth == 0 {
+          var childBudget = 32
+          innerConverted = convertInlineHTMLElements(
+            inner,
+            depth: 1,
+            remainingInSubtree: &childBudget,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        } else {
+          innerConverted = convertInlineHTMLElements(
+            inner,
+            depth: depth + 1,
+            remainingInSubtree: &remainingInSubtree,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        }
         let rawHref = htmlAttribute("href", in: attrs) ?? ""
         if let safeHref = sanitizedURL(rawHref, context: .markdownLink, decodeEntities: true) {
-          return "[\(innerConverted)](\(safeHref))"
+          let labelText = decodeHTMLText(strippingHTMLTagsLinearly(innerConverted))
+          let escapedLabel = escapingMarkdownBrackets(labelText)
+          return makePlaceholder("[\(escapedLabel)](\(safeHref))")
         }
         return innerConverted
       }
@@ -3038,40 +3305,143 @@ enum ClipboardTextTransform: CaseIterable {
 
     for (tagMask, tag) in [(HTMLTagMask.strong, "strong"), (.b, "b")] where inlineMask.contains(tagMask) {
       result = replacingHTMLElements(named: tag, in: result) { _, inner in
-        "**\(convertInlineHTMLElements(inner, depth: depth + 1, maskHint: inlineMask))**"
+        let converted: String
+        if !inner.utf8.contains(0x3C) {
+          converted = inner
+        } else if depth == 0 {
+          var childBudget = 32
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: 1,
+            remainingInSubtree: &childBudget,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        } else {
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: depth + 1,
+            remainingInSubtree: &remainingInSubtree,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        }
+        return wrapInlineMarkdown(converted, marker: "**")
       }
     }
     for (tagMask, tag) in [(HTMLTagMask.em, "em"), (.i, "i")] where inlineMask.contains(tagMask) {
       result = replacingHTMLElements(named: tag, in: result) { _, inner in
-        "*\(convertInlineHTMLElements(inner, depth: depth + 1, maskHint: inlineMask))*"
+        let converted: String
+        if !inner.utf8.contains(0x3C) {
+          converted = inner
+        } else if depth == 0 {
+          var childBudget = 32
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: 1,
+            remainingInSubtree: &childBudget,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        } else {
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: depth + 1,
+            remainingInSubtree: &remainingInSubtree,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        }
+        return wrapInlineMarkdown(converted, marker: "*")
       }
     }
     for (tagMask, tag) in [(HTMLTagMask.del, "del"), (.s, "s"), (.strike, "strike")] where inlineMask.contains(tagMask) {
       result = replacingHTMLElements(named: tag, in: result) { _, inner in
-        "~~\(convertInlineHTMLElements(inner, depth: depth + 1, maskHint: inlineMask))~~"
+        let converted: String
+        if !inner.utf8.contains(0x3C) {
+          converted = inner
+        } else if depth == 0 {
+          var childBudget = 32
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: 1,
+            remainingInSubtree: &childBudget,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        } else {
+          converted = convertInlineHTMLElements(
+            inner,
+            depth: depth + 1,
+            remainingInSubtree: &remainingInSubtree,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        }
+        return wrapInlineMarkdown(converted, marker: "~~")
       }
     }
 
     if inlineMask.contains(.span) {
       result = replacingHTMLElements(named: "span", in: result) { attrs, inner in
-        var content = convertInlineHTMLElements(inner, depth: depth + 1, maskHint: inlineMask)
+        var content: String
+        if !inner.utf8.contains(0x3C) {
+          content = inner
+        } else if depth == 0 {
+          var childBudget = 32
+          content = convertInlineHTMLElements(
+            inner,
+            depth: 1,
+            remainingInSubtree: &childBudget,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        } else {
+          content = convertInlineHTMLElements(
+            inner,
+            depth: depth + 1,
+            remainingInSubtree: &remainingInSubtree,
+            maskHint: inlineMask,
+            makePlaceholder: makePlaceholder
+          )
+        }
         guard let style = htmlAttribute("style", in: attrs)?.lowercased() else {
           return content
         }
         if isStrikeStyle(style) {
-          content = "~~\(content)~~"
+          content = wrapInlineMarkdown(content, marker: "~~")
         }
         if isItalicStyle(style) {
-          content = "*\(content)*"
+          content = wrapInlineMarkdown(content, marker: "*")
         }
         if isBoldStyle(style) {
-          content = "**\(content)**"
+          content = wrapInlineMarkdown(content, marker: "**")
         }
         return content
       }
     }
 
     return result
+  }
+
+  private nonisolated static func wrapInlineMarkdown(_ content: String, marker: String) -> String {
+    guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return ""
+    }
+    let leadingWS = String(content.prefix(while: { $0.isWhitespace }))
+    let afterLeading = content.dropFirst(leadingWS.count)
+    let trailingWS = String(afterLeading.reversed().prefix(while: { $0.isWhitespace }).reversed())
+    let core = String(afterLeading.dropLast(trailingWS.count))
+    guard !core.isEmpty else {
+      return ""
+    }
+    if core.hasPrefix(marker) && core.hasSuffix(marker) && core.count >= marker.count * 2 {
+      let middle = core.dropFirst(marker.count).dropLast(marker.count)
+      if !middle.contains(marker) {
+        return "\(leadingWS)\(core)\(trailingWS)"
+      }
+    }
+    return "\(leadingWS)\(marker)\(core)\(marker)\(trailingWS)"
   }
 
   private nonisolated static func isBoldStyle(_ style: String) -> Bool {
@@ -3111,18 +3481,18 @@ enum ClipboardTextTransform: CaseIterable {
     return false
   }
 
-  private nonisolated static func convertHTMLTable(_ tableHTML: String) -> String {
+  private nonisolated static func convertHTMLTable(
+    _ tableHTML: String,
+    makePlaceholder: (String) -> String,
+    resolvePlaceholders: (String) -> String
+  ) -> String {
     var rows: [[String]] = []
     _ = replacingHTMLElements(named: "tr", in: tableHTML) { _, trInner in
-      var cells: [String] = []
-      var remaining = replacingHTMLElements(named: "th", in: trInner) { _, cellInner in
-        cells.append(flattenTableCell(cellInner))
-        return ""
-      }
-      remaining = replacingHTMLElements(named: "td", in: remaining) { _, cellInner in
-        cells.append(flattenTableCell(cellInner))
-        return ""
-      }
+      let cells = extractTableCells(
+        from: trInner,
+        makePlaceholder: makePlaceholder,
+        resolvePlaceholders: resolvePlaceholders
+      )
       if !cells.isEmpty {
         rows.append(cells)
       }
@@ -3131,16 +3501,134 @@ enum ClipboardTextTransform: CaseIterable {
     return formatMarkdownTable(rows: rows)
   }
 
-  private nonisolated static func flattenTableCell(_ html: String) -> String {
-    var cell = convertInlineHTMLElements(html)
-    cell = replacingVoidTag(named: "br", in: cell, with: " ")
-    cell = replacingClosingTag(named: "p", in: cell, with: " ")
-    cell = replacingClosingTag(named: "div", in: cell, with: " ")
-    cell = strippingHTMLTagsLinearly(cell)
+  private nonisolated static func extractTableCells(
+    from trInner: String,
+    makePlaceholder: (String) -> String,
+    resolvePlaceholders: (String) -> String
+  ) -> [String] {
+    let bytes = Array(trInner.utf8)
+    let count = bytes.count
+    guard count >= 4 else {
+      return []
+    }
+    let thBytes: [UInt8] = [0x74, 0x68] // "th"
+    let tdBytes: [UInt8] = [0x74, 0x64] // "td"
+
+    return bytes.withUnsafeBufferPointer { buf in
+      guard let ptr = buf.baseAddress else { return [] }
+      var cells: [String] = []
+      var searchFrom = 0
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
+      var noCloseTD = false
+      var noCloseTH = false
+
+      while searchFrom + 3 <= count {
+        guard let match = memchr(ptr + searchFrom, 0x3C, count - searchFrom) else { break }
+        searchFrom = UnsafeRawPointer(match).assumingMemoryBound(to: UInt8.self) - ptr
+        let nameStart = searchFrom + 1
+        let nameEnd = nameStart + 2
+        guard nameEnd <= count else { break }
+
+        let b0 = asciiLowercased(ptr[nameStart])
+        let b1 = asciiLowercased(ptr[nameStart + 1])
+        let isTH: Bool
+        let tagBytes: [UInt8]
+        if b0 == 0x74 && b1 == 0x68 { // "th"
+          if noCloseTH {
+            if noCloseTD { break }
+            searchFrom = nameEnd
+            continue
+          }
+          isTH = true
+          tagBytes = thBytes
+        } else if b0 == 0x74 && b1 == 0x64 { // "td"
+          if noCloseTD {
+            if noCloseTH { break }
+            searchFrom = nameEnd
+            continue
+          }
+          isTH = false
+          tagBytes = tdBytes
+        } else {
+          searchFrom += 1
+          continue
+        }
+
+        if nameEnd < count && !isHTMLTagDelimiter(ptr[nameEnd], allowSlash: true) {
+          searchFrom = nameEnd
+          continue
+        }
+
+        let openEnd: Int
+        if nameEnd < count && ptr[nameEnd] == 0x3E {
+          openEnd = nameEnd
+        } else {
+          switch scanHTMLTagEnd(
+            in: ptr,
+            count: count,
+            from: nameEnd,
+            noClosingDoubleQuote: &noClosingDoubleQuote,
+            noClosingSingleQuote: &noClosingSingleQuote
+          ) {
+          case .found(let gt):
+            openEnd = gt
+          case .interrupted(let nextLT):
+            searchFrom = nextLT
+            continue
+          case .eof(inQuote: false):
+            searchFrom = count
+            continue
+          case .eof(inQuote: true):
+            searchFrom = nameEnd
+            continue
+          }
+        }
+
+        guard let close = findMatchingCloseTag(
+          nameBytes: tagBytes,
+          in: ptr,
+          count: count,
+          startingAt: openEnd + 1
+        ) else {
+          if isTH { noCloseTH = true } else { noCloseTD = true }
+          if noCloseTH && noCloseTD { break }
+          searchFrom = openEnd + 1
+          continue
+        }
+
+        let inner = String(decoding: UnsafeBufferPointer(start: ptr + openEnd + 1, count: close.lowerBound - (openEnd + 1)), as: UTF8.self)
+        cells.append(flattenTableCell(inner, makePlaceholder: makePlaceholder, resolvePlaceholders: resolvePlaceholders))
+        searchFrom = close.upperBound
+      }
+
+      return cells
+    }
+  }
+
+  private nonisolated static func flatteningBlockAndBreakTags(in html: String) -> String {
+    var result = replacingVoidTag(named: "br", in: html, with: " ")
+    result = replacingClosingTag(named: "p", in: result, with: " ")
+    return replacingClosingTag(named: "div", in: result, with: " ")
+  }
+
+  private nonisolated static func flattenTableCell(
+    _ html: String,
+    makePlaceholder: (String) -> String,
+    resolvePlaceholders: (String) -> String
+  ) -> String {
+    var cell = convertInlineHTMLElements(html, makePlaceholder: makePlaceholder)
+    cell = flatteningBlockAndBreakTags(in: cell)
+    cell = decodeHTMLText(strippingHTMLTagsLinearly(cell))
+    cell = resolvePlaceholders(cell)
     return collapsingWhitespace(in: cell).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private nonisolated static func convertHTMLListItems(_ listHTML: String, ordered: Bool) -> String {
+  private nonisolated static func convertHTMLListItems(
+    _ listHTML: String,
+    ordered: Bool,
+    makePlaceholder: (String) -> String
+  ) -> String {
     var items: [String] = []
     var itemNumber = 1
     _ = replacingHTMLElements(named: "li", in: listHTML) { _, inner in
@@ -3152,9 +3640,9 @@ enum ClipboardTextTransform: CaseIterable {
         }
         return ""
       }
-      itemHTML = convertInlineHTMLElements(itemHTML)
-      itemHTML = replacingVoidTag(named: "br", in: itemHTML, with: " ")
-      let text = strippingHTMLTagsLinearly(itemHTML)
+      itemHTML = convertInlineHTMLElements(itemHTML, makePlaceholder: makePlaceholder)
+      itemHTML = flatteningBlockAndBreakTags(in: itemHTML)
+      let text = collapsingWhitespace(in: strippingHTMLTagsLinearly(itemHTML))
         .trimmingCharacters(in: .whitespacesAndNewlines)
       if ordered {
         items.append("\(itemNumber). \(checkboxPrefix)\(text)")
@@ -3213,13 +3701,14 @@ enum ClipboardTextTransform: CaseIterable {
     }
   }
 
-  private nonisolated static func removingHTMLElements(named name: String, in html: String) -> String {
-    replacingHTMLElements(named: name, in: html) { _, _ in "" }
+  private nonisolated static func removingHTMLElements(named name: String, in html: String, rawText: Bool = false) -> String {
+    replacingHTMLElements(named: name, in: html, rawText: rawText) { _, _ in "" }
   }
 
   private nonisolated static func replacingHTMLElements(
     named name: String,
     in html: String,
+    rawText: Bool = false,
     with replacement: (_ attributes: String, _ innerHTML: String) -> String
   ) -> String {
     let nameBytes = Array(name.lowercased().utf8)
@@ -3229,13 +3718,14 @@ enum ClipboardTextTransform: CaseIterable {
     guard count >= nameCount + 2, nameCount > 0 else {
       return html
     }
-    let firstLower = nameBytes[0]
 
     return bytes.withUnsafeBufferPointer { buf in
       guard let ptr = buf.baseAddress else { return html }
       var output: [UInt8] = []
       var copiedUpTo = 0
       var searchFrom = 0
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
 
       while searchFrom + 1 + nameCount <= count {
         guard let match = memchr(ptr + searchFrom, 0x3C, count - searchFrom) else { break }
@@ -3243,22 +3733,7 @@ enum ClipboardTextTransform: CaseIterable {
         let nameStart = searchFrom + 1
         let nameEnd = nameStart + nameCount
         guard nameEnd <= count else { break }
-        guard (ptr[nameStart] | 0x20) == firstLower else {
-          searchFrom += 1
-          continue
-        }
-        var matched = true
-        var k = 1
-        while k < nameCount {
-          let b = ptr[nameStart + k]
-          let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
-          if lower != nameBytes[k] {
-            matched = false
-            break
-          }
-          k += 1
-        }
-        guard matched else {
+        guard matchesASCIICaseInsensitive(ptr + nameStart, nameBytes) else {
           searchFrom += 1
           continue
         }
@@ -3274,7 +3749,13 @@ enum ClipboardTextTransform: CaseIterable {
         if nameEnd < count && ptr[nameEnd] == 0x3E {
           openEnd = nameEnd
         } else {
-          switch scanHTMLTagEnd(in: ptr, count: count, from: nameEnd) {
+          switch scanHTMLTagEnd(
+            in: ptr,
+            count: count,
+            from: nameEnd,
+            noClosingDoubleQuote: &noClosingDoubleQuote,
+            noClosingSingleQuote: &noClosingSingleQuote
+          ) {
           case .found(let gt):
             openEnd = gt
           case .interrupted(let nextLT):
@@ -3289,11 +3770,28 @@ enum ClipboardTextTransform: CaseIterable {
           }
         }
 
+        let isSelfClosing = isSelfClosingHTMLTag(ptr: ptr, nameEnd: nameEnd, openEnd: openEnd)
+        if isSelfClosing {
+          let attrEnd = openEnd - 1
+          let attributes = attrEnd <= nameEnd
+            ? ""
+            : String(decoding: UnsafeBufferPointer(start: ptr + nameEnd, count: attrEnd - nameEnd), as: UTF8.self)
+          if output.isEmpty {
+            output.reserveCapacity(count)
+          }
+          output.append(contentsOf: bytes[copiedUpTo..<searchFrom])
+          output.append(contentsOf: replacement(attributes, "").utf8)
+          copiedUpTo = openEnd + 1
+          searchFrom = openEnd + 1
+          continue
+        }
+
         guard let close = findMatchingCloseTag(
           nameBytes: nameBytes,
           in: ptr,
           count: count,
-          startingAt: openEnd + 1
+          startingAt: openEnd + 1,
+          rawText: rawText
         ) else {
           break
         }
@@ -3323,36 +3821,28 @@ enum ClipboardTextTransform: CaseIterable {
     nameBytes: [UInt8],
     in ptr: UnsafePointer<UInt8>,
     count: Int,
-    startingAt start: Int
+    startingAt start: Int,
+    rawText: Bool = false
   ) -> Range<Int>? {
-    var depth = 1
-    var i = start
     let nameCount = nameBytes.count
     guard nameCount > 0 else { return nil }
-    let firstLower = nameBytes[0]
+    return nameBytes.withUnsafeBufferPointer { nameBuf in
+      guard let namePtr = nameBuf.baseAddress else { return nil }
+      var depth = 1
+      var i = start
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
 
-    while i < count {
-      guard let match = memchr(ptr + i, 0x3C, count - i) else { break }
-      let tagStart = UnsafeRawPointer(match).assumingMemoryBound(to: UInt8.self) - ptr
-      i = tagStart + 1
-      guard i < count else { break }
+      while i < count {
+        guard let match = memchr(ptr + i, 0x3C, count - i) else { break }
+        let tagStart = UnsafeRawPointer(match).assumingMemoryBound(to: UInt8.self) - ptr
+        i = tagStart + 1
+        guard i < count else { break }
 
-      if ptr[i] == 0x2F { // '</'
-        let nameStart = i + 1
-        let nameEnd = nameStart + nameCount
-        if nameEnd <= count && (ptr[nameStart] | 0x20) == firstLower {
-          var matched = true
-          var k = 1
-          while k < nameCount {
-            let b = ptr[nameStart + k]
-            let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
-            if lower != nameBytes[k] {
-              matched = false
-              break
-            }
-            k += 1
-          }
-          if matched {
+        if ptr[i] == 0x2F { // '</'
+          let nameStart = i + 1
+          let nameEnd = nameStart + nameCount
+          if nameEnd <= count && matchesASCIICaseInsensitive(ptr + nameStart, namePtr, count: nameCount) {
             if nameEnd < count && ptr[nameEnd] == 0x3E {
               depth -= 1
               if depth == 0 {
@@ -3377,32 +3867,28 @@ enum ClipboardTextTransform: CaseIterable {
               continue
             }
           }
-        }
-      } else {
-        let nameStart = i
-        let nameEnd = nameStart + nameCount
-        if nameEnd <= count && (ptr[nameStart] | 0x20) == firstLower {
-          var matched = true
-          var k = 1
-          while k < nameCount {
-            let b = ptr[nameStart + k]
-            let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
-            if lower != nameBytes[k] {
-              matched = false
-              break
-            }
-            k += 1
-          }
-          if matched {
+        } else if !rawText {
+          let nameStart = i
+          let nameEnd = nameStart + nameCount
+          if nameEnd <= count && matchesASCIICaseInsensitive(ptr + nameStart, namePtr, count: nameCount) {
             if nameEnd < count && ptr[nameEnd] == 0x3E {
               depth += 1
               i = nameEnd + 1
               continue
             }
             if nameEnd == count || isHTMLTagDelimiter(ptr[nameEnd], allowSlash: true) {
-              switch scanHTMLTagEnd(in: ptr, count: count, from: nameEnd) {
+              switch scanHTMLTagEnd(
+                in: ptr,
+                count: count,
+                from: nameEnd,
+                noClosingDoubleQuote: &noClosingDoubleQuote,
+                noClosingSingleQuote: &noClosingSingleQuote
+              ) {
               case .found(let closeGT):
-                depth += 1
+                let isSelfClosing = isSelfClosingHTMLTag(ptr: ptr, nameEnd: nameEnd, openEnd: closeGT)
+                if !isSelfClosing {
+                  depth += 1
+                }
                 i = closeGT + 1
                 continue
               case .interrupted(let nextLT):
@@ -3416,26 +3902,32 @@ enum ClipboardTextTransform: CaseIterable {
               }
             }
           }
-        }
-        let b = ptr[i]
-        if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
-          switch scanHTMLTagEnd(in: ptr, count: count, from: i + 1) {
-          case .found(let closeGT):
-            i = closeGT + 1
-            continue
-          case .interrupted(let nextLT):
-            i = nextLT
-            continue
-          case .eof(inQuote: false):
-            return nil
-          case .eof(inQuote: true):
-            break
+          let b = ptr[i]
+          if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
+            switch scanHTMLTagEnd(
+              in: ptr,
+              count: count,
+              from: i + 1,
+              noClosingDoubleQuote: &noClosingDoubleQuote,
+              noClosingSingleQuote: &noClosingSingleQuote
+            ) {
+            case .found(let closeGT):
+              i = closeGT + 1
+              continue
+            case .interrupted(let nextLT):
+              i = nextLT
+              continue
+            case .eof(inQuote: false):
+              return nil
+            case .eof(inQuote: true):
+              break
+            }
           }
         }
       }
-    }
 
-    return nil
+      return nil
+    }
   }
 
   private nonisolated static func replacingVoidTag(named name: String, in html: String, with replacement: String) -> String {
@@ -3460,6 +3952,8 @@ enum ClipboardTextTransform: CaseIterable {
       var output: [UInt8] = []
       var copiedUpTo = 0
       var searchFrom = 0
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
 
       while searchFrom + 1 + nameCount <= count {
         guard ptr[searchFrom] == 0x3C else {
@@ -3477,7 +3971,13 @@ enum ClipboardTextTransform: CaseIterable {
           continue
         }
 
-        switch scanHTMLTagEnd(in: ptr, count: count, from: nameEnd) {
+        switch scanHTMLTagEnd(
+          in: ptr,
+          count: count,
+          from: nameEnd,
+          noClosingDoubleQuote: &noClosingDoubleQuote,
+          noClosingSingleQuote: &noClosingSingleQuote
+        ) {
         case .found(let closeGT):
           let inside = String(decoding: UnsafeBufferPointer(start: ptr + nameEnd, count: closeGT - nameEnd), as: UTF8.self)
           if output.isEmpty {
@@ -3571,46 +4071,38 @@ enum ClipboardTextTransform: CaseIterable {
       var output: [UInt8] = []
       var copiedUpTo = 0
       var searchFrom = 0
+      var noClosingDoubleQuote = false
+      var noClosingSingleQuote = false
 
       while searchFrom < count {
         guard let match = memchr(ptr + searchFrom, 0x3C, count - searchFrom) else { break }
         searchFrom = UnsafeRawPointer(match).assumingMemoryBound(to: UInt8.self) - ptr
-        var i = searchFrom + 1
-        var quote: UInt8 = 0
-        var closeGT = -1
-        var interruptedLT = -1
-        while i < count {
-          let b = ptr[i]
-          if quote == 0 {
-            if b == 0x3E {
-              closeGT = i
-              break
-            }
-            if b == 0x3C {
-              interruptedLT = i
-              break
-            }
-            if b == 0x22 || b == 0x27 {
-              quote = b
-            }
-          } else if b == quote {
-            quote = 0
-          }
-          i += 1
+        guard searchFrom + 1 < count else { break }
+        let nextByte = ptr[searchFrom + 1]
+        guard isASCIIAlpha(nextByte) || nextByte == 0x2F || nextByte == 0x21 || nextByte == 0x3F else {
+          searchFrom += 1
+          continue
         }
 
-        if closeGT >= 0 {
+        switch scanHTMLTagEnd(
+          in: ptr,
+          count: count,
+          from: searchFrom + 1,
+          noClosingDoubleQuote: &noClosingDoubleQuote,
+          noClosingSingleQuote: &noClosingSingleQuote
+        ) {
+        case .found(let closeGT):
           if output.isEmpty {
             output.reserveCapacity(count)
           }
           output.append(contentsOf: bytes[copiedUpTo..<searchFrom])
           copiedUpTo = closeGT + 1
           searchFrom = closeGT + 1
-        } else if interruptedLT >= 0 {
-          searchFrom = interruptedLT
-        } else if quote == 0 {
-          break
-        } else {
+        case .interrupted(let nextLT):
+          searchFrom = nextLT
+        case .eof(inQuote: false):
+          searchFrom = count
+        case .eof(inQuote: true):
           searchFrom += 1
         }
       }
@@ -3623,64 +4115,114 @@ enum ClipboardTextTransform: CaseIterable {
     }
   }
 
-  private nonisolated static func htmlAttribute(_ name: String, in attributes: String) -> String? {
-    var searchFrom = attributes.startIndex
-    while let nameRange = attributes.range(of: name, options: .caseInsensitive, range: searchFrom..<attributes.endIndex) {
-      if nameRange.lowerBound > attributes.startIndex {
-        let before = attributes[attributes.index(before: nameRange.lowerBound)]
-        if before.isLetter || before.isNumber || before == "-" || before == "_" {
-          searchFrom = nameRange.upperBound
-          continue
+  private nonisolated static func findHTMLAttribute(
+    _ name: String,
+    in attributes: String
+  ) -> (found: Bool, value: String?) {
+    let target = name.lowercased()
+    var cursor = attributes.startIndex
+
+    while cursor < attributes.endIndex {
+      while cursor < attributes.endIndex,
+            attributes[cursor].isWhitespace || attributes[cursor] == "/" {
+        cursor = attributes.index(after: cursor)
+      }
+      guard cursor < attributes.endIndex, attributes[cursor] != ">" else {
+        break
+      }
+
+      let nameStart = cursor
+      while cursor < attributes.endIndex,
+            !attributes[cursor].isWhitespace,
+            attributes[cursor] != "=",
+            attributes[cursor] != "/",
+            attributes[cursor] != ">" {
+        cursor = attributes.index(after: cursor)
+      }
+      let attrName = attributes[nameStart..<cursor].lowercased()
+
+      while cursor < attributes.endIndex, attributes[cursor].isWhitespace {
+        cursor = attributes.index(after: cursor)
+      }
+
+      var attrValue: String?
+      if cursor < attributes.endIndex, attributes[cursor] == "=" {
+        cursor = attributes.index(after: cursor)
+        while cursor < attributes.endIndex, attributes[cursor].isWhitespace {
+          cursor = attributes.index(after: cursor)
+        }
+        if cursor < attributes.endIndex {
+          let quote = attributes[cursor]
+          if quote == "\"" || quote == "'" {
+            let valueStart = attributes.index(after: cursor)
+            if let valueEnd = attributes[valueStart...].firstIndex(of: quote) {
+              attrValue = String(attributes[valueStart..<valueEnd])
+              cursor = attributes.index(after: valueEnd)
+            } else {
+              attrValue = String(attributes[valueStart...])
+              cursor = attributes.endIndex
+            }
+          } else {
+            let valueStart = cursor
+            while cursor < attributes.endIndex,
+                  !attributes[cursor].isWhitespace,
+                  attributes[cursor] != ">" {
+              cursor = attributes.index(after: cursor)
+            }
+            attrValue = String(attributes[valueStart..<cursor])
+          }
+        } else {
+          attrValue = ""
         }
       }
-      var cursor = nameRange.upperBound
-      while cursor < attributes.endIndex, attributes[cursor].isWhitespace {
-        cursor = attributes.index(after: cursor)
-      }
-      guard cursor < attributes.endIndex, attributes[cursor] == "=" else {
-        searchFrom = nameRange.upperBound
-        continue
-      }
-      cursor = attributes.index(after: cursor)
-      while cursor < attributes.endIndex, attributes[cursor].isWhitespace {
-        cursor = attributes.index(after: cursor)
-      }
-      guard cursor < attributes.endIndex else {
-        return ""
-      }
-      let quote = attributes[cursor]
-      if quote == "\"" || quote == "'" {
-        let valueStart = attributes.index(after: cursor)
-        let valueEnd = attributes[valueStart...].firstIndex(of: quote) ?? attributes.endIndex
-        return String(attributes[valueStart..<valueEnd])
-      } else {
-        let valueEnd = attributes[cursor...].firstIndex(where: { $0.isWhitespace || $0 == ">" }) ?? attributes.endIndex
-        return String(attributes[cursor..<valueEnd])
+
+      if !attrName.isEmpty, attrName == target {
+        return (true, attrValue)
       }
     }
-    return nil
+
+    return (false, nil)
+  }
+
+  private nonisolated static func htmlAttribute(_ name: String, in attributes: String) -> String? {
+    findHTMLAttribute(name, in: attributes).value
   }
 
   private nonisolated static func hasHTMLAttribute(_ name: String, in attributes: String) -> Bool {
-    var searchFrom = attributes.startIndex
-    while let nameRange = attributes.range(of: name, options: .caseInsensitive, range: searchFrom..<attributes.endIndex) {
-      let validBefore = nameRange.lowerBound == attributes.startIndex || {
-        let ch = attributes[attributes.index(before: nameRange.lowerBound)]
-        return ch.isWhitespace || ch == "/"
-      }()
-      let validAfter = nameRange.upperBound == attributes.endIndex || {
-        let ch = attributes[nameRange.upperBound]
-        return ch.isWhitespace || ch == "=" || ch == "/" || ch == ">"
-      }()
-      if validBefore && validAfter {
-        return true
-      }
-      searchFrom = nameRange.upperBound
+    findHTMLAttribute(name, in: attributes).found
+  }
+
+  private nonisolated static func isSelfClosingHTMLTag(
+    ptr: UnsafePointer<UInt8>,
+    nameEnd: Int,
+    openEnd: Int
+  ) -> Bool {
+    guard openEnd > nameEnd, ptr[openEnd - 1] == 0x2F else {
+      return false
     }
-    return false
+    if openEnd - 1 == nameEnd {
+      return true
+    }
+    let prev = ptr[openEnd - 2]
+    return prev == 0x20 || prev == 0x09 || prev == 0x0A || prev == 0x0D || prev == 0x0C || prev == 0x22 || prev == 0x27
   }
 
   private nonisolated static func restorePlaceholders(
+    in text: String,
+    prefix: String,
+    placeholders: [String]
+  ) -> String {
+    var current = text
+    for _ in 0..<24 {
+      guard current.contains(prefix) else { break }
+      let next = restorePlaceholdersOnce(in: current, prefix: prefix, placeholders: placeholders)
+      if next == current { break }
+      current = next
+    }
+    return current
+  }
+
+  private nonisolated static func restorePlaceholdersOnce(
     in text: String,
     prefix: String,
     placeholders: [String]
@@ -3719,6 +4261,7 @@ enum ClipboardTextTransform: CaseIterable {
     let isItalic: Bool
     let isStrike: Bool
     let linkURL: String?
+    let fontSize: CGFloat
   }
 
   private nonisolated enum RTFLineKind {
@@ -3736,7 +4279,7 @@ enum ClipboardTextTransform: CaseIterable {
     let nsString = attributed.string as NSString
     let totalLength = nsString.length
     guard totalLength > 0 else {
-      return ""
+      return nil
     }
 
     var parsedLines: [RTFLineKind] = []
@@ -3767,7 +4310,6 @@ enum ClipboardTextTransform: CaseIterable {
         idx += 1
       case .code:
         var codeLines: [String] = []
-        let startIdx = idx
         while idx < parsedLines.count, case let .code(lineText) = parsedLines[idx] {
           codeLines.append(lineText)
           idx += 1
@@ -3778,7 +4320,6 @@ enum ClipboardTextTransform: CaseIterable {
           // Single-line monospaced: render as inline code
           let lineText = codeLines[0]
           outputChunks.append(lineText.trimmingCharacters(in: .whitespaces).isEmpty ? "" : wrapInInlineCode(lineText))
-          _ = startIdx
         }
       case .table:
         var tableRows: [[String]] = []
@@ -3822,7 +4363,7 @@ enum ClipboardTextTransform: CaseIterable {
     let isBlockquote = (paragraphStyle?.headIndent ?? 0) >= 12 || (paragraphStyle?.firstLineHeadIndent ?? 0) >= 12
 
     // Inspect runs
-    var runs: [(text: String, style: RTFRunStyle, fontSize: CGFloat)] = []
+    var runs: [(text: String, style: RTFRunStyle)] = []
     attributed.enumerateAttributes(in: range, options: []) { attrs, subrange, _ in
       let text = nsString.substring(with: subrange)
       let font = attrs[.font] as? NSFont
@@ -3838,11 +4379,19 @@ enum ClipboardTextTransform: CaseIterable {
       let isStrike = strikeVal != 0
       let rawLink: String? = (attrs[.link] as? URL)?.absoluteString ?? (attrs[.link] as? String)
       let safeLink = rawLink.flatMap { sanitizedURL($0, context: .markdownLink) }
-      let style = RTFRunStyle(isMono: isMono, isBold: isBold, isItalic: isItalic, isStrike: isStrike, linkURL: safeLink)
+      let roundedFontSize = ((font?.pointSize ?? 13) * 10).rounded() / 10
+      let style = RTFRunStyle(
+        isMono: isMono,
+        isBold: isBold,
+        isItalic: isItalic,
+        isStrike: isStrike,
+        linkURL: safeLink,
+        fontSize: roundedFontSize
+      )
       if let last = runs.last, last.style == style {
         runs[runs.count - 1].text += text
       } else {
-        runs.append((text, style, font?.pointSize ?? 13))
+        runs.append((text, style))
       }
     }
 
@@ -3852,10 +4401,27 @@ enum ClipboardTextTransform: CaseIterable {
       return .code(rawLine)
     }
 
+    // Check list / checkbox prefix (supports optional leading indentation and space/tab separator)
+    var listPrefix = ""
+    var trimPrefixCount = 0
+    var isListBulletLine = false
+    let indentEnd = rawLine.firstIndex(where: { $0 != " " && $0 != "\t" }) ?? rawLine.endIndex
+    let indent = String(rawLine[..<indentEnd])
+    let afterIndent = rawLine[indentEnd...]
+    if let bulletChar = afterIndent.first,
+       bulletChar == "☐" || bulletChar == "☑" || bulletChar == "•" || bulletChar == "◦" || bulletChar == "▪" {
+      let afterBullet = afterIndent.dropFirst()
+      let wsCount = afterBullet.prefix(while: { $0 == " " || $0 == "\t" }).count
+      if wsCount >= 1 {
+        isListBulletLine = true
+        let marker = bulletChar == "☐" ? "- [ ] " : (bulletChar == "☑" ? "- [x] " : "- ")
+        listPrefix = "\(indent)\(marker)"
+        trimPrefixCount = indent.count + 1 + wsCount
+      }
+    }
+
     // Check if line is a tab-separated table row
-    if !isBlockquote, rawLine.contains("\t"),
-       !rawLine.hasPrefix("☐ "), !rawLine.hasPrefix("☑ "),
-       !rawLine.hasPrefix("• "), !rawLine.hasPrefix("◦ "), !rawLine.hasPrefix("▪ ") {
+    if !isBlockquote, !isListBulletLine, rawLine.contains("\t") {
       var cells: [String] = []
       var currentCell = ""
       for run in runs {
@@ -3879,33 +4445,22 @@ enum ClipboardTextTransform: CaseIterable {
       return .table(cells)
     }
 
-    // Check bold heading
+    // Check bold heading (require non-code non-whitespace runs, all bold, using min fontSize)
     var headingPrefix = ""
-    if !isBlockquote, !nonWhitespaceRuns.isEmpty, nonWhitespaceRuns.allSatisfy({ $0.style.isBold && !$0.style.isMono }) {
-      let maxSize = nonWhitespaceRuns.map(\.fontSize).max() ?? 13
-      if maxSize >= 21 {
+    let nonCodeNonWhitespaceRuns = nonWhitespaceRuns.filter { !$0.style.isMono }
+    if !isBlockquote,
+       !nonCodeNonWhitespaceRuns.isEmpty,
+       nonCodeNonWhitespaceRuns.allSatisfy({ $0.style.isBold }) {
+      let minSize = nonCodeNonWhitespaceRuns.map(\.style.fontSize).min() ?? 13
+      if minSize >= 21 {
         headingPrefix = "# "
-      } else if maxSize >= 17.5 {
+      } else if minSize >= 17.5 {
         headingPrefix = "## "
-      } else if maxSize >= 15.5 {
+      } else if minSize >= 15.5 {
         headingPrefix = "### "
-      } else if maxSize >= 13.8 {
+      } else if minSize >= 13.8 {
         headingPrefix = "#### "
       }
-    }
-
-    // Check list / checkbox prefix
-    var listPrefix = ""
-    var trimPrefixCount = 0
-    if rawLine.hasPrefix("☐ ") {
-      listPrefix = "- [ ] "
-      trimPrefixCount = 2
-    } else if rawLine.hasPrefix("☑ ") {
-      listPrefix = "- [x] "
-      trimPrefixCount = 2
-    } else if rawLine.hasPrefix("• ") || rawLine.hasPrefix("◦ ") || rawLine.hasPrefix("▪ ") {
-      listPrefix = "- "
-      trimPrefixCount = 2
     }
 
     var remainingToSkip = trimPrefixCount

@@ -63,8 +63,7 @@ nonisolated struct CronExpression: Equatable, Sendable {
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              !trimmed.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" }),
-              trimmed.utf8.count <= 256 else {
+              !trimmed.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" }) else {
             return nil
         }
 
@@ -170,9 +169,18 @@ nonisolated struct CronExpression: Equatable, Sendable {
         }
     }
 
-    func nextRuns(after referenceDate: Date = .now, count: Int = 3, calendar: Calendar = .current) -> [Date] {
+    func nextRuns(after referenceDate: Date = .now, count: Int = 3, calendar inputCalendar: Calendar = .current) -> [Date] {
         guard !schedule.isReboot, count > 0 else {
             return []
+        }
+
+        let calendar: Calendar
+        if inputCalendar.identifier == .gregorian {
+            calendar = inputCalendar
+        } else {
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = inputCalendar.timeZone
+            calendar = gregorian
         }
 
         let targetCount = min(count, 1_000)
@@ -181,7 +189,7 @@ nonisolated struct CronExpression: Equatable, Sendable {
             return []
         }
 
-        let maxYear = min(referenceYear + 5, 2099)
+        let maxYear = 2099
         let allowedYears: [Int]
         if let yearSet = schedule.years {
             allowedYears = yearSet.filter { $0 >= referenceYear && $0 <= maxYear }.sorted()
@@ -218,6 +226,34 @@ nonisolated struct CronExpression: Equatable, Sendable {
 
         let maxIterations = 10_000
         var iterations = 0
+        var cachedDaysKey: (year: Int, month: Int)?
+        var cachedValidDays: [Int] = []
+
+        func advanceToNextMonth(year: Int, month: Int, after reference: Date) -> Date? {
+            let nextYear: Int
+            let nextMonth: Int
+            if let m = sortedMonths.first(where: { $0 > month }) {
+                nextYear = year
+                nextMonth = m
+            } else {
+                nextYear = year + 1
+                nextMonth = sortedMonths[0]
+            }
+            guard nextYear <= maxYear else {
+                return nil
+            }
+            return Self.jumpDate(
+                year: nextYear,
+                month: nextMonth,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                hasSeconds: schedule.hasSeconds,
+                after: reference,
+                calendar: calendar
+            )
+        }
 
         while results.count < targetCount && iterations < maxIterations {
             iterations += 1
@@ -247,6 +283,7 @@ nonisolated struct CronExpression: Equatable, Sendable {
                     hour: 0,
                     minute: 0,
                     second: 0,
+                    hasSeconds: schedule.hasSeconds,
                     after: candidate,
                     calendar: calendar
                 ) else {
@@ -257,33 +294,21 @@ nonisolated struct CronExpression: Equatable, Sendable {
             }
 
             if !schedule.months.contains(month) {
-                let nextYear: Int
-                let nextMonth: Int
-                if let m = sortedMonths.first(where: { $0 > month }) {
-                    nextYear = year
-                    nextMonth = m
-                } else {
-                    nextYear = year + 1
-                    nextMonth = sortedMonths[0]
-                }
-                guard nextYear <= maxYear,
-                      let jumped = Self.jumpDate(
-                        year: nextYear,
-                        month: nextMonth,
-                        day: 1,
-                        hour: 0,
-                        minute: 0,
-                        second: 0,
-                        after: candidate,
-                        calendar: calendar
-                      ) else {
+                guard let jumped = advanceToNextMonth(year: year, month: month, after: candidate) else {
                     break
                 }
                 candidate = jumped
                 continue
             }
 
-            let validDays = schedule.matchingDays(year: year, month: month, calendar: calendar)
+            let validDays: [Int]
+            if let key = cachedDaysKey, key.year == year, key.month == month {
+                validDays = cachedValidDays
+            } else {
+                validDays = schedule.matchingDays(year: year, month: month, calendar: calendar)
+                cachedDaysKey = (year, month)
+                cachedValidDays = validDays
+            }
             if !validDays.contains(day) {
                 if let nextDay = validDays.first(where: { $0 > day }) {
                     guard let jumped = Self.jumpDate(
@@ -293,6 +318,7 @@ nonisolated struct CronExpression: Equatable, Sendable {
                         hour: 0,
                         minute: 0,
                         second: 0,
+                        hasSeconds: schedule.hasSeconds,
                         after: candidate,
                         calendar: calendar
                     ) else {
@@ -300,26 +326,7 @@ nonisolated struct CronExpression: Equatable, Sendable {
                     }
                     candidate = jumped
                 } else {
-                    let nextYear: Int
-                    let nextMonth: Int
-                    if let m = sortedMonths.first(where: { $0 > month }) {
-                        nextYear = year
-                        nextMonth = m
-                    } else {
-                        nextYear = year + 1
-                        nextMonth = sortedMonths[0]
-                    }
-                    guard nextYear <= maxYear,
-                          let jumped = Self.jumpDate(
-                            year: nextYear,
-                            month: nextMonth,
-                            day: 1,
-                            hour: 0,
-                            minute: 0,
-                            second: 0,
-                            after: candidate,
-                            calendar: calendar
-                          ) else {
+                    guard let jumped = advanceToNextMonth(year: year, month: month, after: candidate) else {
                         break
                     }
                     candidate = jumped
@@ -615,6 +622,27 @@ private nonisolated extension CronExpression {
         after reference: Date,
         calendar: Calendar
     ) -> Date? {
+        if component == .day,
+           let year = baseComponents.year,
+           let month = baseComponents.month,
+           let day = baseComponents.day,
+           let noon = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 12, minute: 0, second: 0)),
+           let nextNoon = calendar.date(byAdding: .day, value: 1, to: noon) {
+            let nextComps = calendar.dateComponents([.year, .month, .day], from: nextNoon)
+            if let ny = nextComps.year, let nm = nextComps.month, let nd = nextComps.day {
+                return jumpDate(
+                    year: ny,
+                    month: nm,
+                    day: nd,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    hasSeconds: hasSeconds,
+                    after: reference,
+                    calendar: calendar
+                )
+            }
+        }
         if let base = calendar.date(from: baseComponents),
            let next = strictlyAdvance(from: base, component: component, calendar: calendar, minimumDate: reference) {
             return next
@@ -991,10 +1019,7 @@ private nonisolated extension CronExpression {
     }
 
     static func parseDayOfMonth(_ token: String) -> DayOfMonthSpec? {
-        if token == "?" {
-            return .unconstrained
-        }
-        if token == "*" {
+        if token == "?" || token == "*" {
             return .unconstrained
         }
 
@@ -1220,8 +1245,16 @@ private nonisolated extension CronExpression {
                 clauses.append(dateUnconstrained ? "Every day at \(timeStr)" : "At \(timeStr)")
             } else if let step = stepInterval(token: minuteToken, min: 0, max: 59), hours.count == 24 {
                 let base = step == 1 ? "Every minute" : "Every \(step) minutes"
-                if seconds.count == 1, let s = seconds.first, s != 0 {
+                if seconds.count == 60 {
+                    clauses.append("Every second, \(base.lowercased())")
+                } else if let secStep = stepInterval(token: secondToken, min: 0, max: 59) {
+                    let secPart = secStep == 1 ? "Every second" : "Every \(secStep) seconds"
+                    clauses.append("\(secPart), \(base.lowercased())")
+                } else if seconds.count == 1, let s = seconds.first, s != 0 {
                     clauses.append("\(base), at second \(s)")
+                } else if seconds.count > 1 {
+                    let sortedS = seconds.sorted().map(String.init)
+                    clauses.append("\(base), at second \(joinList(sortedS))")
                 } else {
                     clauses.append(base)
                 }
@@ -1231,6 +1264,9 @@ private nonisolated extension CronExpression {
                 let mUnit = m == 1 ? "minute" : "minutes"
                 let sUnit = s == 1 ? "second" : "seconds"
                 clauses.append("Every hour, at \(m) \(mUnit) and \(s) \(sUnit) past the hour")
+            } else if seconds.count == 60, hours.count == 1, let h = hours.first, minutes.count == 1, let m = minutes.first {
+                let timeStr = formatTime(hour: h, minute: m)
+                clauses.append(dateUnconstrained ? "Every second, every day at \(timeStr)" : "Every second, at \(timeStr)")
             } else {
                 clauses.append(describeGenericTime(seconds: seconds, minutes: minutes, hours: hours, includeSeconds: true))
             }
@@ -1319,6 +1355,9 @@ private nonisolated extension CronExpression {
         }
 
         if includeSeconds && seconds != [0] {
+            if seconds.count == 60 {
+                return "\(minPart), every second, \(hourPart)"
+            }
             let sortedS = seconds.sorted()
             return "\(minPart), second \(joinList(sortedS.map(String.init))), \(hourPart)"
         }
