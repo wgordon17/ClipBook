@@ -648,4 +648,376 @@ enum TextTransformAndColorTests {
             #expect((0.0...1.0).contains(wide.blue))
         }
     }
+
+    @Suite
+    struct CronExpressionTests {
+        private static var utcCalendar: Calendar {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            return calendar
+        }
+
+        private static func utcDate(
+            year: Int,
+            month: Int,
+            day: Int,
+            hour: Int = 0,
+            minute: Int = 0,
+            second: Int = 0
+        ) -> Date {
+            utcCalendar.date(from: DateComponents(
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute,
+                second: second
+            ))!
+        }
+
+        @Test(arguments: [
+            (expr: "* * * * *", expectedDescription: "Every minute", expectedFieldCount: 5),
+            (expr: "*/15 9-17 * * 1-5", expectedDescription: "Every 15 minutes, between 9:00 AM and 5:59 PM, Monday through Friday", expectedFieldCount: 5),
+            (expr: "0,30 9-17 * * 1-5", expectedDescription: "At minute 0 and 30, between 9:00 AM and 5:59 PM, Monday through Friday", expectedFieldCount: 5),
+            (expr: "0 0 1,15 * *", expectedDescription: "At 12:00 AM, on days 1 and 15 of the month", expectedFieldCount: 5),
+            (expr: "0 9 * JAN-MAR MON-FRI", expectedDescription: "At 9:00 AM, Monday through Friday, January through March", expectedFieldCount: 5),
+            (expr: "0 0 * * 7", expectedDescription: "At 12:00 AM, only on Sunday", expectedFieldCount: 5),
+            (expr: "0 * * * *", expectedDescription: "Every hour, on the hour", expectedFieldCount: 5),
+            (expr: "5 * * * *", expectedDescription: "Every hour, at 5 minutes past the hour", expectedFieldCount: 5),
+            (expr: "0 9 * * *", expectedDescription: "Every day at 9:00 AM", expectedFieldCount: 5),
+            (expr: "30 14 * * *", expectedDescription: "Every day at 2:30 PM", expectedFieldCount: 5),
+            (expr: "0 9 * * 1-5", expectedDescription: "At 9:00 AM, Monday through Friday", expectedFieldCount: 5),
+            (expr: "0 9 * * 5-7", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
+            (expr: "0 9 * * FRI-SUN", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
+        ])
+        func parsesStandardPosixAndVixieExpressions(
+            expr: String,
+            expectedDescription: String,
+            expectedFieldCount: Int
+        ) throws {
+            let cron = try #require(CronExpression(expr))
+            #expect(cron.humanDescription == expectedDescription)
+            #expect(cron.fields.count == expectedFieldCount)
+            #expect(!cron.includesSecondsField)
+        }
+
+        @Test(arguments: [
+            (macro: "@hourly", expected: "Every hour, on the hour"),
+            (macro: "@daily", expected: "Every day at 12:00 AM"),
+            (macro: "@midnight", expected: "Every day at 12:00 AM"),
+            (macro: "@weekly", expected: "Once a week, at 12:00 AM on Sunday"),
+            (macro: "@monthly", expected: "Once a month, at 12:00 AM on day 1"),
+            (macro: "@yearly", expected: "Once a year, at 12:00 AM on January 1"),
+            (macro: "@YEARLY", expected: "Once a year, at 12:00 AM on January 1"),
+            (macro: "@annually", expected: "Once a year, at 12:00 AM on January 1"),
+            (macro: "@reboot", expected: "At system startup (reboot)"),
+            (macro: "@Reboot", expected: "At system startup (reboot)"),
+        ])
+        func parsesMacrosCaseInsensitively(macro: String, expected: String) throws {
+            let cron = try #require(CronExpression(macro))
+            #expect(cron.humanDescription == expected)
+            #expect(cron.fields.count == 1)
+            #expect(cron.fields[0].kind == .macro)
+            #expect(!cron.includesSecondsField)
+        }
+
+        @Test
+        @MainActor
+        func rebootMacroLocalizedNameAndMeaning() throws {
+            let cron = try #require(CronExpression("@Reboot"))
+            let field = try #require(cron.fields.first)
+            #expect(field.isAtStartup)
+            #expect(field.kind.localizedName == L10n.string("Macro"))
+            #expect(field.localizedMeaning == L10n.string("At startup"))
+        }
+
+        @Test(arguments: [
+            (expr: "*/10 * * * * *", expected: "Every 10 seconds"),
+            (expr: "30 0 9 * * 1-5", expected: "At 9:00:30 AM, Monday through Friday"),
+            (expr: "15 30 14 * * *", expected: "Every day at 2:30:15 PM"),
+        ])
+        func parsesSixFieldWithSeconds(expr: String, expected: String) throws {
+            let cron = try #require(CronExpression(expr))
+            #expect(cron.includesSecondsField)
+            #expect(cron.fields.count == 6)
+            #expect(cron.fields.first?.kind == .second)
+            #expect(cron.humanDescription == expected)
+        }
+
+        @Test(arguments: [
+            "0 9 1 1 ? 2027",
+            "0 9 15W * * 2027",
+            "0 9 1 JAN * 2027",
+        ])
+        func parsesSixFieldWithYear(expr: String) throws {
+            let cron = try #require(CronExpression(expr))
+            #expect(!cron.includesSecondsField)
+            #expect(cron.fields.count == 6)
+            #expect(cron.fields.last?.kind == .year)
+        }
+
+        @Test
+        func parsesSevenFieldExpression() throws {
+            let cron = try #require(CronExpression("0 15 10 ? * MON-FRI 2027"))
+            #expect(cron.includesSecondsField)
+            #expect(cron.fields.count == 7)
+            #expect(cron.fields.first?.kind == .second)
+            #expect(cron.fields.last?.kind == .year)
+            #expect(cron.humanDescription == "At 10:15 AM, Monday through Friday, in 2027")
+        }
+
+        @Test(arguments: [
+            "0 0 L * *",
+            "0 0 LW * *",
+            "0 0 L-3 * *",
+            "0 12 15W * *",
+            "0 9 ? * 5L",
+            "0 9 ? * FRI#3",
+            "0 9 ? * L",
+        ])
+        func parsesQuartzSpecialTokens(expr: String) throws {
+            let cron = try #require(CronExpression(expr))
+            #expect(!cron.humanDescription.isEmpty)
+            #expect(cron.fields.count == 5)
+        }
+
+        @Test
+        func nextRunsWeekdayScheduleOverWeekend() throws {
+            let cron = try #require(CronExpression("0 9 * * 1-5"))
+            let fridayAfterNine = Self.utcDate(year: 2026, month: 12, day: 18, hour: 10, minute: 0)
+            let runs = cron.nextRuns(after: fridayAfterNine, count: 3, calendar: Self.utcCalendar)
+            #expect(runs == [
+                Self.utcDate(year: 2026, month: 12, day: 21, hour: 9),
+                Self.utcDate(year: 2026, month: 12, day: 22, hour: 9),
+                Self.utcDate(year: 2026, month: 12, day: 23, hour: 9),
+            ])
+        }
+
+        @Test
+        func nextRunsLastDayOfFebruaryLeapAndNonLeapYear() throws {
+            let cron = try #require(CronExpression("0 0 L 2 *"))
+            let leapRuns = cron.nextRuns(
+                after: Self.utcDate(year: 2028, month: 1, day: 1),
+                count: 1,
+                calendar: Self.utcCalendar
+            )
+            #expect(leapRuns == [Self.utcDate(year: 2028, month: 2, day: 29)])
+
+            let nonLeapRuns = cron.nextRuns(
+                after: Self.utcDate(year: 2027, month: 1, day: 1),
+                count: 1,
+                calendar: Self.utcCalendar
+            )
+            #expect(nonLeapRuns == [Self.utcDate(year: 2027, month: 2, day: 28)])
+        }
+
+        @Test
+        func nextRunsNearestWeekdayBoundaries() throws {
+            let cron15W = try #require(CronExpression("0 12 15W * *"))
+            // August 15, 2026 is Saturday -> Friday August 14
+            let augRuns = cron15W.nextRuns(
+                after: Self.utcDate(year: 2026, month: 8, day: 1),
+                count: 1,
+                calendar: Self.utcCalendar
+            )
+            #expect(augRuns == [Self.utcDate(year: 2026, month: 8, day: 14, hour: 12)])
+
+            // November 15, 2026 is Sunday -> Monday November 16
+            let novRuns = cron15W.nextRuns(
+                after: Self.utcDate(year: 2026, month: 11, day: 1),
+                count: 1,
+                calendar: Self.utcCalendar
+            )
+            #expect(novRuns == [Self.utcDate(year: 2026, month: 11, day: 16, hour: 12)])
+
+            // 1W when 1st is Saturday (August 1, 2026) -> Monday August 3
+            let cron1W = try #require(CronExpression("0 0 1W * *"))
+            let aug1W = cron1W.nextRuns(
+                after: Self.utcDate(year: 2026, month: 7, day: 31),
+                count: 1,
+                calendar: Self.utcCalendar
+            )
+            #expect(aug1W == [Self.utcDate(year: 2026, month: 8, day: 3)])
+
+            // 31W when 31st is Sunday (May 31, 2026) -> Friday May 29, and skipped in 30-day June -> July 31 (Friday)
+            let cron31W = try #require(CronExpression("0 0 31W * *"))
+            let mayAndJuly = cron31W.nextRuns(
+                after: Self.utcDate(year: 2026, month: 5, day: 1),
+                count: 2,
+                calendar: Self.utcCalendar
+            )
+            #expect(mayAndJuly == [
+                Self.utcDate(year: 2026, month: 5, day: 29),
+                Self.utcDate(year: 2026, month: 7, day: 31),
+            ])
+        }
+
+        @Test
+        func nextRunsQuartzLastAndNthWeekdays() throws {
+            let lw = try #require(CronExpression("0 0 LW * *"))
+            // May 31, 2026 is Sunday -> last weekday is Friday May 29
+            #expect(lw.nextRuns(after: Self.utcDate(year: 2026, month: 5, day: 1), count: 1, calendar: Self.utcCalendar)
+                    == [Self.utcDate(year: 2026, month: 5, day: 29)])
+
+            let lMinus3 = try #require(CronExpression("0 0 L-3 * *"))
+            #expect(lMinus3.nextRuns(after: Self.utcDate(year: 2027, month: 2, day: 1), count: 1, calendar: Self.utcCalendar)
+                    == [Self.utcDate(year: 2027, month: 2, day: 25)])
+
+            let lastFriday = try #require(CronExpression("0 9 ? * 5L"))
+            #expect(lastFriday.nextRuns(after: Self.utcDate(year: 2026, month: 12, day: 1), count: 1, calendar: Self.utcCalendar)
+                    == [Self.utcDate(year: 2026, month: 12, day: 25, hour: 9)])
+
+            let thirdFriday = try #require(CronExpression("0 9 ? * FRI#3"))
+            #expect(thirdFriday.nextRuns(after: Self.utcDate(year: 2026, month: 12, day: 1), count: 1, calendar: Self.utcCalendar)
+                    == [Self.utcDate(year: 2026, month: 12, day: 18, hour: 9)])
+
+            // December 2026 has only 4 Fridays; next 5th Friday is January 29, 2027
+            let fifthFriday = try #require(CronExpression("0 9 ? * FRI#5"))
+            #expect(fifthFriday.nextRuns(after: Self.utcDate(year: 2026, month: 12, day: 1), count: 1, calendar: Self.utcCalendar)
+                    == [Self.utcDate(year: 2027, month: 1, day: 29, hour: 9)])
+        }
+
+        @Test
+        func nextRunsPosixUnionSemanticsWhenDomAndDowRestricted() throws {
+            let cron = try #require(CronExpression("0 9 15 * 1"))
+            // December 2026: Mondays are 7, 14, 21, 28; 15th is Tuesday.
+            let runs = cron.nextRuns(
+                after: Self.utcDate(year: 2026, month: 12, day: 13),
+                count: 3,
+                calendar: Self.utcCalendar
+            )
+            #expect(runs == [
+                Self.utcDate(year: 2026, month: 12, day: 14, hour: 9),
+                Self.utcDate(year: 2026, month: 12, day: 15, hour: 9),
+                Self.utcDate(year: 2026, month: 12, day: 21, hour: 9),
+            ])
+        }
+
+        @Test
+        func nextRunsDstSpringForwardAndFallBackSafety() throws {
+            var nyCalendar = Calendar(identifier: .gregorian)
+            nyCalendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+
+            // Spring-forward: 2026-03-08 02:00 EST -> 03:00 EDT (01:30 EST = 06:30 UTC)
+            let springStart = Date(timeIntervalSince1970: 1_772_951_400) // 2026-03-08T06:30:00Z
+            let skippedHourCron = try #require(CronExpression("30 2 * * *"))
+            let skippedRuns = skippedHourCron.nextRuns(after: springStart, count: 5, calendar: nyCalendar)
+            #expect(skippedRuns.count == 5)
+            #expect(zip(skippedRuns, skippedRuns.dropFirst()).allSatisfy { $0 < $1 })
+
+            let quarterHourWindowCron = try #require(CronExpression("*/15 1-3 * * *"))
+            let windowRuns = quarterHourWindowCron.nextRuns(after: springStart, count: 8, calendar: nyCalendar)
+            #expect(windowRuns.count == 8)
+            #expect(zip(windowRuns, windowRuns.dropFirst()).allSatisfy { $0 < $1 })
+
+            // Fall-back: 2026-11-01 01:15 EST (second occurrence) = 2026-11-01T06:15:00Z
+            let fallBackRef = Date(timeIntervalSince1970: 1_793_513_700) // 2026-11-01T06:15:00Z
+            let onceAtOneThirty = try #require(CronExpression("30 1 * * *"))
+            let fallRuns = onceAtOneThirty.nextRuns(after: fallBackRef, count: 3, calendar: nyCalendar)
+            #expect(fallRuns.count == 3)
+            #expect(zip(fallRuns, fallRuns.dropFirst()).allSatisfy { $0 < $1 })
+
+            let everyQuarterHour = try #require(CronExpression("*/15 * * * *"))
+            let quarterRuns = everyQuarterHour.nextRuns(after: fallBackRef, count: 6, calendar: nyCalendar)
+            #expect(quarterRuns.count == 6)
+            #expect(zip(quarterRuns, quarterRuns.dropFirst()).allSatisfy { $0 < $1 })
+
+            // 6-field starting at 01:30:01 EST (2026-11-01T06:30:01Z) -> 01:30:30 EST (2026-11-01T06:30:30Z)
+            let sixFieldRef = Date(timeIntervalSince1970: 1_793_514_601) // 2026-11-01T06:30:01Z
+            let sixFieldCron = try #require(CronExpression("30 30 1 * * *"))
+            let sixFieldRuns = sixFieldCron.nextRuns(after: sixFieldRef, count: 3, calendar: nyCalendar)
+            #expect(sixFieldRuns.count == 3)
+            #expect(sixFieldRuns.first == Date(timeIntervalSince1970: 1_793_514_630))
+            #expect(zip(sixFieldRuns, sixFieldRuns.dropFirst()).allSatisfy { $0 < $1 })
+        }
+
+        @Test
+        func nextRunsEdgeCasesAndImpossibleScheduleBounding() throws {
+            let reboot = try #require(CronExpression("@reboot"))
+            #expect(reboot.nextRuns(after: .now, count: 3, calendar: Self.utcCalendar).isEmpty)
+
+            let everyMinute = try #require(CronExpression("* * * * *"))
+            #expect(everyMinute.nextRuns(after: .now, count: 0, calendar: Self.utcCalendar).isEmpty)
+            #expect(everyMinute.nextRuns(after: .now, count: -5, calendar: Self.utcCalendar).isEmpty)
+            #expect(everyMinute.nextRuns(after: Date.distantFuture, count: 3, calendar: Self.utcCalendar).isEmpty)
+
+            let clamped = everyMinute.nextRuns(
+                after: Self.utcDate(year: 2026, month: 12, day: 1),
+                count: 2_000,
+                calendar: Self.utcCalendar
+            )
+            #expect(clamped.count == 1_000)
+
+            let impossible = try #require(CronExpression("0 0 31 2 *"))
+            let start = ContinuousClock.now
+            let impossibleRuns = impossible.nextRuns(
+                after: Self.utcDate(year: 2026, month: 1, day: 1),
+                count: 3,
+                calendar: Self.utcCalendar
+            )
+            let elapsed = ContinuousClock.now - start
+            #expect(impossibleRuns.isEmpty)
+            #expect(elapsed < .milliseconds(50))
+        }
+
+        @Test(arguments: [
+            "Hello world from ClipBook today",
+            "100 200 300 400 500",
+            "",
+            "   ",
+            "* * * *",
+            "0 9 * * 1-5\n0 10 * * *",
+            "0 9 * * 1-5\r\n0 10 * * *",
+            String(repeating: "1,", count: 140) + " * * * *",
+            "1,,2 * * * *",
+            "*/0 * * * *",
+            "5-2 * * * *",
+            "? * * * *",
+            "0 0 0W * *",
+            "0 0 32W * *",
+            "0 0 L-0 * *",
+            "0 0 L-31 * *",
+            "0 9 ? * FRI#0",
+            "0 9 ? * FRI#6",
+        ])
+        func rejectsInvalidAndFalsePositiveInputs(input: String) {
+            #expect(CronExpression(input) == nil)
+        }
+
+        @Test
+        func worksOffMainActorAsSendable() async {
+            let count = await Task.detached {
+                guard let cron = CronExpression("0 9 * * 1-5") else {
+                    return 0
+                }
+                var cal = Calendar(identifier: .gregorian)
+                cal.timeZone = TimeZone(secondsFromGMT: 0)!
+                return cron.nextRuns(after: Date(timeIntervalSince1970: 1_767_225_600), count: 3, calendar: cal).count
+            }.value
+            #expect(count == 3)
+        }
+
+        @Test
+        func cronToHumanReadableTransform() {
+            #expect(ClipboardTextTransform.allCases.contains(.cronToHumanReadable))
+            #expect(ClipboardTextTransform.cronToHumanReadable.apply(to: "") == "")
+            #expect(ClipboardTextTransform.cronToHumanReadable.apply(to: "0 9 * * 1-5") == "At 9:00 AM, Monday through Friday")
+
+            let crontab = """
+            # Nightly backup
+            0 2 * * *
+
+            not a cron line
+            @hourly
+            """
+            let expected = """
+            # Nightly backup
+            Every day at 2:00 AM
+
+            not a cron line
+            Every hour, on the hour
+            """
+            #expect(ClipboardTextTransform.cronToHumanReadable.apply(to: crontab) == expected)
+        }
+    }
 }

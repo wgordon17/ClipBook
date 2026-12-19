@@ -87,6 +87,7 @@ enum ClipboardTextTransform: CaseIterable {
   case convertToMarkdown
   case markdownToHTML
   case markdownToRichText
+  case cronToHumanReadable
 
   // Menus and the command palette both list the transforms in the order of
   // their names, in whichever language the app is running in.
@@ -271,6 +272,8 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Markdown to HTML")
     case .markdownToRichText:
       return L10n.string("Markdown to Rich Text")
+    case .cronToHumanReadable:
+      return L10n.string("Cron to Human Readable")
     }
   }
 
@@ -444,6 +447,8 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Convert Markdown into HTML markup.")
     case .markdownToRichText:
       return L10n.string("Convert Markdown into formatted rich text.")
+    case .cronToHumanReadable:
+      return L10n.string("Convert a cron schedule expression into human-readable text.")
     }
   }
 
@@ -621,6 +626,8 @@ enum ClipboardTextTransform: CaseIterable {
     case .markdownToRichText:
       let plainText = Self.markdownToRTFData(text).plainText
       return plainText.isEmpty ? Self.stripMarkdown(text) : plainText
+    case .cronToHumanReadable:
+      return Self.cronToHumanReadable(text)
     }
   }
 
@@ -3972,5 +3979,21 @@ enum ClipboardTextTransform: CaseIterable {
       formatted = "[\(formatted)](\(linkURL))"
     }
     return "\(leadingWS)\(formatted)\(trailingWS)"
+  }
+
+  nonisolated static func cronToHumanReadable(_ text: String) -> String {
+    if let cron = CronExpression(text) {
+      return cron.humanDescription
+    }
+    return Self.lines(in: text).map { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") {
+        return line
+      }
+      if let cron = CronExpression(line) {
+        return cron.humanDescription
+      }
+      return line
+    }.joined(separator: "\n")
   }
 }

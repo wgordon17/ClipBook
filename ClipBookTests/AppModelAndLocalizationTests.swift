@@ -769,6 +769,83 @@ enum AppModelAndLocalizationTests {
             "The license key cannot be deactivated :("
         ]
 
+        private static let markdownAndCronCatalogKeys: [String] = [
+            // 14 Markdown helpers
+            "Escape Markdown",
+            "Escape special Markdown characters with backslashes.",
+            "Unescape Markdown",
+            "Remove backslash escapes from Markdown characters.",
+            "CSV to Markdown Table",
+            "Convert CSV or TSV rows into a Markdown table.",
+            "Wrap in Code Block",
+            "Wrap the text in a fenced Markdown code block.",
+            "Wrap in Inline Code",
+            "Wrap the text in Markdown inline code backticks.",
+            "Markdown Blockquote",
+            "Add a Markdown blockquote prefix to each line.",
+            "Markdown Task List",
+            "Add a Markdown task list checkbox to each line.",
+            // 6 HTML/RTF/Markdown
+            "Convert to Markdown",
+            "Convert rich text or HTML into Markdown.",
+            "Markdown to HTML",
+            "Convert Markdown into HTML markup.",
+            "Markdown to Rich Text",
+            "Convert Markdown into formatted rich text.",
+            // 11 Cron keys (including existing "Month" and "Year")
+            "Cron to Human Readable",
+            "Convert a cron schedule expression into human-readable text.",
+            "Macro",
+            "Second",
+            "Minute",
+            "Hour",
+            "Day (Month)",
+            "Month",
+            "Day (Week)",
+            "Year",
+            "At startup"
+        ]
+
+        @Test
+        func markdownAndCronCatalogCompleteness() throws {
+            let xcstringsURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("ClipBook/Localizable.xcstrings")
+            let rawData = try Data(contentsOf: xcstringsURL)
+            let root = try #require(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+            #expect(root["sourceLanguage"] as? String == "en")
+
+            let stringsDict = try #require(root["strings"] as? [String: Any])
+            #expect(Self.markdownAndCronCatalogKeys.count == 31)
+
+            for key in Self.markdownAndCronCatalogKeys {
+                let entry = try #require(stringsDict[key] as? [String: Any], Comment(rawValue: "Missing xcstrings key: \(key)"))
+                let localizations = try #require(
+                    entry["localizations"] as? [String: Any],
+                    Comment(rawValue: "Missing localizations dictionary for key: \(key)")
+                )
+
+                for locale in Self.requiredNonSourceLocales {
+                    let localeEntry = try #require(
+                        localizations[locale] as? [String: Any],
+                        Comment(rawValue: "Missing locale \(locale) for key: \(key)")
+                    )
+                    let unit = try #require(
+                        localeEntry["stringUnit"] as? [String: Any],
+                        Comment(rawValue: "Missing stringUnit in \(locale) for key: \(key)")
+                    )
+                    let state = unit["state"] as? String
+                    let value = (unit["value"] as? String) ?? ""
+                    #expect(state == "translated", Comment(rawValue: "Untranslated state in \(locale) for key: \(key)"))
+                    #expect(
+                        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        Comment(rawValue: "Empty translation in \(locale) for key: \(key)")
+                    )
+                }
+            }
+        }
+
         @Test
         func archiveEncryptionAndLockCatalogCompletenessAndFormatSpecifierParity() throws {
             // Self-test positional specifier parser on reordered "%2$@ ... %1$d" and escaped "%%".
@@ -904,6 +981,26 @@ extension SharedProcessStateTests {
             L10n.setLanguage("fr-CA")
             #expect(L10n.languageIdentifier == "en")
             #expect(L10n.currentLocale.identifier == "en")
+        }
+
+        @Test
+        @MainActor
+        func markdownAndCronKeysResolveInGerman() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            L10n.setLanguage("de")
+            let keys = [
+                "Convert to Markdown",
+                "Cron to Human Readable",
+                "At startup",
+            ]
+            for key in keys {
+                let localized = L10n.string(forKey: key)
+                #expect(!localized.isEmpty, Comment(rawValue: "Empty German localization for \(key)"))
+                #expect(localized != key, Comment(rawValue: "Expected non-English German localization for \(key)"))
+            }
         }
 
         @Test
