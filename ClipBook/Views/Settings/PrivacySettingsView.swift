@@ -4,6 +4,10 @@ struct PrivacySettingsView: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var coordinator: AppCoordinator
 
+    // The installed sounds are listed once. Reading the directory on every body
+    // evaluation would do file IO each time the settings view redraws.
+    private static let systemSoundNames = SystemSound.names()
+
     var body: some View {
         SettingsSectionGroup() {
             SettingsToggle(title: L10n.string("Show during screen sharing and recordings"), description: L10n.string("When off, the history window stays visible to you but is hidden from screen sharing, screen recordings and screenshots."), isOn: $model.preferences.showDuringScreenSharing)
@@ -11,6 +15,21 @@ struct PrivacySettingsView: View {
 
         SettingsSectionGroup() {
             SettingsToggle(title: L10n.string("Mask sensitive content"), description: L10n.string("Mask passwords, API keys, access tokens and card numbers in copied text. Pasting and copying still use the original text."), isOn: $model.preferences.detectSensitiveContent)
+        }
+
+        SettingsSectionGroup() {
+            SettingsToggle(
+                title: L10n.string("Warn about suspicious hidden characters"),
+                description: L10n.string("Play a sound and mark the menu bar icon when you copy text that hides its direction, hides text in invisible characters, or contains a lookalike web address or name in code. Hidden characters are always shown in the history."),
+                isOn: $model.forkPreferences.warnsAboutSuspiciousUnicode
+            )
+            PickerRow(
+                title: L10n.string("Alert sound"),
+                description: L10n.string("Played instead of the copy sound, even when sound effects are off.")
+            ) {
+                suspiciousUnicodeAlertSoundPicker
+            }
+            .disabled(!model.forkPreferences.warnsAboutSuspiciousUnicode)
         }
 
         SettingsSectionGroup() {
@@ -74,5 +93,31 @@ struct PrivacySettingsView: View {
             get: { model.preferences.sensitiveContentLifetime },
             set: { coordinator.setSensitiveContentLifetime($0) }
         )
+    }
+
+    private var suspiciousUnicodeAlertSoundPicker: some View {
+        let names = SystemSound.pickerNames(
+            available: Self.systemSoundNames,
+            selected: model.forkPreferences.suspiciousUnicodeAlertSound
+        )
+        let selection = Binding<String>(
+            get: { model.forkPreferences.suspiciousUnicodeAlertSound },
+            set: { name in
+                model.forkPreferences.suspiciousUnicodeAlertSound = name
+                if !name.isEmpty {
+                    coordinator.previewSuspiciousUnicodeAlertSound(name)
+                }
+            }
+        )
+
+        return Picker(L10n.string("Alert sound"), selection: selection) {
+            Text(L10n.string("None")).tag("")
+            Divider()
+            ForEach(names, id: \.self) { name in
+                Text(name).tag(name)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
     }
 }

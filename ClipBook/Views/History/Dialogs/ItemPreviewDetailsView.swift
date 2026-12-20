@@ -441,11 +441,18 @@ final class ItemPreviewDetailsView: NSView {
     // Moving through the history mostly shows items with the same fields, and
     // replacing their views each time is far slower than updating their values.
     if !fieldViews.isEmpty, fieldsArrangement == arrangement, shapes == fieldShapes {
+      let fieldFont: NSFont = arrangement == .list
+        ? .systemFont(ofSize: NSFont.smallSystemFontSize)
+        : .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+      let fieldAlignment: NSTextAlignment = arrangement == .list ? .right : .natural
       for (field, views) in zip(fields, fieldValueViews) {
         views.valueField.lineBreakMode = field.lineBreakMode
         Self.configureValueField(
           views.valueField,
           value: field.value,
+          font: fieldFont,
+          color: .labelColor,
+          alignment: fieldAlignment,
           showsToolTip: field.showsToolTip,
           hidesSensitiveContent: hidesSensitiveContent
         )
@@ -522,29 +529,56 @@ final class ItemPreviewDetailsView: NSView {
   fileprivate static func configureValueField(
     _ valueField: NSTextField,
     value: String,
+    font: NSFont,
+    color: NSColor,
+    alignment: NSTextAlignment,
     showsToolTip: Bool,
-    hidesSensitiveContent: Bool
+    hidesSensitiveContent: Bool,
+    cachesUnicodeReport: Bool = false
   ) {
+    valueField.font = font
+    valueField.textColor = color
+    valueField.alignment = alignment
+
     let isMaskedField = hidesSensitiveContent && !showsToolTip && !SensitiveContent.maskRanges(in: value).isEmpty
-    SensitiveContent.applyMaskStyle(
-      to: valueField,
-      text: value,
-      hidesSensitiveContent: isMaskedField
-    )
-    valueField.setAccessibilityLabel(isMaskedField ? L10n.string("Show Sensitive Content") : nil)
+    if isMaskedField {
+      SensitiveContent.applyMaskStyle(
+        to: valueField,
+        text: value,
+        hidesSensitiveContent: true
+      )
+      valueField.setAccessibilityLabel(L10n.string("Show Sensitive Content"))
+      return
+    }
+
+    if let attributed = HiddenUnicodeTokenStyle.singleLineLabel(
+      value,
+      font: font,
+      color: color,
+      lineBreakMode: valueField.lineBreakMode,
+      alignment: alignment,
+      appearance: nil,
+      cachesResult: cachesUnicodeReport
+    ) {
+      valueField.attributedStringValue = attributed
+    } else {
+      valueField.stringValue = value
+    }
+    valueField.setAccessibilityLabel(nil)
   }
 
   private static func makeFieldView(_ field: Field, hidesSensitiveContent: Bool) -> FieldValueViews {
     // The value is the prominent line and the title the quieter caption
     // under it.
+    let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
     let valueField = NSTextField(labelWithString: "")
-    valueField.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
-    valueField.textColor = .labelColor
-    valueField.alignment = .natural
     valueField.lineBreakMode = .byTruncatingTail
     configureValueField(
       valueField,
       value: field.value,
+      font: font,
+      color: .labelColor,
+      alignment: .natural,
       showsToolTip: field.showsToolTip,
       hidesSensitiveContent: hidesSensitiveContent
     )
@@ -786,13 +820,13 @@ private final class ItemPreviewDetailsListRowView: NSView {
     titleField.lineBreakMode = .byTruncatingTail
 
     valueField = NSTextField(labelWithString: "")
-    valueField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-    valueField.textColor = .labelColor
-    valueField.alignment = .right
     valueField.lineBreakMode = lineBreakMode
     ItemPreviewDetailsView.configureValueField(
       valueField,
       value: value,
+      font: .systemFont(ofSize: NSFont.smallSystemFontSize),
+      color: .labelColor,
+      alignment: .right,
       showsToolTip: showsToolTip,
       hidesSensitiveContent: hidesSensitiveContent
     )

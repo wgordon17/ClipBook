@@ -1,5 +1,6 @@
 @testable import ClipBook
 import AppKit
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -2306,6 +2307,26 @@ extension SharedProcessStateTests {
             #expect(!afterEditHeader.hasFormatting)
             #expect(try spyStore.base.loadingContent(of: afterEditHeader, scope: .body).text == edited40KB)
 
+            // 7b. Transforming a large unloaded clip with off-window hidden Unicode invalidates HiddenUnicodeCache.
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+            let offWindowBidiText = String(repeating: "a", count: 9_999) + "\u{202E}"
+            let offWindowSaved = try spyStore.saveAndReconcileItem(
+                ClipboardItem.fixture(kind: .text, text: offWindowBidiText, copiedAt: baseTime.addingTimeInterval(85)),
+                convertingExternalAssets: true
+            )
+            harness.coordinator.loadHistory(sweepsCaches: false)
+            let offWindowLoaded = try spyStore.base.loadingContent(of: offWindowSaved, scope: .body)
+            #expect(HiddenUnicodeCache.report(for: offWindowLoaded).hasAlert)
+            let offWindowUnloaded = try #require(harness.currentItem(offWindowSaved.id))
+            #expect(!offWindowUnloaded.isContentLoaded)
+            #expect(HiddenUnicodeCache.report(for: offWindowUnloaded).hasAlert)
+
+            harness.coordinator.transform(offWindowUnloaded, using: .removeHiddenUnicode)
+            let cleanedUnloaded = try #require(harness.currentItem(offWindowSaved.id))
+            #expect(!cleanedUnloaded.isContentLoaded)
+            #expect(!HiddenUnicodeCache.report(for: cleanedUnloaded).hasAlert)
+
             // Blank edit moves to Trash; Undo and explicit putBack keep headers unloaded while preserving 40 KB body.
             harness.coordinator.editContent(afterEditHeader, text: "   \n ")
             #expect(harness.currentItem(editableHeader.id) == nil)
@@ -2813,6 +2834,777 @@ extension SharedProcessStateTests {
 
             harness.coordinator.start()
             #expect(!FileManager.default.fileExists(atPath: preCrashFile.path), "AppCoordinator.start must scrub pre-crash drag copies for its support directory")
+        }
+
+        @Test
+        @MainActor
+        func autoLoadsLinkPreviewSkipsFlaggedLookalikes() {
+            let lookalike = ClipboardItem.fixture(kind: .link, text: "https://p\u{0430}ypal.com")
+            let percentEncoded = ClipboardItem.fixture(kind: .link, text: "https://p%D0%B0ypal.com")
+            let clean = ClipboardItem.fixture(kind: .link, text: "https://example.com")
+
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: lookalike, showsPreviews: true))
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: percentEncoded, showsPreviews: true))
+            #expect(AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: true))
+            #expect(!AppCoordinator.autoLoadsLinkPreview(for: clean, showsPreviews: false))
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func loadLinkPreviewIfNeededSkipsUnloadedLargeItemWithLateHomoglyphHost() async throws {
+            final class CountingURLProtocol: URLProtocol, @unchecked Sendable {
+                nonisolated(unsafe) static var requestCount = 0
+                override class func canInit(with request: URLRequest) -> Bool {
+                    requestCount += 1
+                    return true
+                }
+                override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+                override func startLoading() {
+                    client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                }
+                override func stopLoading() {}
+            }
+
+            let harness = try TestSupport.makeTestCoordinator(configureInitialPreferences: {
+                $0.showPreviewForLinks = true
+            })
+            defer { harness.cleanup() }
+
+            CountingURLProtocol.requestCount = 0
+            let stubConfig = URLSessionConfiguration.ephemeral
+            stubConfig.protocolClasses = [CountingURLProtocol.self]
+            let stubSession = URLSession(configuration: stubConfig)
+            defer { stubSession.invalidateAndCancel() }
+            harness.coordinator.linkPreviewFetcher = LinkPreviewFetcher(session: stubSession)
+
+            let largeHomoglyphURL = "https://" + String(repeating: "u", count: 20_000) + "@p\u{0430}ypal.com/late-homoglyph-preview"
+            #expect(largeHomoglyphURL.utf16.count > ClipboardItem.textPreviewMaxUTF16Length)
+            let item = ClipboardItem.fixture(kind: .link, text: largeHomoglyphURL)
+            try harness.seedHistory([item])
+
+            let seededHeader = try #require(harness.model.items.first { $0.id == item.id })
+            #expect(!seededHeader.isContentLoaded)
+            #expect(seededHeader.browserURL == nil)
+
+            harness.coordinator.loadLinkPreviewIfNeeded(for: seededHeader)
+            // The loaded link is too long to check in place, so it is checked in the
+            // background, and no page is fetched when the check alerts.
+            let task = try #require(harness.coordinator.linkPreviewTasksByItemID[item.id])
+            await task.value
+            #expect(harness.coordinator.linkPreviewTasksByItemID[item.id] == nil)
+
+            // The alerting link is remembered, so loading the list again does not check
+            // it again in the background; an edit of the item forgets it.
+            let context = HiddenUnicodeCache.context
+            #expect(HiddenUnicodeCache.isKnownAlertingLink(itemID: item.id, context: context))
+            harness.coordinator.loadLinkPreviewIfNeeded(for: seededHeader)
+            #expect(harness.coordinator.linkPreviewTasksByItemID[item.id] == nil)
+            HiddenUnicodeCache.invalidate(itemID: item.id)
+            #expect(!HiddenUnicodeCache.isKnownAlertingLink(itemID: item.id, context: context))
+
+            let stored = try #require(try harness.historyStore.fetchAll().first { $0.id == item.id })
+            #expect(stored.linkPreviewDetails == nil)
+            let modelItem = try #require(harness.model.items.first { $0.id == item.id })
+            #expect(modelItem.linkPreviewDetails == nil)
+            #expect(CountingURLProtocol.requestCount == 0)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func loadLinkPreviewIfNeededFetchesLongCleanLinkAfterBackgroundCheck() async throws {
+            final class CountingURLProtocol: URLProtocol, @unchecked Sendable {
+                nonisolated(unsafe) static var requestCount = 0
+                override class func canInit(with request: URLRequest) -> Bool {
+                    requestCount += 1
+                    return true
+                }
+                override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+                override func startLoading() {
+                    client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                }
+                override func stopLoading() {}
+            }
+
+            let harness = try TestSupport.makeTestCoordinator(configureInitialPreferences: {
+                $0.showPreviewForLinks = true
+            })
+            defer { harness.cleanup() }
+
+            CountingURLProtocol.requestCount = 0
+            let stubConfig = URLSessionConfiguration.ephemeral
+            stubConfig.protocolClasses = [CountingURLProtocol.self]
+            let stubSession = URLSession(configuration: stubConfig)
+            defer { stubSession.invalidateAndCancel() }
+            harness.coordinator.linkPreviewFetcher = LinkPreviewFetcher(session: stubSession)
+
+            let longCleanURL = "https://example.com/?q=" + String(repeating: "a", count: 20_000)
+            #expect(longCleanURL.utf16.count > HiddenUnicodeCache.synchronousScanUTF16Limit)
+            let item = ClipboardItem.fixture(kind: .link, text: longCleanURL)
+            try harness.seedHistory([item])
+            let seededHeader = try #require(harness.model.items.first { $0.id == item.id })
+
+            harness.coordinator.loadLinkPreviewIfNeeded(for: seededHeader)
+            #expect(CountingURLProtocol.requestCount == 0)
+            let task = try #require(harness.coordinator.linkPreviewTasksByItemID[item.id])
+            await task.value
+
+            #expect(CountingURLProtocol.requestCount > 0)
+        }
+    }
+
+    @Suite
+    struct SuspiciousUnicodeAlertTests {
+        @Test
+        @MainActor
+        func capturingSuspiciousUnicodeSetsWarningAndHighlightsIcon() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+        }
+
+        @Test
+        @MainActor
+        func capturingVisibleOnlyZeroWidthDoesNotAlertOrHighlight() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let zeroWidthItem = ClipboardItem.fixture(text: "pay\u{200B}pal")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: zeroWidthItem,
+                updatedItems: []
+            )
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func capturingSuspiciousUnicodeWithWarningDisabledDoesNotAlert() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @MainActor
+        private func capture(_ text: String, in harness: TestCoordinatorHarness) async -> Bool {
+            var delivered = false
+            let cancellable = harness.coordinator.capturedClipboardItems.sink { _ in delivered = true }
+            defer { cancellable.cancel() }
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: ClipboardItem.fixture(text: text),
+                updatedItems: []
+            )
+            return await TestSupport.waitUntil { delivered }
+        }
+
+        @Test
+        @MainActor
+        func suspiciousCapturePlaysConfiguredAlertSoundAndNotCopySound() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let alertURL = try #require(SystemSound.url(named: soundName))
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = true
+            harness.model.preferences.playSoundOnCopy = true
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(await TestSupport.waitUntil { recorder.urls.count == 1 })
+            #expect(recorder.urls == [alertURL])
+            #expect(recorder.resources.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func suspiciousCaptureAlertsEvenWhenSoundEffectsAreOff() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = false
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(await TestSupport.waitUntil { recorder.urls.count == 1 })
+            #expect(recorder.resources.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func cleanCapturePlaysCopySoundWithoutAlert() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = true
+            harness.model.preferences.playSoundOnCopy = true
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            #expect(await capture("hello world", in: harness))
+            #expect(recorder.resources == ["copy"])
+            #expect(recorder.urls.isEmpty)
+            #expect(highlightCount == 0)
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+        }
+
+        @Test
+        @MainActor
+        func cleanCaptureWithCopySoundDisabledIsSilent() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = true
+            harness.model.preferences.playSoundOnCopy = false
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+
+            #expect(await capture("hello world", in: harness))
+            #expect(recorder.resources.isEmpty)
+            #expect(recorder.urls.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func suspiciousCaptureWithWarningDisabledUsesCopySoundNotAlert() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = true
+            harness.model.preferences.playSoundOnCopy = true
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(recorder.resources == ["copy"])
+            #expect(recorder.urls.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func emptyAlertSoundNameIsSilentButStillWarns() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.model.preferences.soundEffectsEnabled = true
+            harness.model.preferences.playSoundOnCopy = true
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(recorder.resources.isEmpty)
+            #expect(recorder.urls.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func visibleHistorySuppressesPersistentWarningButStillAlerts() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let soundName = try #require(SystemSound.names().first)
+            let recorder = RecordingSoundPlayer()
+            harness.coordinator.soundService = SoundService(player: recorder)
+            harness.coordinator.historyVisibilityOverrideForTesting = true
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = soundName
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+            #expect(recorder.urls == [SystemSound.url(named: soundName)])
+        }
+
+        @Test
+        @MainActor
+        func hiddenHistoryKeepsPersistentWarning() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.soundService = SoundService(player: RecordingSoundPlayer())
+            harness.coordinator.historyVisibilityOverrideForTesting = false
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            #expect(await capture("if (x\u{202E}) {}", in: harness))
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+        }
+
+        #if DEBUG
+        @Test
+        @MainActor
+        func lockedStoreClearsHiddenUnicodeCacheAndWarning() async throws {
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let dir = workspace.appendingPathComponent("LockedAlertStore", isDirectory: true)
+                let keyProvider = InMemoryDatabaseKeyProvider()
+                do {
+                    let seedStore = GRDBHistoryStore(directory: dir, keyProvider: keyProvider)
+                    defer { seedStore.close() }
+                    _ = try seedStore.fetchAll()
+                }
+                keyProvider.setError(.encryptionKeyUnavailable(.interactionNotAllowed))
+                let harness = try TestSupport.makeTestCoordinator(
+                    supportDirectory: dir,
+                    keyProvider: keyProvider,
+                    probeStoreBeforeInit: true
+                )
+                defer { harness.cleanup() }
+                #expect(harness.model.storeLockState == .locked(.interactionNotAllowed))
+
+                let text = "if (x\u{202E}) {}"
+                HiddenUnicodeCache.removeAll()
+                #expect(TestSupport.expectsCacheHit(
+                    prime: { _ = HiddenUnicodeCache.report(forText: text) },
+                    probe: { _ = HiddenUnicodeCache.report(forText: text) }
+                ))
+                harness.model.hasSuspiciousUnicodeWarning = true
+
+                #expect(!harness.coordinator.retryUnlockHistoryStore())
+
+                #expect(!harness.model.hasSuspiciousUnicodeWarning)
+                let beforeRescan = HiddenUnicodeCache.scannedUTF16UnitsForTesting
+                _ = HiddenUnicodeCache.report(forText: text)
+                #expect(HiddenUnicodeCache.scannedUTF16UnitsForTesting > beforeRescan)
+            }
+        }
+        #endif
+
+        @Test
+        @MainActor
+        func historyPanelDidShowSynchronouslyClearsWarning() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+
+            harness.coordinator.historyPanelDidShow.send()
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+        }
+
+        @Test
+        @MainActor
+        func disablingWarningInPreferencesAndSavingClearsWarning() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+
+            let rloItem = ClipboardItem.fixture(text: "if (x\u{202E}) {}")
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: rloItem,
+                updatedItems: []
+            )
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.coordinator.savePreferences()
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+        }
+
+        // Longer than `HiddenUnicodeCache.synchronousScanUTF16Limit`, so it is
+        // scanned in the background.
+        private static let longSuspiciousText = String(repeating: "a", count: 20_000) + "\nif (x\u{202E}) {}"
+
+        @Test
+        @MainActor
+        func capturingLongSuspiciousTextAlertsAfterBackgroundScan() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            await task.value
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+            #expect(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id] == nil)
+        }
+
+        @Test
+        @MainActor
+        func longSuspiciousCaptureDoesNotAlertAfterWarningTurnedOff() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.coordinator.savePreferences()
+            await task.value
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func longSuspiciousCaptureDoesNotAlertAfterItemDeleted() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            harness.model.remove([item.id])
+            await task.value
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func recapturingSameItemCancelsEarlierScan() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let firstTask = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            #expect(firstTask.isCancelled)
+            let secondTask = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            await firstTask.value
+            await secondTask.value
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+        }
+
+        // An open store does not lock again in tests, so the store starts locked:
+        // the capture still starts a background check, and its result is dropped.
+        @Test
+        @MainActor
+        func longSuspiciousCaptureDoesNotAlertWhileStoreIsLocked() async throws {
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let dir = workspace.appendingPathComponent("LockedLongAlertStore", isDirectory: true)
+                let keyProvider = InMemoryDatabaseKeyProvider()
+                do {
+                    let seedStore = GRDBHistoryStore(directory: dir, keyProvider: keyProvider)
+                    defer { seedStore.close() }
+                    _ = try seedStore.fetchAll()
+                }
+                keyProvider.setError(.encryptionKeyUnavailable(.interactionNotAllowed))
+                let harness = try TestSupport.makeTestCoordinator(
+                    supportDirectory: dir,
+                    keyProvider: keyProvider,
+                    probeStoreBeforeInit: true
+                )
+                defer { harness.cleanup() }
+                #expect(harness.historyStore.lockState == .locked(.interactionNotAllowed))
+
+                harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+                harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+                var highlightCount = 0
+                harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+                let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+                harness.coordinator.pasteboardMonitor(
+                    harness.clipboardMonitor,
+                    didCapture: item,
+                    updatedItems: []
+                )
+                let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+                await task.value
+
+                #expect(!harness.model.hasSuspiciousUnicodeWarning)
+                #expect(highlightCount == 0)
+            }
+        }
+
+        @Test
+        @MainActor
+        func longSensitiveSuspiciousCaptureAlertsWithoutCachingReport() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText, sensitivity: .sensitive)
+            let context = HiddenUnicodeCache.context
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            await task.value
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+            #expect(!HiddenUnicodeCache.hasCachedReport(
+                forText: Self.longSuspiciousText,
+                cacheID: item.id.uuidString,
+                context: context
+            ))
+        }
+
+        @Test
+        @MainActor
+        func longCapturedItemWithCachedReportAlertsInPlace() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            let context = HiddenUnicodeCache.context
+            #expect(HiddenUnicodeCache.report(for: item, context: context).hasAlert)
+            #expect(HiddenUnicodeCache.hasCachedReport(
+                forText: Self.longSuspiciousText,
+                cacheID: item.id.uuidString,
+                context: context
+            ))
+
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+
+            #expect(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id] == nil)
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 1)
+            HiddenUnicodeCache.invalidate(itemID: item.id)
+        }
+
+        @Test
+        @MainActor
+        func longCaptureWithLateAlertRefreshesItsRowAfterBackgroundScan() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var refreshedIDs: [UUID] = []
+            let subscription = harness.coordinator.hiddenUnicodeReportDidChange.sink { refreshedIDs.append($0) }
+            defer { subscription.cancel() }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            let context = HiddenUnicodeCache.context
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            // The row holds the unloaded header, whose window misses the alert until
+            // the background result is cached.
+            let header = try #require(harness.model.items.first { $0.id == item.id })
+            #expect(!header.isContentLoaded)
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            await task.value
+
+            #expect(refreshedIDs == [item.id])
+            #expect(HiddenUnicodeCache.report(for: header, context: context).hasAlert)
+            HiddenUnicodeCache.invalidate(itemID: item.id)
+        }
+
+        @Test
+        @MainActor
+        func longCaptureInvalidatedDuringScanAlertsWithoutCaching() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var refreshedIDs: [UUID] = []
+            let subscription = harness.coordinator.hiddenUnicodeReportDidChange.sink { refreshedIDs.append($0) }
+            defer { subscription.cancel() }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            let context = HiddenUnicodeCache.context
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            // An edit saving other text invalidates the item while its scan runs.
+            HiddenUnicodeCache.invalidate(itemID: item.id)
+            await task.value
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(refreshedIDs.isEmpty)
+            #expect(!HiddenUnicodeCache.hasCachedReport(
+                forText: Self.longSuspiciousText,
+                cacheID: item.id.uuidString,
+                context: context
+            ))
+        }
+
+        @Test
+        @MainActor
+        func clearingHistoryCancelsBackgroundSuspiciousUnicodeScans() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+
+            let item = ClipboardItem.fixture(text: Self.longSuspiciousText)
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor,
+                didCapture: item,
+                updatedItems: []
+            )
+            let task = try #require(harness.coordinator.suspiciousUnicodeScanTasksByItemID[item.id])
+            #expect(harness.coordinator.clearHistory())
+            #expect(task.isCancelled)
+            #expect(harness.coordinator.suspiciousUnicodeScanTasksByItemID.isEmpty)
+            await task.value
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            #expect(highlightCount == 0)
+        }
+
+        @Test
+        @MainActor
+        func statusBarImageNamePrioritizesWarningAndAssetExistsInTestHost() {
+            #expect(AppDelegate.statusBarImageName(isPaused: false, hasWarning: true) == "WarningStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: true, hasWarning: true) == "WarningStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: true, hasWarning: false) == "PausedStatusBarIcon")
+            #expect(AppDelegate.statusBarImageName(isPaused: false, hasWarning: false) == "StatusBarIcon")
+            #expect(NSImage(named: "WarningStatusBarIcon") != nil)
+        }
+
+        @Test
+        @MainActor
+        func statusItemPresentationShowsWarningOnlyWhenUnlocked() {
+            let unlockedWarning = AppDelegate.statusItemPresentation(
+                isPaused: false,
+                storeLockState: .unlocked,
+                hasSuspiciousUnicodeWarning: true
+            )
+            #expect(unlockedWarning.label == L10n.string("ClipBook — a recent copy contains suspicious hidden characters"))
+            #expect(unlockedWarning.hasWarning)
+            #expect(!unlockedWarning.isPausedIcon)
+
+            let lockedWithWarning = AppDelegate.statusItemPresentation(
+                isPaused: false,
+                storeLockState: .locked(.interactionNotAllowed),
+                hasSuspiciousUnicodeWarning: true
+            )
+            let lockedTitle = PersistenceErrorLocalization.statusTitle(for: .locked(.interactionNotAllowed))
+            #expect(lockedWithWarning.label == "ClipBook — \(lockedTitle)")
+            #expect(!lockedWithWarning.hasWarning)
+            #expect(lockedWithWarning.isPausedIcon)
         }
     }
 }

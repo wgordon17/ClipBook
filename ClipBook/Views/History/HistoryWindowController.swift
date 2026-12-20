@@ -426,6 +426,13 @@ final class HistoryContentViewController: NSViewController {
 
     reloadListOnChange(of: model.$tags)
 
+    coordinator.hiddenUnicodeReportDidChange
+      .receive(on: RunLoop.main)
+      .sink { [weak self] itemID in
+        self?.listPaneView.reloadRow(forItemID: itemID)
+      }
+      .store(in: &cancellables)
+
     model.$selectedItemID
       .receive(on: RunLoop.main)
       .sink { [weak self] _ in
@@ -501,6 +508,8 @@ final class HistoryContentViewController: NSViewController {
       .sink { [weak self] _ in
         self?.historyToolbar?.refreshLocalization()
         self?.previewPane.refreshLocalization()
+        self?.previewPaneController?.refreshLocalization()
+        self?.previewSheetController?.refreshLocalization()
         self?.reloadListIfNeeded()
       }
       .store(in: &cancellables)
@@ -1489,6 +1498,9 @@ final class HistoryContentViewController: NSViewController {
       loadContent: makeContentLoader()
     )
     dialogController.highlightsSyntax = model.preferences.highlightCodeSyntax
+    dialogController.onHiddenUnicodeReportChange = { [weak self] itemID in
+      self?.coordinator.hiddenUnicodeReportDidChange.send(itemID)
+    }
     let dialogWindow = NSWindow(contentViewController: dialogController)
     // The sheet style is set up front: beginSheet adds it otherwise, and that
     // change takes the height of the hidden title bar away from the content,
@@ -2025,6 +2037,9 @@ final class HistoryContentViewController: NSViewController {
       controller.detailsArrangement = previewPaneDetailsArrangement(showsPreview: showsPreview)
       controller.onContentFocusLost = { [weak self] in
         self?.listPaneView.focusTableView()
+      }
+      controller.onHiddenUnicodeReportChange = { [weak self] itemID in
+        self?.coordinator.hiddenUnicodeReportDidChange.send(itemID)
       }
       controller.onCancel = { [weak self] in
         self?.listPaneView.focusTableView()
@@ -2585,6 +2600,7 @@ final class HistoryContentViewController: NSViewController {
   }
 
   private func evictRenderedMediaCaches(for item: ClipboardItem) {
+    HiddenUnicodeCache.removeAll()
     SVGImageRenderer.shared.removeRendering(for: item.id)
     if let assetPath = item.assetPath {
       ImageAssetThumbnailLoader.shared.removeThumbnails(forPath: assetPath)
@@ -2604,6 +2620,7 @@ final class HistoryContentViewController: NSViewController {
     guard !ids.isEmpty else {
       return
     }
+    HiddenUnicodeCache.removeAll()
     for id in ids {
       SVGImageRenderer.shared.removeRendering(for: id)
     }

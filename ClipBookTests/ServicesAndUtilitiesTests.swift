@@ -995,4 +995,117 @@ extension SharedProcessStateTests {
             }
         }
     }
+
+    @Suite
+    struct SystemSoundAndSoundServiceTests {
+        @Test
+        func systemSoundNamesAndURLResolution() {
+            let names = SystemSound.names()
+            #expect(names.contains("Basso"))
+            for name in names {
+                #expect(SystemSound.url(named: name) != nil)
+            }
+
+            #expect(SystemSound.url(named: "NoSuchSound") == nil)
+
+            let invalidInputs = [
+                "",
+                ".",
+                ".hidden",
+                "../Funk",
+                "../../etc/passwd",
+                "/System/Library/Sounds/Basso",
+                "Sub\\Basso",
+                "Basso\0"
+            ]
+            for input in invalidInputs {
+                #expect(SystemSound.url(named: input) == nil)
+            }
+        }
+
+        @Test
+        func pickerNamesKeepsAnOrphanedSelectionAndNothingElse() {
+            let installed = ["Basso", "Funk", "Glass"]
+
+            #expect(SystemSound.pickerNames(available: installed, selected: "Funk") == installed)
+            #expect(SystemSound.pickerNames(available: installed, selected: "") == installed)
+            #expect(
+                SystemSound.pickerNames(available: installed, selected: "Removed")
+                    == ["Basso", "Funk", "Glass", "Removed"]
+            )
+            #expect(SystemSound.pickerNames(available: [], selected: "Removed") == ["Removed"])
+            #expect(SystemSound.pickerNames(available: [], selected: "") == [])
+        }
+
+        @Test
+        func systemSoundContainmentRejectsExternalSymlinksAndDirectories() throws {
+            try TestSupport.withTemporaryDirectory { tempDir in
+                let soundsDir = tempDir.appendingPathComponent("Sounds", isDirectory: true)
+                let outsideDir = tempDir.appendingPathComponent("Outside", isDirectory: true)
+                try FileManager.default.createDirectory(at: soundsDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+                let outsideFile = outsideDir.appendingPathComponent("Outside.aiff")
+                try Data("outside".utf8).write(to: outsideFile)
+
+                let symlinkURL = soundsDir.appendingPathComponent("Escaped.aiff")
+                try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: outsideFile)
+
+                let fakeDirectoryURL = soundsDir.appendingPathComponent("Fake.aiff", isDirectory: true)
+                try FileManager.default.createDirectory(at: fakeDirectoryURL, withIntermediateDirectories: true)
+
+                let validFileURL = soundsDir.appendingPathComponent("Valid.aiff")
+                try Data("valid".utf8).write(to: validFileURL)
+
+                #expect(SystemSound.url(named: "Escaped", directory: soundsDir) == nil)
+                #expect(SystemSound.url(named: "Fake", directory: soundsDir) == nil)
+                #expect(
+                    SystemSound.url(named: "Valid", directory: soundsDir)
+                        == validFileURL.resolvingSymlinksInPath().standardizedFileURL
+                )
+            }
+        }
+
+        @Test
+        @MainActor
+        func playSystemSoundIgnoresMissingAndEmptyNames() {
+            let recorder = RecordingSoundPlayer()
+            let service = SoundService(player: recorder)
+            service.playSystemSound(named: "NoSuchSound")
+            service.playSystemSound(named: "")
+            service.playSystemSound(named: "../Sounds/Glass")
+            #expect(recorder.urls.isEmpty)
+            #expect(recorder.resources.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func playSystemSoundPlaysResolvedURLForExistingName() throws {
+            let name = try #require(SystemSound.names().first)
+            let expected = try #require(SystemSound.url(named: name))
+            let recorder = RecordingSoundPlayer()
+            SoundService(player: recorder).playSystemSound(named: name)
+            #expect(recorder.urls == [expected])
+            #expect(recorder.resources.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func playEffectForwardsBundleResourceName() {
+            let recorder = RecordingSoundPlayer()
+            SoundService(player: recorder).play(.selectionAdd)
+            #expect(recorder.resources == ["selection-add"])
+            #expect(recorder.urls.isEmpty)
+        }
+
+        @Test
+        func leadingWhitespacePredicateExcludesVerticalTabFormFeedAndNextLine() throws {
+            #expect(try !#require(Unicode.Scalar(0x0B)).isSkippableLeadingWhitespace)
+            #expect(try !#require(Unicode.Scalar(0x0C)).isSkippableLeadingWhitespace)
+            #expect(try !#require(Unicode.Scalar(0x85)).isSkippableLeadingWhitespace)
+            #expect(try #require(Unicode.Scalar(0x20)).isSkippableLeadingWhitespace)
+            #expect(try #require(Unicode.Scalar(0x3000)).isSkippableLeadingWhitespace)
+            #expect(try !#require(Unicode.Scalar(0x41)).isSkippableLeadingWhitespace)
+        }
+    }
 }

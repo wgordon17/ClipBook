@@ -402,6 +402,7 @@ nonisolated extension HistoryStoreCacheHooks {
     },
     removeAllSensitiveContentCaches: {
       SensitiveContent.removeAll()
+      HiddenUnicodeCache.removeAll()
     }
   )
 }
