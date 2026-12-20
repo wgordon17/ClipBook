@@ -77,6 +77,17 @@ enum ClipboardTextTransform: CaseIterable {
   case removeLineBreaks
   case removeEmptyLines
   case trimSurroundingWhitespaces
+  case escapeMarkdown
+  case unescapeMarkdown
+  case csvToMarkdownTable
+  case wrapInCodeBlock
+  case wrapInInlineCode
+  case markdownBlockquote
+  case markdownTaskList
+  case convertToMarkdown
+  case markdownToHTML
+  case markdownToRichText
+  case cronToHumanReadable
 
   // Menus and the command palette both list the transforms in the order of
   // their names, in whichever language the app is running in.
@@ -243,6 +254,28 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Remove Empty Lines")
     case .trimSurroundingWhitespaces:
       return L10n.string("Trim Surrounding Whitespaces")
+    case .escapeMarkdown:
+      return L10n.string("Escape Markdown")
+    case .unescapeMarkdown:
+      return L10n.string("Unescape Markdown")
+    case .csvToMarkdownTable:
+      return L10n.string("CSV to Markdown Table")
+    case .wrapInCodeBlock:
+      return L10n.string("Wrap in Code Block")
+    case .wrapInInlineCode:
+      return L10n.string("Wrap in Inline Code")
+    case .markdownBlockquote:
+      return L10n.string("Markdown Blockquote")
+    case .markdownTaskList:
+      return L10n.string("Markdown Task List")
+    case .convertToMarkdown:
+      return L10n.string("Convert to Markdown")
+    case .markdownToHTML:
+      return L10n.string("Markdown to HTML")
+    case .markdownToRichText:
+      return L10n.string("Markdown to Rich Text")
+    case .cronToHumanReadable:
+      return L10n.string("Cron to Human Readable")
     }
   }
 
@@ -398,6 +431,28 @@ enum ClipboardTextTransform: CaseIterable {
       return L10n.string("Collapse consecutive empty lines into one.")
     case .trimSurroundingWhitespaces:
       return L10n.string("Remove whitespace from the beginning and end.")
+    case .escapeMarkdown:
+      return L10n.string("Escape special Markdown characters with backslashes.")
+    case .unescapeMarkdown:
+      return L10n.string("Remove backslash escapes from Markdown characters.")
+    case .csvToMarkdownTable:
+      return L10n.string("Convert CSV or TSV rows into a Markdown table.")
+    case .wrapInCodeBlock:
+      return L10n.string("Wrap the text in a fenced Markdown code block.")
+    case .wrapInInlineCode:
+      return L10n.string("Wrap the text in Markdown inline code backticks.")
+    case .markdownBlockquote:
+      return L10n.string("Add a Markdown blockquote prefix to each line.")
+    case .markdownTaskList:
+      return L10n.string("Add a Markdown task list checkbox to each line.")
+    case .convertToMarkdown:
+      return L10n.string("Convert rich text or HTML into Markdown.")
+    case .markdownToHTML:
+      return L10n.string("Convert Markdown into HTML markup.")
+    case .markdownToRichText:
+      return L10n.string("Convert Markdown into formatted rich text.")
+    case .cronToHumanReadable:
+      return L10n.string("Convert a cron schedule expression into human-readable text.")
     }
   }
 
@@ -556,6 +611,29 @@ enum ClipboardTextTransform: CaseIterable {
       return Self.collapsingEmptyLines(in: text)
     case .trimSurroundingWhitespaces:
       return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    case .escapeMarkdown:
+      return Self.escapeMarkdown(text)
+    case .unescapeMarkdown:
+      return Self.unescapeMarkdown(text)
+    case .csvToMarkdownTable:
+      return Self.csvToMarkdownTable(text)
+    case .wrapInCodeBlock:
+      return Self.wrapInCodeBlock(text)
+    case .wrapInInlineCode:
+      return Self.wrapInInlineCode(text)
+    case .markdownBlockquote:
+      return Self.markdownBlockquote(text)
+    case .markdownTaskList:
+      return Self.markdownTaskList(text)
+    case .convertToMarkdown:
+      return Self.convertToMarkdown(text)
+    case .markdownToHTML:
+      return Self.markdownToHTML(text)
+    case .markdownToRichText:
+      let plainText = Self.markdownToPlainText(text)
+      return plainText.isEmpty ? Self.stripMarkdown(text) : plainText
+    case .cronToHumanReadable:
+      return Self.cronToHumanReadable(text)
     }
   }
 
@@ -565,7 +643,7 @@ enum ClipboardTextTransform: CaseIterable {
     return characters
   }()
 
-  private static func lines(in text: String) -> [String] {
+  nonisolated static func lines(in text: String) -> [String] {
     text
       .replacingOccurrences(of: "\r\n", with: "\n")
       .replacingOccurrences(of: "\r", with: "\n")
@@ -708,7 +786,7 @@ enum ClipboardTextTransform: CaseIterable {
     return result
   }
 
-  private static func trimmingTrailingWhitespaces(from line: String) -> String {
+  nonisolated static func trimmingTrailingWhitespaces(from line: String) -> String {
     var result = line
     while let last = result.unicodeScalars.last, CharacterSet.whitespaces.contains(last) {
       result.removeLast()
@@ -749,7 +827,7 @@ enum ClipboardTextTransform: CaseIterable {
     return result
   }
 
-  private static func htmlEncoded(_ text: String) -> String {
+  nonisolated static func htmlEncoded(_ text: String) -> String {
     text
       .replacingOccurrences(of: "&", with: "&amp;")
       .replacingOccurrences(of: "\"", with: "&quot;")
@@ -758,31 +836,40 @@ enum ClipboardTextTransform: CaseIterable {
       .replacingOccurrences(of: ">", with: "&gt;")
   }
 
-  nonisolated static func decodeHTMLEntities(_ text: String) -> String {
-    let namedEntities: [String: String] = [
-      "nbsp": "\u{00A0}",
-      "mdash": "—",
-      "ndash": "–",
-      "hellip": "…",
-      "copy": "©",
-      "reg": "®",
-      "trade": "™",
-      "lsquo": "‘",
-      "rsquo": "’",
-      "ldquo": "“",
-      "rdquo": "”",
-      "bull": "•",
-      "quot": "\"",
-      "apos": "'",
-      "lt": "<",
-      "gt": ">",
-      "amp": "&"
-    ]
+  private nonisolated static let htmlNamedEntities: [String: String] = [
+    "nbsp": "\u{00A0}",
+    "mdash": "—",
+    "ndash": "–",
+    "hellip": "…",
+    "copy": "©",
+    "reg": "®",
+    "trade": "™",
+    "lsquo": "‘",
+    "rsquo": "’",
+    "ldquo": "“",
+    "rdquo": "”",
+    "bull": "•",
+    "quot": "\"",
+    "apos": "'",
+    "lt": "<",
+    "gt": ">",
+    "amp": "&",
+    "colon": ":",
+    "Tab": "\t",
+    "tab": "\t",
+    "NewLine": "\n",
+    "newline": "\n"
+  ]
 
+  private nonisolated static let htmlEntityRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));"#
+  )
+
+  nonisolated static func decodeHTMLEntities(_ text: String) -> String {
     // Single pass: every entity is decoded exactly once, so the output of one
     // decode (e.g. the "&lt;" in "&#38;lt;") is never decoded again.
     guard text.contains("&"),
-          let regex = try? NSRegularExpression(pattern: #"&(?:#([0-9]+)|#x([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));"#) else {
+          let regex = htmlEntityRegex else {
       return text
     }
 
@@ -796,7 +883,7 @@ enum ClipboardTextTransform: CaseIterable {
       } else if match.range(at: 2).location != NSNotFound {
         replacement = htmlEntityScalar(nsText.substring(with: match.range(at: 2)), radix: 16)
       } else {
-        replacement = namedEntities[nsText.substring(with: match.range(at: 3))]
+        replacement = htmlNamedEntities[nsText.substring(with: match.range(at: 3))]
       }
 
       guard let replacement else {
@@ -856,7 +943,7 @@ enum ClipboardTextTransform: CaseIterable {
       .replacingOccurrences(of: "…", with: "...")
   }
 
-  private static func stripMarkdown(_ text: String) -> String {
+  private nonisolated static func stripMarkdown(_ text: String) -> String {
     var result = text
     result = replacingMatches(in: result, pattern: #"!\[([^\]]*)\]\([^)]+\)"#, with: "$1")
     result = replacingMatches(in: result, pattern: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1")
@@ -898,7 +985,7 @@ enum ClipboardTextTransform: CaseIterable {
     }
   }
 
-  private static func replacingMatches(in text: String, pattern: String, with replacement: String) -> String {
+  private nonisolated static func replacingMatches(in text: String, pattern: String, with replacement: String) -> String {
     guard let regex = try? NSRegularExpression(pattern: pattern) else {
       return text
     }
@@ -965,7 +1052,7 @@ enum ClipboardTextTransform: CaseIterable {
       .joined(separator: " ")
   }
 
-  private static func collapsingWhitespace(in text: String) -> String {
+  nonisolated static func collapsingWhitespace(in text: String) -> String {
     text
       .components(separatedBy: .whitespacesAndNewlines)
       .filter { !$0.isEmpty }
@@ -1018,5 +1105,22 @@ enum ClipboardTextTransform: CaseIterable {
     }
 
     return String(text[captureRange])
+  }
+
+
+  nonisolated static func cronToHumanReadable(_ text: String) -> String {
+    if let cron = CronExpression(text) {
+      return cron.humanDescription
+    }
+    return Self.lines(in: text).map { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") {
+        return line
+      }
+      if let cron = CronExpression(line) {
+        return cron.humanDescription
+      }
+      return line
+    }.joined(separator: "\n")
   }
 }
