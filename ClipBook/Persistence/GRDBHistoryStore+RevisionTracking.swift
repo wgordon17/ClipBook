@@ -155,7 +155,7 @@ nonisolated extension GRDBHistoryStore {
         }
     }
 
-    private static func blobHashes(in row: Row) -> Set<String> {
+    static func blobHashes(in row: Row) -> Set<String> {
         var hashes: Set<String> = []
         for column in ["textHash", "htmlHash", "rtfHash"] {
             if case .string(let hash) = (row[column] as DatabaseValue).storage {
@@ -573,7 +573,7 @@ nonisolated extension GRDBHistoryStore {
 
     /// Deletes the revision at the sequence and returns the names of the blobs
     /// it referred to, which are then up for collection.
-    private func deleteRevisionRow(in db: Database, clipIDString: String, sequence: Int) throws -> Set<String> {
+    func deleteRevisionRow(in db: Database, clipIDString: String, sequence: Int) throws -> Set<String> {
         let row = try Row.fetchOne(db, sql: """
             SELECT textHash, htmlHash, rtfHash FROM clip_revisions WHERE clipId = ? AND sequence = ?
             """, arguments: [clipIDString, sequence])

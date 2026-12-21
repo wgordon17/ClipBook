@@ -53,6 +53,8 @@ enum PersistenceErrorLocalization {
             return L10n.string("The archive encryption passphrase or key derivation parameters are invalid.")
         case .migrationFailed(let message):
             return L10n.string("Unable to migrate the history database: %@", message)
+        case .requiresSensitiveConfirmation:
+            return L10n.string("This change needs confirmation because the item holds sensitive content.")
         }
     }
 

@@ -165,6 +165,49 @@ nonisolated protocol HistoryStore: Sendable {
         lastAction: ClipboardModificationAction?,
         lastTransformRawValue: String?
     )?
+
+    /// Deletes the revisions of the item, and returns the state it had and the
+    /// revisions deleted, so the clearing can be undone. With
+    /// `hydratingSnapshots` the revisions are read first, which is refused with
+    /// `HistoryStoreError.requiresSensitiveConfirmation`, deleting nothing,
+    /// when any of them is sensitive. Without it nothing is read, so a
+    /// sensitive revision is never opened, and no revision is returned.
+    /// Returns nil when there is no such item.
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> (
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        previousAction: ClipboardModificationAction?,
+        previousTransformRawValue: String?,
+        clearedRevisions: [EncodedRevisionSnapshot]
+    )?
+    /// Makes the revisions of the items keep until they are deleted, and
+    /// returns the headers of the items that had revisions that expired.
+    func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem]
+    /// Whether any item keeps a revision that holds sensitive content.
+    func hasAnySensitiveRevisions() throws -> Bool
+    /// Whether any item keeps more revisions after its original than `limit` allows.
+    func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool
+    /// The most revisions after the original any item keeps.
+    func maxStoredIntermediateRevisions() throws -> Int
+    /// Deletes the revisions `limit` does not keep, from the items in the
+    /// history and in the Trash alike, and returns the headers of the items
+    /// that lost any. No limit but `.off` deletes an original.
+    func pruneRevisions(to limit: RevisionHistoryLimit) throws -> [ClipboardItem]
+    /// Deletes the sensitive revisions of the items, or of every item when
+    /// `clipIDs` is nil, and returns the headers of the items that lost any.
+    func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem]
+    /// Deletes the revisions that expired by `date`, never the item, and
+    /// returns the headers of the items that lost any.
+    func purgeExpiredRevisions(by date: Date) throws -> [ClipboardItem]
+    /// Replaces all revisions of the item, in the history or in the Trash,
+    /// with the given ones, the first of which becomes the original.
+    func replaceRevisions(
+        _ revisions: [ClipboardRevisionSnapshot],
+        for clipID: UUID,
+        modifiedAt: Date?,
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    ) throws -> ClipboardItem?
 }
 
 nonisolated extension HistoryStore {

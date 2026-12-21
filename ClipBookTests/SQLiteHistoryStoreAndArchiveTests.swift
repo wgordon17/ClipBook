@@ -5825,7 +5825,11 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
         @Test
         func revisionColumnsSurviveUpsertSaveAndReconcileAndSetSensitivity() throws {
-            try TestSupport.withTemporaryHistoryStore { store, directory in
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
                 let dbURL = directory.appendingPathComponent("History.sqlite")
                 let item = ClipboardItem.fixture(text: "keep my columns")
                 let untouched = ClipboardItem.fixture(text: "no key yet")
@@ -5847,13 +5851,17 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(id)';") == 1, "\(step)")
                     #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(id)';") == "transform", "\(step)")
                     #expect(try Self.queryText(at: dbURL, "SELECT lastTransformRawValue FROM clips WHERE id = '\(id)';") == "upperCase", "\(step)")
-                    #expect(try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(id)';") == seededKey, "\(step)")
+                }
+                func keyHex(_ id: UUID) throws -> String? {
+                    try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(id.uuidString)';")
                 }
 
                 var retitled = item
                 retitled.title = "Retitled once"
                 try store.upsert(retitled)
                 try assertSeeded("upsert")
+
+                #expect(try keyHex(item.id) == seededKey)
                 let header = try #require(try store.fetchAll().first { $0.id == item.id })
                 #expect(header.revisionCount == 2)
                 #expect(header.hasSensitiveRevisions == true)
@@ -5862,6 +5870,8 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 retitled.title = "Retitled twice"
                 let reconciled = try store.saveAndReconcileItem(retitled, convertingExternalAssets: false)
                 try assertSeeded("saveAndReconcileItem")
+
+                #expect(try keyHex(item.id) == seededKey)
                 #expect(reconciled.revisionCount == 2)
                 #expect(reconciled.hasSensitiveRevisions == true)
                 #expect(reconciled.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
@@ -5869,8 +5879,12 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let marked = try #require(try store.setSensitivity(.sensitive, for: item.id))
                 try assertSeeded("setSensitivity(.sensitive)")
                 #expect(marked.revisionCount == 2)
+                let expectedKey = HistoryCrypto.confidentialContentKey(kind: .text, text: "keep my columns", html: nil, rtfData: nil, keys: keys)
+                #expect(expectedKey.count == 32)
+                #expect(try keyHex(item.id) == expectedKey.map { String(format: "%02X", $0) }.joined())
                 _ = try store.setSensitivity(.notSensitive, for: item.id)
                 try assertSeeded("setSensitivity(.notSensitive)")
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
 
                 // A row with no key gets one when it becomes sensitive.
                 #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(untouched.id.uuidString)';") == 1)
@@ -6619,6 +6633,391 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try store.fetchExportableItemBundle(id: trashed.id, includesRevisions: true) == nil)
                 #expect(try store.fetchExportableItemBundle(id: expiring.id, includesRevisions: false) == nil)
                 #expect(try store.fetchExportableItemBundle(id: UUID(), includesRevisions: false) == nil)
+            }
+        }
+
+        // MARK: Sensitivity, clearing, pruning and expiry
+
+        /// Stores an item and changes its text `mutations` times, so it holds
+        /// `mutations` revisions, the original among them.
+        @discardableResult
+        static func seedRevised(
+            _ store: GRDBHistoryStore,
+            text: String = "start",
+            kind: ClipboardKind = .text,
+            html: String? = nil,
+            sensitivity: ItemSensitivity? = nil,
+            mutations: Int
+        ) throws -> ClipboardItem {
+            let item = ClipboardItem.fixture(kind: kind, text: text, html: html, sensitivity: sensitivity)
+            try store.upsert(item)
+            for step in 1...max(mutations, 1) where mutations > 0 {
+                try mutate(store, item.id) { $0.text = "\(text) v\(step)" }
+            }
+            return item
+        }
+
+        @Test
+        func markingAnItemSensitiveSealsItsPlainRevisionsAndScrubsEarlierPlaintext() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let textCanary = "PLAINCANARY_TEXT_0123456789abcdef"
+                let titleCanary = "PLAINCANARY_TITLE_fedcba9876543210"
+                let htmlCanary = "PLAINCANARY_HTML_aabbccddeeff0011"
+                let item = ClipboardItem.fixture(
+                    kind: .richText, title: titleCanary, text: textCanary, html: "<p>\(htmlCanary)</p>"
+                )
+                try store.upsert(item)
+                try Self.mutate(store, item.id) {
+                    $0.title = nil
+                    $0.text = "changed"
+                    $0.setFormatting(html: nil, rtfData: nil)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0 AND isSensitive = 0 AND integrity IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 2)
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL AND sensitivity = 'sensitive'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%' AND isEncrypted = 1") == 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+
+                store.flushPendingFreePageRelease()
+                for name in ["History.sqlite", "History.sqlite-wal"] {
+                    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name)) else { continue }
+                    for canary in [textCanary, titleCanary, htmlCanary] {
+                        for (label, needle) in Self.rawBytePatterns(for: canary) {
+                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
+                        }
+                    }
+                }
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.text == textCanary)
+                #expect(bundle.revisions.first?.html == "<p>\(htmlCanary)</p>")
+                #expect(bundle.revisions.first?.summary.title == titleCanary)
+                #expect(bundle.revisions.first?.summary.confidentialContentKey?.count == 32)
+            }
+        }
+
+        @Test
+        func sealingRevisionsPromotesTheEarliestSurvivorWhenTheOriginalIsUnreadable() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, text: "seal me", mutations: 3)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revision_blobs SET bytes = X'00'
+                    WHERE hash = (SELECT textHash FROM clip_revisions WHERE sequence = 0);
+                    """)
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 2])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND transformRawValue IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL") == 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 2)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == ["seal me v1", "seal me v2"])
+                #expect(bundle.revisions.map(\.summary.sequence) == [0, 2])
+            }
+        }
+
+        @Test
+        func clearRevisionsRefusesSensitiveHydrationAndDeletesDamagedRowsOtherwise() throws {
+            let secret = ["sk", "-proj-", "CLEAR_SECRET_", "0123456789abcdef"].joined()
+
+            // Hydrating a sensitive revision needs confirmation, and nothing is deleted.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, text: secret, sensitivity: .sensitive, mutations: 2)
+                #expect(throws: HistoryStoreError.requiresSensitiveConfirmation) {
+                    _ = try store.clearRevisions(for: item.id, hydratingSnapshots: true)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 2)
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 2)
+
+                // Without hydration, damaged sealed rows are deleted and nothing is opened.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET integrity = X'0102030405', textHash = '\(String(repeating: "b", count: 300))';")
+                let result = try #require(try store.clearRevisions(for: item.id, hydratingSnapshots: false))
+                #expect(result.clearedRevisions.isEmpty)
+                #expect(result.previousItem.revisionCount == 2)
+                #expect(result.item.revisionCount == nil)
+                #expect(result.item.modifiedAt == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "modifiedAt IS NULL AND lastAction IS NULL AND hasSensitiveRevisions = 0") == 1)
+                #expect(try store.clearRevisions(for: UUID(), hydratingSnapshots: false) == nil)
+            }
+
+            // Hydrating plain revisions skips damaged ones and still deletes them.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, text: "plain clear", mutations: 3)
+                let damaged = "p:" + String(repeating: "0", count: 64)
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(damaged)' WHERE sequence = 1;")
+                let result = try #require(try store.clearRevisions(for: item.id, hydratingSnapshots: true))
+                #expect(result.clearedRevisions.count == 2)
+                #expect(try result.clearedRevisions.map { try $0.decodedSnapshot().text } == ["plain clear", "plain clear v2"])
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+            }
+        }
+
+        @Test
+        func pruningKeepsTheOriginalForEveryLimitButOff() throws {
+            for (limit, expected) in [
+                (RevisionHistoryLimit.originalOnly, [0]),
+                (.revisions(2), [0, 4, 5]),
+            ] {
+                try TestSupport.withTemporaryHistoryStore { store, directory in
+                    let dbURL = directory.appendingPathComponent("History.sqlite")
+                    let item = try Self.seedRevised(store, mutations: 6)
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2, 3, 4, 5])
+                    let headers = try store.pruneRevisions(to: limit)
+                    #expect(headers.map(\.id) == [item.id], "\(limit)")
+                    #expect(headers.first?.revisionCount == expected.count, "\(limit)")
+                    #expect(headers.first?.modifiedAt != nil, "\(limit)")
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == expected, "\(limit)")
+                    #expect(try Self.count(at: dbURL, "clip_revision_blobs") == expected.count, "\(limit)")
+                    #expect(try store.pruneRevisions(to: limit).isEmpty, "\(limit)")
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, mutations: 3)
+                #expect(try store.pruneRevisions(to: .unlimited).isEmpty)
+                let headers = try store.pruneRevisions(to: .off)
+                #expect(headers.map(\.id) == [item.id])
+                #expect(headers.first?.revisionCount == nil)
+                #expect(headers.first?.modifiedAt != nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "edit")
+            }
+        }
+
+        @Test
+        func revisionLimitQueriesReportWhatIsStored() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                for limit in [RevisionHistoryLimit.off, .originalOnly, .revisions(5), .unlimited] {
+                    #expect(try !store.hasRevisionsExceeding(limit: limit), "\(limit)")
+                }
+                #expect(try store.maxStoredIntermediateRevisions() == 0)
+
+                try Self.seedRevised(store, text: "a", mutations: 6)
+                try Self.seedRevised(store, text: "b", mutations: 2)
+                #expect(try store.maxStoredIntermediateRevisions() == 5)
+                #expect(try store.hasRevisionsExceeding(limit: .off))
+                #expect(try store.hasRevisionsExceeding(limit: .originalOnly))
+                #expect(try store.hasRevisionsExceeding(limit: .revisions(4)))
+                #expect(try !store.hasRevisionsExceeding(limit: .revisions(5)))
+                #expect(try !store.hasRevisionsExceeding(limit: .unlimited))
+                #expect(try !store.hasAnySensitiveRevisions())
+            }
+        }
+
+        @Test
+        func purgingSensitiveRevisionsBatchesPastFiveHundredIDsAndPromotesTheOldestSurvivor() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let first = try Self.seedRevised(store, text: "first", mutations: 3)
+                let second = try Self.seedRevised(store, text: "second", mutations: 3)
+                let bystander = try Self.seedRevised(store, text: "bystander", mutations: 3)
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 1 WHERE sequence IN (0, 1);")
+                try Self.exec(at: dbURL, "UPDATE clips SET hasSensitiveRevisions = 1;")
+                #expect(try store.hasAnySensitiveRevisions())
+
+                var ids: Set<UUID> = [first.id, second.id]
+                while ids.count < 1_200 {
+                    ids.insert(UUID())
+                }
+                let headers = try store.purgeSensitiveRevisions(for: ids)
+                #expect(Set(headers.map(\.id)) == [first.id, second.id])
+                for item in [first, second] {
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                    #expect(try Self.queryText(at: dbURL, "SELECT action FROM clip_revisions WHERE clipId = '\(item.id.uuidString)';") == nil)
+                    #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 0)
+                    #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+                    let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.first?.text == "\(item.text ?? "") v2")
+                }
+                #expect(try Self.revisionSequences(at: dbURL, bystander.id) == [0, 1, 2])
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 5)
+
+                #expect(try store.purgeSensitiveRevisions(for: []).isEmpty)
+                let everyone = try store.purgeSensitiveRevisions(for: nil)
+                #expect(everyone.map(\.id) == [bystander.id])
+                #expect(try Self.revisionSequences(at: dbURL, bystander.id) == [0])
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 3)
+                #expect(try !store.hasAnySensitiveRevisions())
+            }
+        }
+
+        @Test
+        func sharedPlainBlobsAreReclaimedOnceEveryClipHoldingThemIsDeleted() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let html = String(repeating: "<p class=\"row\">reclaimed formatting body</p>\n", count: 800)
+                let first = try Self.seedRevised(store, text: "one", kind: .richText, html: html, mutations: 1)
+                let second = try Self.seedRevised(store, text: "two", kind: .richText, html: html, mutations: 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%' AND compression = 1") == 1)
+
+                try store.delete(first.id)
+                try store.delete(second.id)
+                store.flushPendingFreePageRelease()
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA freelist_count;") == 0)
+            }
+        }
+
+        @Test
+        func revisionExpiriesDriveTheNextExpiryAndCanBeCleared() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, mutations: 3)
+                let other = try Self.seedRevised(store, text: "other", mutations: 2)
+                #expect(try store.nextExpiryDate() == nil)
+
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET expiresAt = 5000 WHERE id = '\(other.id.uuidString)';
+                    UPDATE clip_revisions SET expiresAt = 3000 WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;
+                    UPDATE clip_revisions SET expiresAt = 4000 WHERE clipId = '\(item.id.uuidString)' AND sequence = 2;
+                    """)
+                #expect(try store.nextExpiryDate() == Date(timeIntervalSince1970: 3000))
+
+                let headers = try store.clearRevisionExpiries(for: [item.id, UUID(), other.id])
+                #expect(headers.map(\.id) == [item.id])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "expiresAt IS NOT NULL") == 0)
+                #expect(try store.nextExpiryDate() == Date(timeIntervalSince1970: 5000))
+                #expect(try store.clearRevisionExpiries(for: [item.id]).isEmpty)
+                #expect(try store.clearRevisionExpiries(for: []).isEmpty)
+            }
+        }
+
+        @Test
+        func purgingExpiredRevisionsKeepsTheClipPromotesTheOriginalAndClearsTheSensitiveFlag() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, text: "expiring", mutations: 3)
+                let id = item.id.uuidString
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET isSensitive = 1, expiresAt = 100 WHERE clipId = '\(id)' AND sequence = 0;
+                    UPDATE clip_revisions SET expiresAt = 150 WHERE clipId = '\(id)' AND sequence = 1;
+                    UPDATE clips SET hasSensitiveRevisions = 1 WHERE id = '\(id)';
+                    """)
+
+                #expect(try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 50)).isEmpty)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+
+                let headers = try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 200))
+                #expect(headers.map(\.id) == [item.id])
+                #expect(headers.first?.revisionCount == 1)
+                #expect(headers.first?.hasSensitiveRevisions == nil)
+                #expect(headers.first?.modifiedAt != nil)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND isSensitive = 0") == 1)
+                #expect(try store.fetchAll().map(\.id) == [item.id])
+                #expect(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)?.revisions.first?.text == "expiring v2")
+
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET expiresAt = 10;")
+                let last = try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 20))
+                #expect(last.first?.revisionCount == nil)
+                #expect(last.first?.modifiedAt == nil)
+                #expect(try store.fetchAll().map(\.id) == [item.id])
+            }
+        }
+
+        @Test
+        func replacingRevisionsResequencesDenselySealsSensitiveSnapshotsAndWorksOnTrashedClips() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = try Self.seedRevised(store, text: "replace me", mutations: 2)
+                try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                let oldHash = try #require(try Self.queryText(at: dbURL, "SELECT textHash FROM clip_revisions WHERE sequence = 0;"))
+
+                func snapshot(_ sequence: Int, text: String, sensitivity: ItemSensitivity?) -> ClipboardRevisionSnapshot {
+                    ClipboardRevisionSnapshot(
+                        summary: ClipboardRevisionSummary(
+                            sequence: sequence, action: sequence == 0 ? .rename : .transform, transformRawValue: "upperCase",
+                            createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence)), kind: .text,
+                            title: "Title \(sequence)", byteSize: text.utf8.count, preview: text, isSensitive: false,
+                            sensitivity: sensitivity, expiresAt: nil
+                        ),
+                        text: text, html: nil, rtfData: nil
+                    )
+                }
+                let secret = ["sk", "-proj-", "REPLACE_SECRET_", "0123456789abcdef"].joined()
+                let replaced = try #require(try store.replaceRevisions(
+                    [snapshot(3, text: "imported original", sensitivity: nil),
+                     snapshot(7, text: secret, sensitivity: .sensitive),
+                     snapshot(9, text: "imported latest", sensitivity: nil)],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_000_500.7),
+                    lastAction: .transform,
+                    lastTransformRawValue: "upperCase"
+                ))
+                #expect(replaced.id == item.id)
+                #expect(replaced.deletedAt != nil)
+                #expect(replaced.revisionCount == 3)
+                #expect(replaced.hasSensitiveRevisions == true)
+                #expect(replaced.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND transformRawValue IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 1 AND isSensitive = 1 AND isEncrypted = 1 AND integrity IS NOT NULL AND confidentialContentKey IS NOT NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 2 AND action = 'transform' AND isEncrypted = 0") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(oldHash)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 3)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "transform")
+
+                let summaries = try store.fetchRevisions(for: item.id)
+                #expect(summaries.map(\.sequence) == [2, 1, 0])
+                #expect(summaries[1].title == nil)
+                #expect(summaries[2].title == "Title 3")
+                #expect(try store.replaceRevisions([], for: UUID(), modifiedAt: nil, lastAction: nil, lastTransformRawValue: nil) == nil)
+            }
+        }
+
+        @Test
+        func markingNotSensitiveKeepsTheExpiryUnlessTheConfidentialPayloadWasReplaced() throws {
+            let secret = "private words one"
+            func expiresAt(_ store: GRDBHistoryStore, _ directory: URL, _ id: UUID) throws -> Int? {
+                try Self.queryInt(
+                    at: directory.appendingPathComponent("History.sqlite"),
+                    "SELECT CAST(expiresAt AS INTEGER) FROM clips WHERE id = '\(id.uuidString)';"
+                )
+            }
+            func prepared(_ store: GRDBHistoryStore, _ directory: URL) throws -> UUID {
+                let item = ClipboardItem.fixture(text: secret, sensitivity: .sensitive)
+                try store.upsert(item)
+                try Self.exec(at: directory.appendingPathComponent("History.sqlite"), "UPDATE clips SET expiresAt = 4000000000 WHERE id = '\(item.id.uuidString)';")
+                return item.id
+            }
+
+            // Unmodified.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+            }
+
+            // Changed away and back to the same payload.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                try Self.mutate(store, id) { $0.text = "x" }
+                try Self.mutate(store, id) { $0.text = secret }
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+            }
+
+            // Redacted with a single edit.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                try Self.mutate(store, id) { $0.text = "REDACTED" }
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == nil)
             }
         }
     }

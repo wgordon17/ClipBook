@@ -593,17 +593,50 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                 return nil
             }
 
-            if sensitivity == .notSensitive && existing.sensitivity == nil {
-                existing.expiresAt = nil
-            }
-            existing.sensitivity = sensitivity
+            let previousSensitivity = existing.sensitivity
+            let storedConfidentialContentKey = try Self.storedRevisionHeaderValues(
+                in: db,
+                idString: id.uuidString
+            ).confidentialContentKey
 
-            return try self.persistUpsert(
+            // Marking the item sensitive seals the revisions it holds in the
+            // clear first, so none is left readable under the new setting.
+            if sensitivity == .sensitive {
+                try self.markRevisionsSensitiveInTransaction(in: db, clipID: id, keys: keys)
+            }
+
+            existing.sensitivity = sensitivity
+            var confidentialContentKey: Data?
+            if sensitivity == .sensitive {
+                confidentialContentKey = previousSensitivity == .sensitive
+                    ? (storedConfidentialContentKey ?? Self.confidentialContentKey(for: existing, keys: keys))
+                    : Self.confidentialContentKey(for: existing, keys: keys)
+            }
+            if sensitivity == .notSensitive {
+                if previousSensitivity == nil {
+                    existing.expiresAt = nil
+                } else if previousSensitivity == .sensitive,
+                          try self.hasReplacedConfidentialPayload(
+                              in: db,
+                              item: existing,
+                              storedKey: storedConfidentialContentKey,
+                              keys: keys
+                          ) {
+                    existing.expiresAt = nil
+                }
+            }
+
+            let saved = try self.persistUpsert(
                 in: db,
                 item: existing,
                 keys: keys,
                 assetMode: .reconcileManagedAssets
             )
+            try db.execute(
+                sql: "UPDATE clips SET confidentialContentKey = ? WHERE id = ?",
+                arguments: [confidentialContentKey, id.uuidString]
+            )
+            return saved
         }
     }
 
@@ -932,10 +965,13 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     func nextExpiryDate() throws -> Date? {
         try withRead { db, _ in
-            guard let minTimestamp = try Double.fetchOne(
-                db,
-                sql: "SELECT MIN(expiresAt) FROM clips WHERE expiresAt IS NOT NULL"
-            ) else {
+            guard let minTimestamp = try Double.fetchOne(db, sql: """
+                SELECT MIN(expiresAt) FROM (
+                    SELECT MIN(expiresAt) AS expiresAt FROM clips WHERE expiresAt IS NOT NULL
+                    UNION ALL
+                    SELECT MIN(expiresAt) AS expiresAt FROM clip_revisions WHERE expiresAt IS NOT NULL
+                )
+                """) else {
                 return nil
             }
             return Date(timeIntervalSince1970: minTimestamp)

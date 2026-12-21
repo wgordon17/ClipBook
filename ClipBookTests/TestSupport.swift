@@ -321,6 +321,60 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     )? {
         try base.fetchExportableItemBundle(id: clipID, includesRevisions: includesRevisions)
     }
+
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> (
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        previousAction: ClipboardModificationAction?,
+        previousTransformRawValue: String?,
+        clearedRevisions: [EncodedRevisionSnapshot]
+    )? {
+        try base.clearRevisions(for: clipID, hydratingSnapshots: hydratingSnapshots)
+    }
+
+    func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem] {
+        try base.clearRevisionExpiries(for: clipIDs)
+    }
+
+    func hasAnySensitiveRevisions() throws -> Bool {
+        try base.hasAnySensitiveRevisions()
+    }
+
+    func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool {
+        try base.hasRevisionsExceeding(limit: limit)
+    }
+
+    func maxStoredIntermediateRevisions() throws -> Int {
+        try base.maxStoredIntermediateRevisions()
+    }
+
+    func pruneRevisions(to limit: RevisionHistoryLimit) throws -> [ClipboardItem] {
+        try base.pruneRevisions(to: limit)
+    }
+
+    func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem] {
+        try base.purgeSensitiveRevisions(for: clipIDs)
+    }
+
+    func purgeExpiredRevisions(by date: Date) throws -> [ClipboardItem] {
+        try base.purgeExpiredRevisions(by: date)
+    }
+
+    func replaceRevisions(
+        _ revisions: [ClipboardRevisionSnapshot],
+        for clipID: UUID,
+        modifiedAt: Date?,
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    ) throws -> ClipboardItem? {
+        try base.replaceRevisions(
+            revisions,
+            for: clipID,
+            modifiedAt: modifiedAt,
+            lastAction: lastAction,
+            lastTransformRawValue: lastTransformRawValue
+        )
+    }
 }
 
 struct RenderedViewSnapshot {
