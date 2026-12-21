@@ -1720,4 +1720,628 @@ enum DomainAndSensitiveContentTests {
             #expect(elapsed < .seconds(1))
         }
     }
+
+    @Suite
+    struct ItemRevisionDomainTests {
+        private static let storedKey = Data(repeating: 0xCC, count: 32)
+
+        private static func storedHeader(
+            id: UUID = UUID(),
+            modifiedAt: Date? = nil,
+            revisionCount: Int = 0,
+            hasSensitiveRevisions: Bool = false,
+            sensitivity: ItemSensitivity? = nil
+        ) -> ClipboardItem {
+            let copiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+            return ClipboardItem.fromStoredHeader(
+                id: id,
+                kind: .text,
+                title: "Notes",
+                textPreview: "Body",
+                characterCount: 4,
+                containsPreviewSecret: false,
+                containsRestSecret: false,
+                hasRecognizedText: false,
+                hasQRCodeText: false,
+                isSVGText: false,
+                hasFormatting: false,
+                htmlDigest: nil,
+                imageDigest: nil,
+                imageWidth: nil,
+                imageHeight: nil,
+                assetPath: nil,
+                filePaths: [],
+                sourceAppName: "Editor",
+                sourceBundleIdentifier: "com.example.editor",
+                copiedAt: copiedAt,
+                firstCopiedAt: copiedAt,
+                byteSize: 4,
+                isFavorite: false,
+                tags: [1, 2],
+                tagOrders: [1: 3, 2: 7],
+                copyCount: 1,
+                linkPreviewDetails: nil,
+                copySequenceID: nil,
+                copySequenceOrder: nil,
+                favoriteOrder: nil,
+                sensitivity: sensitivity,
+                expiresAt: nil,
+                deletedAt: nil,
+                storedContentKey: storedKey,
+                modifiedAt: modifiedAt,
+                revisionCount: revisionCount,
+                hasSensitiveRevisions: hasSensitiveRevisions
+            )
+        }
+
+        private static func summary(
+            sequence: Int = 1,
+            action: ClipboardModificationAction? = .edit,
+            transformRawValue: String? = nil,
+            title: String? = nil,
+            preview: String? = nil,
+            isSensitive: Bool = false
+        ) -> ClipboardRevisionSummary {
+            ClipboardRevisionSummary(
+                sequence: sequence,
+                action: action,
+                transformRawValue: transformRawValue,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_100),
+                kind: .text,
+                title: title,
+                byteSize: 10,
+                preview: preview,
+                isSensitive: isSensitive,
+                sensitivity: nil,
+                expiresAt: nil
+            )
+        }
+
+        private static func compressibleHTML(byteCount: Int) -> String {
+            let unit = "<p class=\"row\">The quick brown fox jumps over the lazy dog</p>\n"
+            var result = ""
+            while result.utf8.count < byteCount {
+                result += unit
+            }
+            return result
+        }
+
+        private static func randomBytes(count: Int) -> Data {
+            var generator = SystemRandomNumberGenerator()
+            return Data((0..<count).map { _ in UInt8.random(in: 0...255, using: &generator) })
+        }
+
+        // MARK: ClipboardItem header metadata
+
+        @Test
+        func itemJSONOmitsRevisionHeaderKeysEvenWhenModified() throws {
+            let item = Self.storedHeader(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                revisionCount: 3,
+                hasSensitiveRevisions: true
+            )
+            #expect(item.isModified)
+
+            let data = try JSONEncoder().encode(item)
+            let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(object["modifiedAt"] == nil)
+            #expect(object["revisionCount"] == nil)
+            #expect(object["hasSensitiveRevisions"] == nil)
+
+            let decoded = try JSONDecoder().decode(ClipboardItem.self, from: data)
+            #expect(decoded.modifiedAt == nil)
+            #expect(decoded.revisionCount == nil)
+            #expect(decoded.hasSensitiveRevisions == nil)
+        }
+
+        @Test
+        func storedHeaderFloorsModifiedAtAndNormalizesCounts() {
+            let flooredSource = Date(timeIntervalSince1970: 1_700_000_050.9)
+            let item = Self.storedHeader(modifiedAt: flooredSource, revisionCount: 2, hasSensitiveRevisions: true)
+            #expect(item.modifiedAt == Date(timeIntervalSince1970: 1_700_000_050))
+            #expect(item.revisionCount == 2)
+            #expect(item.hasSensitiveRevisions == true)
+            #expect(item.isModified)
+            #expect(item.hasRevisions)
+
+            let plain = Self.storedHeader(modifiedAt: nil, revisionCount: 0, hasSensitiveRevisions: false)
+            #expect(plain.modifiedAt == nil)
+            #expect(plain.revisionCount == nil)
+            #expect(plain.hasSensitiveRevisions == nil)
+            #expect(!plain.isModified)
+            #expect(!plain.hasRevisions)
+            #expect(!plain.holdsSensitiveRevisionContent)
+
+            let negative = Self.storedHeader(revisionCount: -4)
+            #expect(negative.revisionCount == nil)
+        }
+
+        @Test
+        func unloadAndHydratePreserveRevisionMetadataTagOrdersEqualityAndHash() {
+            let loaded = Self.storedHeader(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050.4),
+                revisionCount: 3,
+                hasSensitiveRevisions: true
+            )
+            let unloaded = loaded.unloadingContent()
+            #expect(unloaded.modifiedAt == loaded.modifiedAt)
+            #expect(unloaded.revisionCount == 3)
+            #expect(unloaded.hasSensitiveRevisions == true)
+            #expect(unloaded.tagOrders == [1: 3, 2: 7])
+            #expect(unloaded.searchRevision == loaded.searchRevision)
+
+            let hydrated = unloaded.withLoadedContent(text: "Body", qrCodeText: nil)
+            #expect(hydrated.modifiedAt == loaded.modifiedAt)
+            #expect(hydrated.revisionCount == 3)
+            #expect(hydrated.hasSensitiveRevisions == true)
+            #expect(hydrated.tagOrders == [1: 3, 2: 7])
+            #expect(hydrated.searchRevision == loaded.searchRevision)
+
+            let twin = unloaded.unloadingContent()
+            #expect(twin == unloaded)
+            #expect(twin.hashValue == unloaded.hashValue)
+        }
+
+        @Test
+        func equalityAndHashDistinguishEachRevisionHeaderValue() {
+            let id = UUID()
+            let base = Self.storedHeader(id: id, modifiedAt: Date(timeIntervalSince1970: 1_700_000_050), revisionCount: 2)
+            let sameValues = base.unloadingContent()
+            #expect(base.unloadingContent() == sameValues)
+
+            var laterModification = base
+            laterModification.setRevisionMetadata(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_060),
+                revisionCount: 2,
+                hasSensitiveRevisions: false
+            )
+            var moreRevisions = base
+            moreRevisions.setRevisionMetadata(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                revisionCount: 3,
+                hasSensitiveRevisions: false
+            )
+            var sensitiveRevisions = base
+            sensitiveRevisions.setRevisionMetadata(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                revisionCount: 2,
+                hasSensitiveRevisions: true
+            )
+
+            for changed in [laterModification, moreRevisions, sensitiveRevisions] {
+                #expect(changed != base)
+                #expect(changed.hashValue != base.hashValue)
+            }
+        }
+
+        @Test
+        func setRevisionMetadataFloorsClearsAndAdvancesSearchRevision() {
+            var item = Self.storedHeader()
+            let initialRevision = item.searchRevision
+            #expect(initialRevision != 0)
+
+            item.setRevisionMetadata(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050.75),
+                revisionCount: 4,
+                hasSensitiveRevisions: true
+            )
+            #expect(item.modifiedAt == Date(timeIntervalSince1970: 1_700_000_050))
+            #expect(item.revisionCount == 4)
+            #expect(item.hasSensitiveRevisions == true)
+            #expect(item.searchRevision > initialRevision)
+
+            let afterSet = item.searchRevision
+            item.setRevisionMetadata(
+                modifiedAt: Date(timeIntervalSince1970: 1_700_000_050.1),
+                revisionCount: 4,
+                hasSensitiveRevisions: true
+            )
+            #expect(item.searchRevision == afterSet)
+
+            item.setRevisionMetadata(modifiedAt: nil, revisionCount: 0, hasSensitiveRevisions: false)
+            #expect(item.modifiedAt == nil)
+            #expect(item.revisionCount == nil)
+            #expect(item.hasSensitiveRevisions == nil)
+            #expect(item.searchRevision != 0)
+            #expect(item.searchRevision > afterSet)
+        }
+
+        @Test
+        func holdsSensitiveRevisionContentIsIndependentOfItemSensitivity() {
+            let notSensitive = Self.storedHeader(
+                revisionCount: 1,
+                hasSensitiveRevisions: true,
+                sensitivity: .notSensitive
+            )
+            #expect(notSensitive.sensitivity == .notSensitive)
+            #expect(notSensitive.holdsSensitiveRevisionContent)
+
+            let sensitiveItemWithoutSensitiveRevisions = Self.storedHeader(
+                revisionCount: 1,
+                hasSensitiveRevisions: false,
+                sensitivity: .sensitive
+            )
+            #expect(!sensitiveItemWithoutSensitiveRevisions.holdsSensitiveRevisionContent)
+        }
+
+        @Test
+        func revisionValueTypesAreConstructibleOffTheMainActor() async throws {
+            let counts = try await Task.detached {
+                let summary = ClipboardRevisionSummary(
+                    sequence: 2,
+                    action: .transform,
+                    transformRawValue: "upperCase",
+                    createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                    kind: .text,
+                    title: nil,
+                    byteSize: 5,
+                    preview: "HELLO",
+                    isSensitive: false,
+                    sensitivity: nil,
+                    expiresAt: nil
+                )
+                let snapshot = ClipboardRevisionSnapshot(summary: summary, text: "HELLO", html: nil, rtfData: nil)
+                let payload = try EncodedRevisionPayload.encode(text: "HELLO", html: "<b>HELLO</b>", rtfData: Data([1, 2, 3]))
+                let encoded = try EncodedRevisionSnapshot.encode(snapshot)
+                let decoded = try encoded.decodedSnapshot()
+                return (decoded == snapshot, payload.html != nil, encoded.summary.id)
+            }.value
+            #expect(counts.0)
+            #expect(counts.1)
+            #expect(counts.2 == 2)
+        }
+
+        // MARK: ForkPreferences
+
+        @Test
+        func forkPreferencesDecodeRevisionKeyDefaultsWhenAbsent() throws {
+            let decoded = try JSONDecoder().decode(ForkPreferences.self, from: Data("{}".utf8))
+            #expect(decoded.revisionHistoryLimit == 10)
+            #expect(decoded.includeRevisionsInExport == false)
+            #expect(ForkPreferences().revisionHistoryLimit == ForkPreferences.defaultRevisionHistoryLimit)
+
+            let legacy = try JSONDecoder().decode(
+                ForkPreferences.self,
+                from: Data(#"{"schemaVersion":1,"warnsAboutSuspiciousUnicode":true}"#.utf8)
+            )
+            #expect(legacy.warnsAboutSuspiciousUnicode)
+            #expect(legacy.revisionHistoryLimit == 10)
+            #expect(legacy.includeRevisionsInExport == false)
+        }
+
+        @Test
+        func forkPreferencesSanitizeStoredLimitAndRoundTrip() throws {
+            let snapped = try JSONDecoder().decode(
+                ForkPreferences.self,
+                from: Data(#"{"revisionHistoryLimit":7,"includeRevisionsInExport":true}"#.utf8)
+            )
+            #expect(snapped.revisionHistoryLimit == 10)
+            #expect(snapped.includeRevisionsInExport)
+
+            let malformed = try JSONDecoder().decode(
+                ForkPreferences.self,
+                from: Data(#"{"revisionHistoryLimit":"many"}"#.utf8)
+            )
+            #expect(malformed.revisionHistoryLimit == 10)
+
+            var custom = ForkPreferences()
+            custom.revisionHistoryLimit = RevisionHistoryLimit.sanitized(-2)
+            custom.includeRevisionsInExport = true
+            let reloaded = try JSONDecoder().decode(ForkPreferences.self, from: JSONEncoder().encode(custom))
+            #expect(reloaded == custom)
+            #expect(reloaded.revisionHistoryLimit == -2)
+        }
+
+        // MARK: RevisionHistoryLimit
+
+        @Test
+        func historyLimitSanitizedKeepsSpecialValuesAndSnapsCounts() {
+            #expect(RevisionHistoryLimit.sanitized(-100) == -2)
+            #expect(RevisionHistoryLimit.sanitized(-3) == -2)
+            #expect(RevisionHistoryLimit.sanitized(-2) == -2)
+            #expect(RevisionHistoryLimit.sanitized(-1) == -1)
+            #expect(RevisionHistoryLimit.sanitized(0) == 0)
+            #expect(RevisionHistoryLimit.sanitized(1) == 5)
+            #expect(RevisionHistoryLimit.sanitized(5) == 5)
+            #expect(RevisionHistoryLimit.sanitized(6) == 10)
+            #expect(RevisionHistoryLimit.sanitized(10) == 10)
+            #expect(RevisionHistoryLimit.sanitized(11) == 25)
+            #expect(RevisionHistoryLimit.sanitized(25) == 25)
+            #expect(RevisionHistoryLimit.sanitized(26) == 50)
+            #expect(RevisionHistoryLimit.sanitized(50) == 50)
+            #expect(RevisionHistoryLimit.sanitized(51) == -1)
+            #expect(RevisionHistoryLimit.sanitized(Int.max) == -1)
+            #expect(RevisionHistoryLimit.sanitized(Int.min) == -2)
+        }
+
+        @Test
+        func historyLimitRawValueRoundTripsForEveryPreset() {
+            #expect(RevisionHistoryLimit.presetOptions == [-2, 0, 5, 10, 25, 50, -1])
+            #expect(RevisionHistoryLimit(rawValue: -2) == .off)
+            #expect(RevisionHistoryLimit(rawValue: 0) == .originalOnly)
+            #expect(RevisionHistoryLimit(rawValue: 10) == .revisions(10))
+            #expect(RevisionHistoryLimit(rawValue: -1) == .unlimited)
+            #expect(RevisionHistoryLimit(rawValue: 3) == .revisions(5))
+            for preset in RevisionHistoryLimit.presetOptions {
+                #expect(RevisionHistoryLimit(rawValue: preset).rawValue == preset)
+            }
+        }
+
+        @Test
+        func historyLimitMinimumPresetCoveringPicksSmallestFittingPreset() {
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: -3) == 0)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 0) == 0)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 1) == 5)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 5) == 5)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 6) == 10)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 25) == 25)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 26) == 50)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 50) == 50)
+            #expect(RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 51) == -1)
+        }
+
+        @Test
+        func historyLimitTrackingAndRetainedCountCoverAllCases() {
+            #expect(!RevisionHistoryLimit.off.isTrackingEnabled)
+            #expect(RevisionHistoryLimit.originalOnly.isTrackingEnabled)
+            #expect(RevisionHistoryLimit.revisions(5).isTrackingEnabled)
+            #expect(RevisionHistoryLimit.unlimited.isTrackingEnabled)
+
+            #expect(RevisionHistoryLimit.off.retainedIntermediateCount(from: 8) == 0)
+            #expect(RevisionHistoryLimit.originalOnly.retainedIntermediateCount(from: 8) == 0)
+            #expect(RevisionHistoryLimit.revisions(5).retainedIntermediateCount(from: 8) == 5)
+            #expect(RevisionHistoryLimit.revisions(5).retainedIntermediateCount(from: 3) == 3)
+            #expect(RevisionHistoryLimit.revisions(5).retainedIntermediateCount(from: -2) == 0)
+            #expect(RevisionHistoryLimit.unlimited.retainedIntermediateCount(from: 1_000) == 1_000)
+            #expect(RevisionHistoryLimit.unlimited.retainedIntermediateCount(from: -1) == 0)
+        }
+
+        // MARK: ClipboardModificationAction
+
+        @Test
+        func modificationActionTitlesResolveKnownAndUnknownTransforms() {
+            #expect(ClipboardModificationAction.edit.title() == L10n.string("Edited"))
+            #expect(ClipboardModificationAction.copyAndMerge.title() == L10n.string("Merged"))
+            #expect(ClipboardModificationAction.rename.title() == L10n.string("Renamed"))
+            #expect(ClipboardModificationAction.transform.title() == L10n.string("Transformed"))
+
+            let transform = ClipboardTextTransform.upperCase
+            #expect(
+                ClipboardModificationAction.transform.title(transformRawValue: transform.rawValue)
+                    == L10n.string("Transformed (%@)", transform.title)
+            )
+            #expect(
+                ClipboardModificationAction.transform.title(transformRawValue: "noSuchTransform")
+                    == L10n.string("Transformed")
+            )
+            #expect(
+                ClipboardModificationAction.edit.title(transformRawValue: transform.rawValue)
+                    == L10n.string("Edited")
+            )
+        }
+
+        // MARK: Revision summary presentation
+
+        @Test
+        func displaySnippetStripsControlAndBidirectionalScalars() {
+            let spoofed = Self.summary(preview: "invoice\u{202E}fdp.exe\u{2066}\u{200F}\nline\u{0007}two")
+            let snippet = spoofed.displaySnippet(isItemHidden: false)
+            #expect(snippet == "invoicefdp.exe linetwo")
+            let scalars = snippet?.unicodeScalars.map(\.value) ?? []
+            #expect(!scalars.contains(0x202E))
+            #expect(!scalars.contains(0x2066))
+            #expect(!scalars.contains(0x200F))
+            #expect(!scalars.contains(0x0007))
+        }
+
+        @Test
+        func displaySnippetMasksSensitiveRevisionsAndHiddenItems() {
+            let sensitive = Self.summary(preview: "hunter2", isSensitive: true)
+            #expect(sensitive.displaySnippet(isItemHidden: false) == SensitiveContent.wholeMask)
+            #expect(sensitive.displaySnippet(isItemHidden: false, maxLength: 3) == SensitiveContent.wholeMask)
+
+            let plain = Self.summary(preview: "visible")
+            #expect(plain.displaySnippet(isItemHidden: true) == SensitiveContent.wholeMask)
+            #expect(plain.displaySnippet(isItemHidden: false) == "visible")
+            #expect(!plain.menuTitle(isItemHidden: true).contains("visible"))
+            #expect(plain.menuTitle(isItemHidden: true).hasSuffix(SensitiveContent.wholeMask))
+        }
+
+        @Test
+        func displaySnippetSelectsFieldByActionCollapsesAndTruncates() {
+            let renamed = Self.summary(action: .rename, title: "New name", preview: "old body")
+            #expect(renamed.displaySnippet(isItemHidden: false) == "New name")
+
+            let edited = Self.summary(action: .edit, title: "A title", preview: "  one\n\n  two\t three ")
+            #expect(edited.displaySnippet(isItemHidden: false) == "one two three")
+
+            let longer = Self.summary(preview: "abcdefghij")
+            #expect(longer.displaySnippet(isItemHidden: false, maxLength: 4) == "abcd…")
+            #expect(longer.displaySnippet(isItemHidden: false, maxLength: 10) == "abcdefghij")
+
+            let blank = Self.summary(preview: " \n\u{202E} ")
+            #expect(blank.displaySnippet(isItemHidden: false) == nil)
+        }
+
+        @Test
+        func displayTitleTreatsSequenceZeroAndMissingActionAsOriginal() {
+            #expect(Self.summary(sequence: 0, action: .edit).displayTitle == L10n.string("Original"))
+            #expect(Self.summary(sequence: 3, action: nil).displayTitle == L10n.string("Original"))
+            #expect(Self.summary(sequence: 3, action: .rename).displayTitle == L10n.string("Renamed"))
+            #expect(Self.summary(sequence: 0).isOriginal)
+            #expect(!Self.summary(sequence: 1).isOriginal)
+        }
+
+        // MARK: RevisionBlobCodec
+
+        private func assertRoundTrips(_ data: Data, expectedCompression: RevisionBlobCompression? = nil) throws {
+            let encoded = try RevisionBlobCodec.encode(data)
+            #expect(encoded.rawByteLength == data.count)
+            #expect(encoded.sha256Hex == ContentDigest.sha256(data))
+            if let expectedCompression {
+                #expect(encoded.compression == expectedCompression)
+            }
+            let decoded = try RevisionBlobCodec.decode(
+                bytes: encoded.bytes,
+                compression: encoded.compression,
+                expectedRawByteLength: encoded.rawByteLength,
+                expectedSHA256Hex: encoded.sha256Hex
+            )
+            #expect(decoded == data)
+        }
+
+        @Test
+        func codecRoundTripsEmptyAndTinyInputsAsRaw() throws {
+            try assertRoundTrips(Data(), expectedCompression: .raw)
+            try assertRoundTrips(Data([0x41]), expectedCompression: .raw)
+            try assertRoundTrips(Data(repeating: 0x41, count: 127), expectedCompression: .raw)
+        }
+
+        @Test
+        func codecRoundTripsNulContainingAndMultiScalarEmojiUTF8() throws {
+            let nulText = "before\u{0}after\u{0}\u{0}end"
+            let emoji = "👨‍👩‍👧‍👦 🏳️‍🌈 👍🏽 e\u{0301}"
+            for text in [nulText, emoji, String(repeating: nulText + emoji, count: 20)] {
+                let payload = try EncodedRevisionPayload.encode(text: text, html: nil, rtfData: nil)
+                let decoded = try payload.decode()
+                #expect(decoded.text == text)
+                #expect(decoded.html == nil)
+                #expect(decoded.rtfData == nil)
+            }
+        }
+
+        @Test
+        func codecCompressesLargeHTMLAndRTFAndRestoresThem() throws {
+            let html = Self.compressibleHTML(byteCount: 64 * 1024)
+            let rtf = Data(("{\\rtf1\\ansi " + String(repeating: "\\b Bold run \\b0 plain run. ", count: 3_000) + "}").utf8)
+            #expect(rtf.count >= 64 * 1024 / 2)
+
+            let payload = try EncodedRevisionPayload.encode(text: nil, html: html, rtfData: rtf)
+            let htmlSlot = try #require(payload.html)
+            let rtfSlot = try #require(payload.rtfData)
+            #expect(htmlSlot.compression == .lzfse)
+            #expect(htmlSlot.bytes.count < htmlSlot.rawByteLength)
+            #expect(htmlSlot.rawByteLength == Data(html.utf8).count)
+            #expect(rtfSlot.compression == .lzfse)
+            #expect(rtfSlot.bytes.count < rtfSlot.rawByteLength)
+            #expect(rtfSlot.rawByteLength == rtf.count)
+
+            let decoded = try payload.decode()
+            #expect(decoded.html == html)
+            #expect(decoded.rtfData == rtf)
+
+            let snapshot = ClipboardRevisionSnapshot(summary: Self.summary(), text: nil, html: html, rtfData: rtf)
+            let restored = try EncodedRevisionSnapshot.encode(snapshot).decodedSnapshot()
+            #expect(restored == snapshot)
+        }
+
+        @Test
+        func codecStoresIncompressibleRandomBytesRaw() throws {
+            let random = Self.randomBytes(count: 4_096)
+            let encoded = try RevisionBlobCodec.encode(random)
+            #expect(encoded.compression == .raw)
+            #expect(encoded.bytes == random)
+            try assertRoundTrips(random, expectedCompression: .raw)
+        }
+
+        @Test
+        func codecReportsLengthAndChecksumMismatches() throws {
+            let data = Data(Self.compressibleHTML(byteCount: 4_096).utf8)
+            let encoded = try RevisionBlobCodec.encode(data)
+
+            for compression in [(encoded.compression, encoded.bytes), (.raw, data)] {
+                #expect(throws: RevisionBlobCodecError.lengthMismatch) {
+                    try RevisionBlobCodec.decode(
+                        bytes: compression.1,
+                        compression: compression.0,
+                        expectedRawByteLength: data.count + 1
+                    )
+                }
+                #expect(throws: RevisionBlobCodecError.checksumMismatch) {
+                    try RevisionBlobCodec.decode(
+                        bytes: compression.1,
+                        compression: compression.0,
+                        expectedRawByteLength: data.count,
+                        expectedSHA256Hex: ContentDigest.sha256(Data("other".utf8))
+                    )
+                }
+            }
+        }
+
+        @Test
+        func codecEnforcesOutputLimitOnRawAndLZFSEInputs() throws {
+            let raw = Data(repeating: 0x42, count: 1_000)
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try RevisionBlobCodec.decode(bytes: raw, compression: .raw, maxOutputBytes: 999)
+            }
+            #expect(try RevisionBlobCodec.decode(bytes: raw, compression: .raw, maxOutputBytes: 1_000) == raw)
+
+            let large = Data(Self.compressibleHTML(byteCount: 300 * 1024).utf8)
+            let encoded = try RevisionBlobCodec.encode(large)
+            #expect(encoded.compression == .lzfse)
+            #expect(encoded.bytes.count < large.count)
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try RevisionBlobCodec.decode(bytes: encoded.bytes, compression: .lzfse, maxOutputBytes: 100 * 1024)
+            }
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try RevisionBlobCodec.decode(bytes: encoded.bytes, compression: .lzfse, maxOutputBytes: large.count - 1)
+            }
+            #expect(
+                try RevisionBlobCodec.decode(bytes: encoded.bytes, compression: .lzfse, maxOutputBytes: large.count) == large
+            )
+        }
+
+        @Test
+        func codecRejectsInputAboveTheDefaultOutputLimit() {
+            let oversized = Data(count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try RevisionBlobCodec.encode(oversized)
+            }
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try EncodedRevisionPayload.encode(text: nil, html: nil, rtfData: oversized)
+            }
+        }
+
+        @Test
+        func payloadDecodeHonorsTheOutputLimit() throws {
+            let html = Self.compressibleHTML(byteCount: 200 * 1024)
+            let payload = try EncodedRevisionPayload.encode(text: nil, html: html, rtfData: nil)
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
+                try payload.decode(maxOutputBytes: 64 * 1024)
+            }
+            #expect(try payload.decode().html == html)
+        }
+
+        @Test
+        func codecTerminatesWithCorruptedDataOnGarbageAndTruncatedLZFSE() throws {
+            let garbage = Self.randomBytes(count: 2_048)
+            #expect(throws: RevisionBlobCodecError.corruptedData) {
+                try RevisionBlobCodec.decode(bytes: garbage, compression: .lzfse)
+            }
+
+            let data = Data(Self.compressibleHTML(byteCount: 64 * 1024).utf8)
+            let encoded = try RevisionBlobCodec.encode(data)
+            #expect(encoded.compression == .lzfse)
+            let truncated = encoded.bytes.prefix(encoded.bytes.count / 2)
+            #expect(throws: RevisionBlobCodecError.corruptedData) {
+                try RevisionBlobCodec.decode(bytes: Data(truncated), compression: .lzfse)
+            }
+        }
+
+        @Test
+        func payloadDecodeReportsCorruptedDataForInvalidUTF8AndTamperedSlots() throws {
+            let invalidUTF8 = Data([0xFF, 0xFE, 0xFD])
+            let rawSlot = EncodedRevisionPayload.Slot(compression: .raw, bytes: invalidUTF8, rawByteLength: 3)
+            let badText = EncodedRevisionPayload(text: rawSlot, html: nil, rtfData: nil)
+            #expect(throws: RevisionBlobCodecError.corruptedData) {
+                try badText.decode()
+            }
+
+            let wrongLength = EncodedRevisionPayload.Slot(compression: .raw, bytes: Data("abc".utf8), rawByteLength: 99)
+            let tampered = EncodedRevisionPayload(text: wrongLength, html: nil, rtfData: nil)
+            #expect(throws: RevisionBlobCodecError.lengthMismatch) {
+                try tampered.decode()
+            }
+        }
+    }
 }
