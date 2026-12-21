@@ -1277,6 +1277,76 @@ extension SharedProcessStateTests {
 
         @Test
         @MainActor
+        func defaultSelectionStringsResolveInEveryLocale() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            let keys = [
+                "Default selection",
+                "Choose which item is selected when opening or resetting clipboard history.",
+                "First item",
+                "Latest non-favorite item",
+                "Last selected item"
+            ]
+            for key in keys {
+                L10n.setLanguage("en")
+                #expect(L10n.string(forKey: key) == key, "en source for \(key)")
+            }
+
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                #expect(L10n.languageIdentifier == language)
+                for key in keys {
+                    let localized = L10n.string(forKey: key)
+                    #expect(!localized.isEmpty, "\(language) is empty for \(key)")
+                    if !["en", "en-GB"].contains(language) {
+                        #expect(localized != key, "\(language) is not translated for \(key)")
+                    }
+                }
+            }
+
+            L10n.setLanguage("en-GB")
+            #expect(L10n.string(forKey: "Latest non-favorite item") == "Latest non-favourite item")
+        }
+
+        @Test
+        @MainActor
+        func historySelectionPreferenceTitlesAreDistinctInEveryLocale() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            L10n.setLanguage("en")
+            #expect(
+                HistorySelectionPreference.allCases.map(\.title)
+                    == ["First item", "Latest non-favorite item", "Last selected item"]
+            )
+
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                let titles = HistorySelectionPreference.allCases.map(\.title)
+                #expect(titles.allSatisfy { !$0.isEmpty }, "\(language)")
+                #expect(Set(titles).count == HistorySelectionPreference.allCases.count, "\(language) titles: \(titles)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func retiredRememberSelectionKeyFallsBackToTheKeyInOtherLocales() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            let retiredKey = "Remember selection"
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                #expect(L10n.string(forKey: retiredKey) == retiredKey, "\(language)")
+            }
+        }
+
+        @Test
+        @MainActor
         func markdownAndCronKeysResolveInGerman() {
             defer {
                 L10n.setLanguage("en")

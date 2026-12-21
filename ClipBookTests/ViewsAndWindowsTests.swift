@@ -3947,6 +3947,111 @@ extension SharedProcessStateTests {
 
         @Test(.timeLimit(.minutes(1)))
         @MainActor
+        func choosingTheLastSelectedItemInHistorySettingsPersistsBothPreferenceBlobs() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.settingsSection = .history
+
+            let hostingView = NSHostingView(
+                rootView: SettingsView(model: harness.model).environmentObject(harness.coordinator)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.contentView = hostingView
+            window.orderFront(nil)
+            defer {
+                TestSupport.drainDelayedPerforms([window, hostingView])
+                window.orderOut(nil)
+                window.contentView = nil
+                TestSupport.drainDelayedPerforms([window, hostingView])
+            }
+            hostingView.layoutSubtreeIfNeeded()
+
+            #expect(harness.preferencesStore.loadForkPreferences().historySelection == "firstItem")
+            #expect(harness.preferencesStore.load().updateHistoryAfterAction)
+
+            harness.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            let savedLastSelected = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.loadForkPreferences().historySelection == "lastSelected"
+            }
+            #expect(savedLastSelected, "The view did not save the chosen selection preference")
+            #expect(harness.preferencesStore.load().rememberHistorySelection == true)
+            #expect(harness.preferencesStore.load().updateHistoryAfterAction == false)
+
+            // Turning the history update back on in the Upstream preference drops the remembered selection.
+            harness.model.preferences.updateHistoryAfterAction = true
+            let savedFirstItem = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.loadForkPreferences().historySelection == "firstItem"
+            }
+            #expect(savedFirstItem, "The view did not save the reset selection preference")
+            #expect(harness.preferencesStore.load().rememberHistorySelection == false)
+            #expect(harness.preferencesStore.load().updateHistoryAfterAction == true)
+            #expect(harness.model.forkPreferences.historySelectionPreference == .firstItem)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func historySettingsKeepTheLatestNonFavoriteChoiceWhenHistoryUpdatesAreToggled() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.settingsSection = .history
+
+            let hostingView = NSHostingView(
+                rootView: SettingsView(model: harness.model).environmentObject(harness.coordinator)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.contentView = hostingView
+            window.orderFront(nil)
+            defer {
+                TestSupport.drainDelayedPerforms([window, hostingView])
+                window.orderOut(nil)
+                window.contentView = nil
+                TestSupport.drainDelayedPerforms([window, hostingView])
+            }
+            hostingView.layoutSubtreeIfNeeded()
+
+            harness.model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+            let savedChoice = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.loadForkPreferences().historySelection == "latestNonFavorite"
+            }
+            #expect(savedChoice, "The view did not save the chosen selection preference")
+            #expect(harness.preferencesStore.load().rememberHistorySelection == false)
+            #expect(harness.preferencesStore.load().updateHistoryAfterAction == true)
+
+            // The choice survives Upstream's toggle going off and on again.
+            harness.model.preferences.updateHistoryAfterAction = false
+            let savedUpdateOff = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.load().updateHistoryAfterAction == false
+            }
+            #expect(savedUpdateOff, "The view did not save the changed preference")
+            #expect(harness.preferencesStore.loadForkPreferences().historySelection == "latestNonFavorite")
+            #expect(harness.preferencesStore.load().rememberHistorySelection == false)
+
+            harness.model.preferences.updateHistoryAfterAction = true
+            let savedUpdateOn = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.load().updateHistoryAfterAction == true
+            }
+            #expect(savedUpdateOn, "The view did not save the changed preference")
+            #expect(harness.preferencesStore.loadForkPreferences().historySelection == "latestNonFavorite")
+            #expect(harness.preferencesStore.load().rememberHistorySelection == false)
+            #expect(harness.model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
         func importExportSettingsViewReflectsStoreLockStateDisablesArchiveControlsAndUnlocks() async throws {
             try await TestSupport.withTemporaryDirectory { supportDir in
                 let masterKey = SymmetricKey(size: .bits256)

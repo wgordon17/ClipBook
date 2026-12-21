@@ -7,6 +7,17 @@ enum HistorySelectionPreference: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var title: String {
+        switch self {
+        case .firstItem:
+            L10n.string("First item")
+        case .latestNonFavorite:
+            L10n.string("Latest non-favorite item")
+        case .lastSelected:
+            L10n.string("Last selected item")
+        }
+    }
+
     init(preferenceValue: String) {
         self = Self(rawValue: preferenceValue) ?? .firstItem
     }

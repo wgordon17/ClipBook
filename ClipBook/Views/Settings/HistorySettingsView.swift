@@ -7,7 +7,17 @@ struct HistorySettingsView: View {
     SettingsSectionGroup() {
       SettingsToggle(title: L10n.string("Update history after action"), description: L10n.string("Move an item to the top of the history after a copy or paste action."), isOn: $model.preferences.updateHistoryAfterAction)
         .disabled(model.preferences.copySequenceModeEnabled)
-      SettingsToggle(title: L10n.string("Remember selection"), description: L10n.string("Open the history with the last selected item instead of the first one."), isOn: $model.preferences.rememberHistorySelection)
+      PickerRow(
+        title: L10n.string("Default selection"),
+        description: L10n.string("Choose which item is selected when opening or resetting clipboard history.")
+      ) {
+        Picker(L10n.string("Default selection"), selection: $model.forkPreferences.historySelection) {
+          ForEach(HistorySelectionPreference.allCases) { option in
+            Text(option.title).tag(option.rawValue)
+          }
+        }
+        .labelsHidden()
+      }
     }
 
     SettingsSectionGroup() {
