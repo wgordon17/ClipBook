@@ -2411,6 +2411,10 @@ extension SharedProcessStateTests {
             window.historyWindow.show()
             await window.settle()
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "first show")
+            // The window is never taller than the screen it opens on, so a small display
+            // gives it less than the saved 700 points.
+            let firstShowHeight = window.historyWindow.window.frame.height
+            #expect(firstShowHeight > 501)
             window.historyWindow.hide()
 
             // The next turn of the main queue sets the saved size on the window, after the
@@ -2418,7 +2422,7 @@ extension SharedProcessStateTests {
             window.model.preferences.historyWindowHeight = 500
             window.historyWindow.show()
             let originBeforeResize = window.originY
-            #expect(abs(window.historyWindow.window.frame.height - 700) <= 1)
+            #expect(abs(window.historyWindow.window.frame.height - firstShowHeight) <= 1)
             await window.settle()
             #expect(abs(window.historyWindow.window.frame.height - 500) <= 1)
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "reopened with another size")
