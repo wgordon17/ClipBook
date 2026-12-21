@@ -116,6 +116,55 @@ nonisolated protocol HistoryStore: Sendable {
     /// The header of the item as it is stored, or nil when it is not in the
     /// history, which includes the Trash.
     func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem?
+
+    /// Changes the item with `mutate` and, under `limit`, records the state it
+    /// had before as a revision, all in one transaction. `mutate` runs inside
+    /// that transaction, so it must not touch anything outside the item.
+    /// Returns nil when the item is not in the history, and `.unchanged` when
+    /// `mutate` left the title, kind, text and formatting as they were.
+    /// `marksConfidentialContent` makes the result count as new confidential
+    /// content of a sensitive item, so its expiry is kept.
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        convertingExternalAssets: Bool,
+        marksConfidentialContent: Bool,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome?
+    /// Puts the item back in the state of the revision at `targetSequence`, and
+    /// removes that revision and every later one. Returns the state the item
+    /// had and the revisions removed, so the revert can be undone, or nil when
+    /// the item is not in the history or has no such revision.
+    func revert(
+        clipID: UUID,
+        toSequence targetSequence: Int,
+        convertingExternalAssets: Bool
+    ) throws -> (
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        preRevertSnapshot: EncodedRevisionSnapshot,
+        poppedRevisions: [EncodedRevisionSnapshot]
+    )?
+    /// Puts an item back in the state a session's undo or redo holds. Returns
+    /// nil when the item is not in the history.
+    func restoreMutationState(
+        _ request: ClipboardRevisionRestoreRequest,
+        convertingExternalAssets: Bool
+    ) throws -> ClipboardItem?
+    /// The item, and its revisions when asked, as one consistent read, for
+    /// exporting. Returns nil when the item is in the Trash or expires.
+    func fetchExportableItemBundle(
+        id clipID: UUID,
+        includesRevisions: Bool
+    ) throws -> (
+        item: ClipboardItem,
+        revisions: [ClipboardRevisionSnapshot],
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    )?
 }
 
 nonisolated extension HistoryStore {
@@ -155,5 +204,60 @@ nonisolated extension HistoryStore {
     @discardableResult
     func saveAndReconcileItem(_ item: ClipboardItem) throws -> ClipboardItem {
         try saveAndReconcileItem(item, convertingExternalAssets: true)
+    }
+
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        marksConfidentialContent: Bool = false,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome? {
+        try applyTrackedMutation(
+            to: clipID,
+            action: action,
+            transformRawValue: transformRawValue,
+            limit: limit,
+            modifiedAt: modifiedAt,
+            convertingExternalAssets: true,
+            marksConfidentialContent: marksConfidentialContent,
+            mutating: mutate
+        )
+    }
+
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        convertingExternalAssets: Bool,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome? {
+        try applyTrackedMutation(
+            to: clipID,
+            action: action,
+            transformRawValue: transformRawValue,
+            limit: limit,
+            modifiedAt: modifiedAt,
+            convertingExternalAssets: convertingExternalAssets,
+            marksConfidentialContent: false,
+            mutating: mutate
+        )
+    }
+
+    func revert(clipID: UUID, toSequence targetSequence: Int) throws -> (
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        preRevertSnapshot: EncodedRevisionSnapshot,
+        poppedRevisions: [EncodedRevisionSnapshot]
+    )? {
+        try revert(clipID: clipID, toSequence: targetSequence, convertingExternalAssets: true)
+    }
+
+    func restoreMutationState(_ request: ClipboardRevisionRestoreRequest) throws -> ClipboardItem? {
+        try restoreMutationState(request, convertingExternalAssets: true)
     }
 }

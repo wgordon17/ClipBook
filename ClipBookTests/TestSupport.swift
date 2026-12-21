@@ -263,6 +263,64 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem? {
         try base.fetchActiveItemHeader(id: clipID)
     }
+
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        convertingExternalAssets: Bool,
+        marksConfidentialContent: Bool,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome? {
+        try base.applyTrackedMutation(
+            to: clipID,
+            action: action,
+            transformRawValue: transformRawValue,
+            limit: limit,
+            modifiedAt: modifiedAt,
+            convertingExternalAssets: convertingExternalAssets,
+            marksConfidentialContent: marksConfidentialContent,
+            mutating: mutate
+        )
+    }
+
+    func revert(
+        clipID: UUID,
+        toSequence targetSequence: Int,
+        convertingExternalAssets: Bool
+    ) throws -> (
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        preRevertSnapshot: EncodedRevisionSnapshot,
+        poppedRevisions: [EncodedRevisionSnapshot]
+    )? {
+        try base.revert(
+            clipID: clipID,
+            toSequence: targetSequence,
+            convertingExternalAssets: convertingExternalAssets
+        )
+    }
+
+    func restoreMutationState(
+        _ request: ClipboardRevisionRestoreRequest,
+        convertingExternalAssets: Bool
+    ) throws -> ClipboardItem? {
+        try base.restoreMutationState(request, convertingExternalAssets: convertingExternalAssets)
+    }
+
+    func fetchExportableItemBundle(
+        id clipID: UUID,
+        includesRevisions: Bool
+    ) throws -> (
+        item: ClipboardItem,
+        revisions: [ClipboardRevisionSnapshot],
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    )? {
+        try base.fetchExportableItemBundle(id: clipID, includesRevisions: includesRevisions)
+    }
 }
 
 struct RenderedViewSnapshot {

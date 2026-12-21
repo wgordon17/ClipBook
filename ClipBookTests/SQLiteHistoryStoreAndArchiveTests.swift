@@ -5518,6 +5518,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 throw HistoryStoreError.openFailed
             }
             defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 5_000)
             return try body(db)
         }
 
@@ -6134,6 +6135,490 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(!header.isContentLoaded)
                 #expect(try store.fetchActiveItemHeader(id: trashed.id) == nil)
                 #expect(try store.fetchActiveItemHeader(id: UUID()) == nil)
+            }
+        }
+
+        // MARK: Tracked mutation and revert
+
+        static let tick = Date(timeIntervalSince1970: 1_700_000_900)
+
+        @discardableResult
+        static func mutate(
+            _ store: GRDBHistoryStore,
+            _ id: UUID,
+            action: ClipboardModificationAction = .edit,
+            limit: RevisionHistoryLimit = .unlimited,
+            _ change: (inout ClipboardItem) -> Void
+        ) throws -> ClipMutationOutcome {
+            try #require(try store.applyTrackedMutation(
+                to: id,
+                action: action,
+                transformRawValue: nil,
+                limit: limit,
+                modifiedAt: tick,
+                convertingExternalAssets: false,
+                marksConfidentialContent: false,
+                mutating: change
+            ))
+        }
+
+        static func revisionSequences(at dbURL: URL, _ id: UUID) throws -> [Int] {
+            let text = try queryText(
+                at: dbURL,
+                "SELECT group_concat(sequence) FROM (SELECT sequence FROM clip_revisions WHERE clipId = '\(id.uuidString)' ORDER BY sequence);"
+            )
+            return (text ?? "").split(separator: ",").compactMap { Int($0) }
+        }
+
+        static func rawBytePatterns(for canary: String) -> [(String, Data)] {
+            let utf8 = Data(canary.utf8)
+            var patterns: [(String, Data)] = [("utf8", utf8)]
+            if let le = canary.data(using: .utf16LittleEndian) { patterns.append(("utf16LE", le)) }
+            if let be = canary.data(using: .utf16BigEndian) { patterns.append(("utf16BE", be)) }
+            for pad in 0..<3 {
+                let encoded = (Data(repeating: 0x41, count: pad) + utf8).base64EncodedString()
+                let drop = pad == 0 ? 0 : 4
+                let usable = ((utf8.count + pad) / 3) * 4 - drop
+                if usable >= 8 {
+                    let start = encoded.index(encoded.startIndex, offsetBy: drop)
+                    patterns.append(("base64-\(pad)", Data(encoded[start..<encoded.index(start, offsetBy: usable)].utf8)))
+                }
+            }
+            return patterns
+        }
+
+        @Test
+        func redactedSecretRevisionIsSealedAndLeavesNoCanaryInTheDatabaseFiles() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let textCanary = ["sk", "-proj-", "REVCANARY_TEXT_", "0123456789abcdef"].joined()
+                let titleCanary = ["TITLE", "_REVCANARY_", "9876543210zyxwvu"].joined()
+                let htmlCanary = ["https://leak.example/", "REVCANARY_HREF_", "5566778899aabbcc"].joined()
+                let item = ClipboardItem.fixture(
+                    kind: .richText,
+                    title: titleCanary,
+                    text: "token \(textCanary)",
+                    html: "<a href=\"\(htmlCanary)\">link</a>"
+                )
+                try store.upsert(item)
+
+                try Self.mutate(store, item.id) {
+                    $0.title = nil
+                    $0.text = "REDACTED"
+                    $0.setFormatting(html: nil, rtfData: nil)
+                }
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%' AND isEncrypted = 1") >= 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
+
+                for name in ["History.sqlite", "History.sqlite-wal"] {
+                    let url = directory.appendingPathComponent(name)
+                    guard let bytes = try? Data(contentsOf: url) else { continue }
+                    for canary in [textCanary, titleCanary, htmlCanary] {
+                        for (label, needle) in Self.rawBytePatterns(for: canary) {
+                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
+                        }
+                    }
+                }
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                let original = try #require(bundle.revisions.first)
+                #expect(original.summary.isSensitive)
+                #expect(original.text == "token \(textCanary)")
+                #expect(original.html == "<a href=\"\(htmlCanary)\">link</a>")
+                #expect(original.summary.title == titleCanary)
+            }
+        }
+
+        @Test
+        func tamperedSealedRevisionRowsFailClosedOnExportAndRevert() throws {
+            func seeded(_ store: GRDBHistoryStore, _ text: String) throws -> UUID {
+                let item = ClipboardItem.fixture(text: text, sensitivity: .sensitive)
+                try store.upsert(item)
+                try Self.mutate(store, item.id) { $0.text = "after \(text)" }
+                return item.id
+            }
+            let bodyA = ["sk", "-proj-", "TAMPER_A_", "0123456789abcdef"].joined()
+            let bodyB = ["sk", "-proj-", "TAMPER_B_", "fedcba9876543210"].joined()
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let id = try seeded(store, bodyA)
+                #expect(try store.fetchExportableItemBundle(id: id, includesRevisions: true)?.revisions.count == 1)
+
+                // (a) an oversized hash is refused without trapping.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))' WHERE clipId = '\(id.uuidString)';")
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.fetchExportableItemBundle(id: id, includesRevisions: true)
+                }
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let id = try seeded(store, bodyA)
+                // (b) a sealed row cannot be turned into a plain one.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 0 WHERE clipId = '\(id.uuidString)';")
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.fetchExportableItemBundle(id: id, includesRevisions: true)
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let idA = try seeded(store, bodyA)
+                let idB = try seeded(store, bodyB)
+                // (c) a blob name moved from one clip to another does not verify.
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(idA.uuidString)')
+                    WHERE clipId = '\(idB.uuidString)';
+                    """)
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: idB, toSequence: 0, convertingExternalAssets: false)
+                }
+                #expect(try store.revert(clipID: idA, toSequence: 0, convertingExternalAssets: false) != nil)
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let id = try seeded(store, bodyA)
+                // (c) the sensitivity of a sealed row is bound to it.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET sensitivity = 'notSensitive' WHERE clipId = '\(id.uuidString)';")
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id.uuidString)'") == 1)
+            }
+        }
+
+        @Test
+        func revertingRichTextRestoresBodyFormattingAndKeepsTagsFavoriteAndPlace() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let tag = try store.createTag(name: "Work", color: "#3B85ED")
+                let html = "<p>Rich <b>body</b></p>"
+                let rtf = Data("{\\rtf1\\ansi Rich body}".utf8)
+                var item = ClipboardItem.fixture(
+                    kind: .richText, text: "Rich body", rtfData: rtf, html: html, isFavorite: true, tags: [tag.id]
+                )
+                item.tagOrders = [tag.id: 4]
+                item.favoriteOrder = 2
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, item.id, action: .transform) {
+                    $0.text = "RICH BODY"
+                    $0.setFormatting(html: "<p>RICH</p>", rtfData: nil)
+                }
+                guard case .updated(let previousItem, let updatedItem, _, _, _, _, _, let sequence, _) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(sequence == 0)
+                #expect(!previousItem.isContentLoaded)
+                #expect(updatedItem.modifiedAt == Date(timeIntervalSince1970: 1_700_000_900))
+                #expect(updatedItem.revisionCount == 1)
+                #expect(updatedItem.hasSensitiveRevisions == nil)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "transform")
+
+                let reverted = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.modifiedAt == nil)
+                #expect(reverted.item.revisionCount == nil)
+                #expect(reverted.poppedRevisions.count == 1)
+                #expect(try reverted.preRevertSnapshot.decodedSnapshot().text == "RICH BODY")
+
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(!header.isContentLoaded)
+                #expect(header.tagOrders == [tag.id: 4])
+                #expect(header.favoriteOrder == 2)
+                #expect(header.isFavorite)
+                #expect(header.deletedAt == nil)
+                let full = try store.loadingContent(of: header, scope: .full)
+                #expect(full.text == "Rich body")
+                #expect(full.html == html)
+                #expect(full.rtfData == rtf)
+
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(item.id.uuidString)' AND modifiedAt IS NULL AND lastAction IS NULL AND revisionCount = 0") == 1)
+            }
+        }
+
+        @Test
+        func revertingALinkChangedToTextDoesNotBringBackStaleLinkPreview() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let details = LinkPreviewDetails(
+                    url: "https://example.com/page", title: "Example", description: "A page",
+                    imagePath: nil, faviconPath: nil, fetchedAt: Date(timeIntervalSince1970: 1_700_000_000)
+                )
+                let item = ClipboardItem.fixture(kind: .link, text: "https://example.com/page", linkPreviewDetails: details)
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, item.id) {
+                    $0.kind = .text
+                    $0.text = "plain words now"
+                }
+                guard case .updated(_, let updatedItem, _, _, _, _, _, _, _) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(updatedItem.kind == .text)
+
+                let reverted = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.kind == .link)
+                #expect(reverted.item.linkPreviewDetails == nil)
+                let full = try store.loadingContent(of: try #require(try store.fetchAll().first { $0.id == item.id }), scope: .full)
+                #expect(full.kind == .link)
+                #expect(full.text == "https://example.com/page")
+                #expect(full.linkPreviewDetails == nil)
+            }
+        }
+
+        @Test
+        func renamingAnImageKeepsItsRecognizedTextQRTextAndAsset() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let png = try TestSupport.makePNGData(pixelWidth: 8, pixelHeight: 8, color: .systemTeal)
+                let id = UUID()
+                let assetURL = try store.writeManagedAsset(pngData: png, role: .image, clipID: id, encrypted: false)
+                let item = ClipboardItem.fixture(
+                    id: id, kind: .image, title: "Before", text: "Recognized words", qrCodeText: "QR payload",
+                    assetPath: assetURL.path, imageDigest: store.computeImageDigest(forPNGData: png)
+                )
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, id, action: .rename) { $0.title = "After" }
+                guard case .updated(_, _, _, _, let snapshot, _, _, _, _) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(snapshot.summary.title == "Before")
+                #expect(snapshot.summary.preview == nil)
+                #expect(try snapshot.decodedSnapshot().text == nil)
+
+                func assertIntact(_ step: String) throws {
+                    let header = try #require(try store.fetchAll().first { $0.id == id })
+                    let full = try store.loadingContent(of: header, scope: .full)
+                    #expect(full.text == "Recognized words", "\(step)")
+                    #expect(full.qrCodeText == "QR payload", "\(step)")
+                    #expect(full.assetPath == assetURL.path, "\(step)")
+                    #expect(FileManager.default.fileExists(atPath: assetURL.path), "\(step)")
+                }
+                try assertIntact("rename")
+                #expect(try store.fetchAll().first?.title == "After")
+
+                let reverted = try #require(try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.title == "Before")
+                try assertIntact("revert")
+            }
+        }
+
+        @Test
+        func originalStaysPinnedAcrossMoreMutationsThanTheLimitKeeps() throws {
+            let cases: [(RevisionHistoryLimit, Int, [Int])] = [
+                (.originalOnly, 4, [0]),
+                (.revisions(5), 9, [0, 4, 5, 6, 7, 8]),
+                (.unlimited, 12, Array(0...11)),
+                (.off, 3, []),
+            ]
+            for (limit, mutations, expectedSequences) in cases {
+                try TestSupport.withTemporaryHistoryStore { store, directory in
+                    let dbURL = directory.appendingPathComponent("History.sqlite")
+                    let item = ClipboardItem.fixture(text: "original text")
+                    try store.upsert(item)
+                    for step in 1...mutations {
+                        try Self.mutate(store, item.id, limit: limit) { $0.text = "version \(step)" }
+                    }
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == expectedSequences, "\(limit)")
+                    let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.map(\.summary.sequence) == expectedSequences, "\(limit)")
+                    if limit.isTrackingEnabled {
+                        #expect(bundle.revisions.first?.text == "original text", "\(limit)")
+                        #expect(bundle.revisions.first?.summary.isOriginal == true)
+                    }
+                    #expect(bundle.item.text == "version \(mutations)")
+                    #expect(bundle.item.modifiedAt != nil, "\(limit)")
+                    #expect(bundle.item.revisionCount == (expectedSequences.isEmpty ? nil : expectedSequences.count), "\(limit)")
+                    #expect(try Self.count(at: dbURL, "clip_revision_blobs") == expectedSequences.count, "\(limit)")
+                }
+            }
+        }
+
+        @Test
+        func unchangedMutationWritesNothing() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = ClipboardItem.fixture(title: "Same", text: "same body")
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "same body" }
+                guard case .unchanged(let unchanged) = outcome else {
+                    Issue.record("Expected an unchanged outcome")
+                    return
+                }
+                #expect(unchanged.id == item.id)
+                #expect(unchanged.modifiedAt == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "modifiedAt IS NULL AND lastAction IS NULL AND revisionCount = 0") == 1)
+                #expect(try store.applyTrackedMutation(
+                    to: UUID(), action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Self.tick
+                ) { $0.text = "x" } == nil)
+            }
+        }
+
+        @Test
+        func bodiesAboveTheRevisionLimitAreChangedWithoutBeingRecorded() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = ClipboardItem.fixture(text: "small start")
+                try store.upsert(item)
+                let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+                let outcome = try Self.mutate(store, item.id) { $0.text = huge }
+                guard case .updatedWithoutRecord(let previous, let updated) = outcome else {
+                    Issue.record("Expected updatedWithoutRecord")
+                    return
+                }
+                #expect(!previous.isContentLoaded)
+                #expect(updated.revisionCount == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(try store.loadingContent(of: header, scope: .body).text?.utf8.count == huge.utf8.count)
+            }
+        }
+
+        @Test
+        func sealedMergeRevisionsAreStoredRawWhileOtherSealedRevisionsAreCompressed() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let secret = ["sk", "-proj-", "MERGE_BLOB_", "0123456789abcdef"].joined()
+                let item = ClipboardItem.fixture(
+                    text: String(repeating: "\(secret) padding padding ", count: 40), sensitivity: .sensitive
+                )
+                try store.upsert(item)
+                try Self.mutate(store, item.id, action: .copyAndMerge) {
+                    $0.text = String(repeating: "\(secret) merged merged ", count: 40)
+                }
+                try Self.mutate(store, item.id, action: .edit) {
+                    $0.text = String(repeating: "\(secret) edited edited ", count: 40)
+                }
+                func compression(_ sequence: Int) throws -> Int? {
+                    try Self.queryInt(at: dbURL, """
+                        SELECT compression FROM clip_revision_blobs
+                        WHERE hash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(item.id.uuidString)' AND sequence = \(sequence));
+                        """)
+                }
+                #expect(try compression(0) == 1)
+                #expect(try compression(1) == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 1 AND action = 'copyAndMerge'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%'") == 2)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions[1].text == String(repeating: "\(secret) merged merged ", count: 40))
+            }
+        }
+
+        @Test
+        func plainRevisionBlobsAreCompressedAndSharedAcrossClipsAndAHealedBlobIsRewritten() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let html = String(repeating: "<p class=\"row\">shared formatting body</p>\n", count: 800)
+                #expect(html.utf8.count >= 32 * 1024)
+                func clip(_ text: String) throws -> ClipboardItem {
+                    let item = ClipboardItem.fixture(kind: .richText, text: text, html: html)
+                    try store.upsert(item)
+                    return item
+                }
+                let first = try clip("first clip")
+                let second = try clip("second clip")
+                for item in [first, second] {
+                    try Self.mutate(store, item.id) { $0.text = "changed \(item.text ?? "")" }
+                }
+
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%' AND length(hash) = 66") == 3)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%'") == 0)
+                let htmlHash = try #require(try Self.queryText(at: dbURL, "SELECT htmlHash FROM clip_revisions WHERE clipId = '\(first.id.uuidString)';"))
+                #expect(try Self.queryText(at: dbURL, "SELECT htmlHash FROM clip_revisions WHERE clipId = '\(second.id.uuidString)';") == htmlHash)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(htmlHash)' AND compression = 1 AND length(bytes) < rawByteLength") == 1)
+
+                try store.delete(first.id)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(htmlHash)'") == 1)
+
+                try Self.exec(at: dbURL, "UPDATE clip_revision_blobs SET bytes = X'0001' WHERE hash = '\(htmlHash)';")
+                let third = try clip("third clip")
+                try Self.mutate(store, third.id) { $0.text = "changed third" }
+                let bundle = try #require(try store.fetchExportableItemBundle(id: second.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.html == html)
+                #expect(try #require(try store.fetchExportableItemBundle(id: third.id, includesRevisions: true)).revisions.first?.html == html)
+
+                try store.delete(second.id)
+                try store.delete(third.id)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+            }
+        }
+
+        @Test
+        func restoreMutationStateKeepsLiveTagOrdersAndIgnoresMissingOrTrashedItems() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let tag = try store.createTag(name: "Live", color: "#3B85ED")
+                var item = ClipboardItem.fixture(text: "undo me", tags: [tag.id])
+                item.tagOrders = [tag.id: 7]
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "mutated" }
+                guard case .updated(_, _, _, _, let previousSnapshot, _, _, _, _) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+
+                var live = try #require(try store.fetchActiveItemHeader(id: item.id))
+                live.tagOrders = [tag.id: 9]
+                try store.upsert(live)
+
+                func request(_ id: UUID, restoring: Bool = true, target: EncodedRevisionSnapshot? = previousSnapshot) -> ClipboardRevisionRestoreRequest {
+                    ClipboardRevisionRestoreRequest(
+                        clipID: id, restoresBodyAndFormatting: restoring, target: target,
+                        linkPreviewDetails: nil, targetCopyMetadata: nil, modifiedAt: nil,
+                        lastAction: nil, lastTransformRawValue: nil, insertingRevisions: [], deletingSequences: [0]
+                    )
+                }
+                let restored = try #require(try store.restoreMutationState(request(item.id), convertingExternalAssets: false))
+                #expect(restored.tagOrders == [tag.id: 9])
+                #expect(restored.modifiedAt == nil)
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "undo me")
+
+                #expect(throws: RevisionBlobCodecError.corruptedData) {
+                    _ = try store.restoreMutationState(request(item.id, target: nil), convertingExternalAssets: false)
+                }
+                #expect(try store.restoreMutationState(request(item.id, restoring: false, target: nil), convertingExternalAssets: false) != nil)
+
+                #expect(try store.restoreMutationState(request(UUID()), convertingExternalAssets: false) == nil)
+                try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_001_000))
+                #expect(try store.restoreMutationState(request(item.id), convertingExternalAssets: false) == nil)
+                #expect(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false) == nil)
+                #expect(try store.applyTrackedMutation(
+                    to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Self.tick
+                ) { $0.text = "no" } == nil)
+            }
+        }
+
+        @Test
+        func exportableBundleIsNilForTrashedOrExpiringItems() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let live = ClipboardItem.fixture(text: "exportable")
+                let trashed = ClipboardItem.fixture(text: "trashed")
+                let expiring = ClipboardItem.fixture(text: "expiring")
+                for item in [live, trashed, expiring] {
+                    try store.upsert(item)
+                }
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 4102444800 WHERE id = '\(expiring.id.uuidString)';")
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: live.id, includesRevisions: false))
+                #expect(bundle.item.id == live.id)
+                #expect(bundle.revisions.isEmpty)
+                #expect(try store.fetchExportableItemBundle(id: trashed.id, includesRevisions: true) == nil)
+                #expect(try store.fetchExportableItemBundle(id: expiring.id, includesRevisions: false) == nil)
+                #expect(try store.fetchExportableItemBundle(id: UUID(), includesRevisions: false) == nil)
             }
         }
     }

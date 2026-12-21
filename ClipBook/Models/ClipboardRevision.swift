@@ -291,6 +291,10 @@ nonisolated struct ClipboardRevisionRestoreRequest: Hashable, Sendable {
 /// The result of changing an item and recording the change.
 nonisolated enum ClipMutationOutcome: Equatable, Sendable {
     case unchanged(ClipboardItem)
+    /// The item was changed, but the change could not be recorded because the
+    /// body before or after it is too large to keep. Nothing was added to the
+    /// item's revisions, and there is no state to undo the change with.
+    case updatedWithoutRecord(previousItem: ClipboardItem, item: ClipboardItem)
     case updated(
         previousItem: ClipboardItem,
         item: ClipboardItem,

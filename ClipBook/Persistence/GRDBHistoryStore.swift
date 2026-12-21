@@ -1249,7 +1249,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     // MARK: - Write & Reconcile Helpers
 
-    private enum AssetPersistenceMode {
+    enum AssetPersistenceMode {
         case nonDestructiveEncryptedStaging
         case reconcileManagedAssets
     }
@@ -1523,7 +1523,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
         var linkPreview: LinkPreviewDetails? = nil
     }
 
-    private func persistUpsert(
+    func persistUpsert(
         in db: Database,
         item: ClipboardItem,
         keys: ClipBookDerivedKeys,
