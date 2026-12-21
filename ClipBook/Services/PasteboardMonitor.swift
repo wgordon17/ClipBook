@@ -37,6 +37,7 @@ final class PasteboardMonitor {
             }
         }
     }
+    private var forkPreferences = ForkPreferences()
     // Parsed from the setting when it changes rather than on every poll, ten
     // times a second.
     private var ignoredApplicationEntries = AppPreferences().ignoredApplicationEntries
@@ -167,6 +168,10 @@ final class PasteboardMonitor {
             clearPendingCopyAndMergeItem()
         }
         self.preferences = preferences
+    }
+
+    func updateForkPreferences(_ forkPreferences: ForkPreferences) {
+        self.forkPreferences = forkPreferences
     }
 
     func markCopySequencePasteBoundary() {

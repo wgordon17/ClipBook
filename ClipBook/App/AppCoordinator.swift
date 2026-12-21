@@ -106,8 +106,20 @@ final class AppCoordinator: ObservableObject {
   private let historyUndoManager: UndoManager = {
     let undoManager = UndoManager()
     undoManager.levelsOfUndo = 50
+    undoManager.groupsByEvent = false
     return undoManager
   }()
+  /// What each undo or redo step of a tracked change holds, by the token its
+  /// slot carries.
+  private(set) var sessionUndoEntriesByToken: [UUID: SessionRevisionUndoEntry] = [:]
+  /// One slot per undo step, oldest first, in step with `historyUndoManager`.
+  /// A step that holds no entry, such as moving to the Trash, has a nil slot,
+  /// and so does a step whose entry was dropped.
+  private(set) var undoGroupSlots: [UUID?] = []
+  private(set) var redoGroupSlots: [UUID?] = []
+  /// Set by a step that found nothing to do because its item or its entry is
+  /// gone, so the undo or redo goes on to the step before it.
+  private var lastUndoExecutionWasPurgedNoOp = false
 
   /// After the trial the history keeps showing and taking in new items, but
   /// its items can no longer be copied, pasted, edited or otherwise reused.
@@ -168,6 +180,7 @@ final class AppCoordinator: ObservableObject {
     if forkPreferences != loadedForkPreferences {
       preferencesStore.saveForkPreferences(model.forkPreferences)
     }
+    clipboardMonitor.updateForkPreferences(model.forkPreferences)
   }
 
   func applyUpdatePreferences() {
@@ -881,10 +894,7 @@ final class AppCoordinator: ObservableObject {
     let changes = Self.preferenceChanges(from: lastAppliedPreferences, to: current)
 
     preferencesStore.save(current)
-    preferencesStore.saveForkPreferences(model.forkPreferences)
-    if !model.forkPreferences.warnsAboutSuspiciousUnicode {
-      model.hasSuspiciousUnicodeWarning = false
-    }
+    saveForkPreferences()
     if changes.appearance {
       applyAppearance()
     }
@@ -906,6 +916,17 @@ final class AppCoordinator: ObservableObject {
     }
     // After applyLanguage, which can normalize `language`, so the next call sees no change.
     lastAppliedPreferences = model.preferences
+  }
+
+  /// Saves the preferences that belong to the fork and hands them to the
+  /// pasteboard monitor. It leaves the language and the appearance alone, so
+  /// changing one of them never touches what the whole process shares.
+  func saveForkPreferences() {
+    preferencesStore.saveForkPreferences(model.forkPreferences)
+    if !model.forkPreferences.warnsAboutSuspiciousUnicode {
+      model.hasSuspiciousUnicodeWarning = false
+    }
+    clipboardMonitor.updateForkPreferences(model.forkPreferences)
   }
 
   func persistPreferences() {
@@ -1059,9 +1080,20 @@ final class AppCoordinator: ObservableObject {
       let deletedItems = resolvedActiveItems.filter { !keepingItems || !shouldKeepWhenClearingHistory($0) }
         + (try historyStore.fetchTrashedItems())
       try historyStore.clear(keepingFavoritesAndTaggedItems: keepingItems)
-      for item in deletedItems {
-        pendingLinkPreviewModelUpdatesByItemID[item.id] = nil
+      let deletedItemIDs = Set(deletedItems.map(\.id))
+      if keepingItems {
+        let keptItemIDs = Set(remainingKeptItems.map(\.id))
+        deletedItemIDs.forEach(cancelLinkPreviewTask)
+        // Steps of items the history keeps stay, and so do the steps that
+        // only move items to the Trash.
+        purgeSessionUndoEntries(
+          for: deletedItemIDs.union(Set(sessionUndoEntriesByToken.values.map(\.itemID)).subtracting(keptItemIDs))
+        )
+      } else {
+        cancelLinkPreviewTasks()
+        removeAllHistoryUndoSteps()
       }
+      rescheduleExpiryTimer()
       var urlsToScrub: [URL] = []
       if keepingItems {
         urlsToScrub.append(contentsOf: evictAndCollectManagedLinkPreviewFileURLs(for: deletedItems))
@@ -1589,13 +1621,14 @@ final class AppCoordinator: ObservableObject {
   /// Deletes the items from the store for good, drops their cached previews,
   /// and takes them out of the model. Items in the Trash are deleted the same
   /// way as items in the history.
-  private func removeFromHistory(_ items: [ClipboardItem]) throws {
+  private func removeFromHistory(_ items: [ClipboardItem], reschedulesExpiryTimer: Bool = true) throws {
     guard !items.isEmpty else {
       return
     }
 
     let deletedItemIDs = Set(items.map(\.id))
     try historyStore.delete(ids: items.map(\.id))
+    purgeSessionUndoEntries(for: deletedItemIDs)
     // A menu or a row may hold a copy of an item from before its link preview
     // was saved, while an expiry deletion can pass a fresh SQLite row before
     // `pendingLinkPreviewModelUpdatesByItemID` flushes to `model.items`. Collect
@@ -1664,13 +1697,14 @@ final class AppCoordinator: ObservableObject {
     if !urlsToScrub.isEmpty {
       ImageAssetStore.secureUnlinkBatch(urlsToScrub)
     }
-    for id in deletedItemIDs {
-      pendingLinkPreviewModelUpdatesByItemID[id] = nil
-    }
+    deletedItemIDs.forEach(cancelLinkPreviewTask)
     model.remove(deletedItemIDs)
     invalidateRenderedTextCaches()
     for id in deletedItemIDs {
       SVGImageRenderer.shared.removeRendering(for: id)
+    }
+    if reschedulesExpiryTimer {
+      rescheduleExpiryTimer()
     }
   }
 
@@ -1721,7 +1755,8 @@ final class AppCoordinator: ObservableObject {
     model.remove(trashedIDSet)
     model.insertIntoTrash(trashedItems)
 
-    historyUndoManager.registerUndo(withTarget: self) { coordinator in
+    registerHistoryUndo { coordinator in
+      coordinator.consumeActiveUndoSlot()
       coordinator.restoreFromTrash(ids: trashedItemIDs, selection: selection)
     }
   }
@@ -1733,6 +1768,7 @@ final class AppCoordinator: ObservableObject {
     do {
       let restoredItems = try historyStore.fetchTrashedItems().filter { idSet.contains($0.id) }
       guard !restoredItems.isEmpty else {
+        markUndoExecutionAsPurgedNoOp()
         return
       }
 
@@ -1740,7 +1776,8 @@ final class AppCoordinator: ObservableObject {
       model.remove(Set(restoredItems.map(\.id)))
       model.restore(restoredItems, selection: selection)
       let restoredItemIDs = restoredItems.map(\.id)
-      historyUndoManager.registerUndo(withTarget: self) { coordinator in
+      registerHistoryUndo { coordinator in
+        coordinator.consumeActiveUndoSlot()
         coordinator.moveToTrash(ids: restoredItemIDs)
       }
     } catch {
@@ -1751,11 +1788,125 @@ final class AppCoordinator: ObservableObject {
   /// Moves items of the history to the Trash again, when a restore is undone.
   private func moveToTrash(ids: [ClipboardItem.ID]) {
     let idSet = Set(ids)
+    let matchingItems = model.items.filter { idSet.contains($0.id) }
+    guard !matchingItems.isEmpty else {
+      markUndoExecutionAsPurgedNoOp()
+      return
+    }
+
     do {
-      try moveToTrash(model.items.filter { idSet.contains($0.id) })
+      try moveToTrash(matchingItems)
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
+  }
+
+  // MARK: - Session undo
+
+  /// Registers an undo step on the history's undo manager. Steps are not
+  /// grouped by event, so each one is its own group, and each group gets a
+  /// slot that says which entry in `sessionUndoEntriesByToken` it relies on,
+  /// if any. The closure has to call `consumeActiveUndoSlot()` first.
+  private func registerHistoryUndo(token: UUID? = nil, _ action: @escaping (AppCoordinator) -> Void) {
+    if historyUndoManager.isUndoing {
+      redoGroupSlots.append(token)
+    } else {
+      if !historyUndoManager.isRedoing {
+        for case let redoToken? in redoGroupSlots {
+          sessionUndoEntriesByToken[redoToken] = nil
+        }
+        redoGroupSlots.removeAll()
+      }
+      undoGroupSlots.append(token)
+      while undoGroupSlots.count > historyUndoManager.levelsOfUndo {
+        if let droppedToken = undoGroupSlots.removeFirst() {
+          sessionUndoEntriesByToken[droppedToken] = nil
+        }
+      }
+    }
+
+    let opensGroup = historyUndoManager.groupingLevel == 0
+    if opensGroup {
+      historyUndoManager.beginUndoGrouping()
+    }
+    historyUndoManager.registerUndo(withTarget: self) { coordinator in
+      action(coordinator)
+    }
+    if opensGroup {
+      historyUndoManager.endUndoGrouping()
+    }
+  }
+
+  /// Takes the slot of the step that is being undone or redone, so the slots
+  /// stay in step with the undo manager's stacks.
+  private func consumeActiveUndoSlot() {
+    if historyUndoManager.isUndoing {
+      _ = undoGroupSlots.popLast()
+    } else if historyUndoManager.isRedoing {
+      _ = redoGroupSlots.popLast()
+    }
+  }
+
+  /// Tells `undoHistoryChange()` and `redoHistoryChange()` that the step they
+  /// just ran had nothing left to do, so they go on to the next one.
+  private func markUndoExecutionAsPurgedNoOp() {
+    if historyUndoManager.isUndoing || historyUndoManager.isRedoing {
+      lastUndoExecutionWasPurgedNoOp = true
+    }
+  }
+
+  /// Drops every step of the items, not only the one that went stale. Keeping
+  /// an older step of an item whose newer step is gone would let the older one
+  /// undo over changes it knows nothing about.
+  private func purgeSessionUndoEntries(for itemIDs: Set<UUID>) {
+    guard !itemIDs.isEmpty, !sessionUndoEntriesByToken.isEmpty else {
+      return
+    }
+
+    let purgedTokens = Set(sessionUndoEntriesByToken.filter { itemIDs.contains($0.value.itemID) }.keys)
+    guard !purgedTokens.isEmpty else {
+      return
+    }
+
+    for token in purgedTokens {
+      sessionUndoEntriesByToken[token] = nil
+    }
+    undoGroupSlots = undoGroupSlots.map { slot in slot.flatMap { purgedTokens.contains($0) ? nil : $0 } }
+    redoGroupSlots = redoGroupSlots.map { slot in slot.flatMap { purgedTokens.contains($0) ? nil : $0 } }
+  }
+
+  /// Forgets every undo and redo step, the ones that move items to the Trash
+  /// included.
+  private func removeAllHistoryUndoSteps() {
+    historyUndoManager.removeAllActions()
+    undoGroupSlots.removeAll()
+    redoGroupSlots.removeAll()
+    sessionUndoEntriesByToken.removeAll()
+  }
+
+  /// The items whose steps hold more revisions than `limit` keeps.
+  func itemIDsExceedingUndoLimit(_ limit: RevisionHistoryLimit) -> Set<UUID> {
+    Set(sessionUndoEntriesByToken.values.filter { $0.exceedsUndoLimit(limit) }.map(\.itemID))
+  }
+
+  /// The items whose steps hold sensitive content.
+  func itemIDsHoldingSensitiveUndoState() -> Set<UUID> {
+    Set(sessionUndoEntriesByToken.values.filter(\.holdsSensitiveState).map(\.itemID))
+  }
+
+  /// Makes the steps of the items keep until they are dropped, as the items
+  /// were starred or tagged, and keeps their saved revisions too.
+  private func keepRevisionsOfKeptItems(withIDs itemIDs: [UUID]) throws {
+    guard !itemIDs.isEmpty else {
+      return
+    }
+
+    _ = try historyStore.clearRevisionExpiries(for: itemIDs)
+    let keptIDs = Set(itemIDs)
+    for (token, entry) in sessionUndoEntriesByToken where keptIDs.contains(entry.itemID) {
+      sessionUndoEntriesByToken[token]?.clearExpiry()
+    }
+    rescheduleExpiryTimer()
   }
 
   func putBack(_ items: [ClipboardItem]) {
@@ -1771,7 +1922,13 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    historyUndoManager.undo()
+    // A step whose item or entry is gone does nothing, so the key press goes
+    // on to the step before it rather than being lost.
+    repeat {
+      lastUndoExecutionWasPurgedNoOp = false
+      historyUndoManager.undo()
+    } while lastUndoExecutionWasPurgedNoOp && historyUndoManager.canUndo
+    lastUndoExecutionWasPurgedNoOp = false
   }
 
   func redoHistoryChange() {
@@ -1779,7 +1936,11 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    historyUndoManager.redo()
+    repeat {
+      lastUndoExecutionWasPurgedNoOp = false
+      historyUndoManager.redo()
+    } while lastUndoExecutionWasPurgedNoOp && historyUndoManager.canRedo
+    lastUndoExecutionWasPurgedNoOp = false
   }
 
   /// Deletes items in the Trash for good, once the user confirms it.
@@ -2206,7 +2367,7 @@ final class AppCoordinator: ObservableObject {
   /// content kept for a limited time, and sets a timer for the next one.
   /// They skip the Trash. While an archive is written or read, the items are
   /// left alone; this runs again once that is done.
-  private func deleteExpiredItems() {
+  private func deleteExpiredItems(now: Date = Date()) {
     expiryTimer?.invalidate()
     expiryTimer = nil
     guard !isHistoryArchiveOperationRunning,
@@ -2216,17 +2377,43 @@ final class AppCoordinator: ObservableObject {
     }
 
     do {
-      let now = Date()
       let expiredItems = try historyStore.fetchItems(expiringBy: now)
       if !expiredItems.isEmpty {
-        try removeFromHistory(expiredItems)
+        try removeFromHistory(expiredItems, reschedulesExpiryTimer: false)
       }
-      if let nextExpiryDate = try historyStore.nextExpiryDate() {
-        scheduleExpiryCheck(at: max(nextExpiryDate, now.addingTimeInterval(1)))
-      }
+      // The items stay, but the revisions and undo steps that expired go, the
+      // whole chain of each item, so no older step jumps over a dropped one.
+      let updatedItems = try historyStore.purgeExpiredRevisions(by: now)
+      let expiredUndoItemIDs = Set(
+        sessionUndoEntriesByToken.values
+          .filter { $0.earliestExpiresAt.map { $0 <= now } == true }
+          .map(\.itemID)
+      )
+      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(expiredUndoItemIDs))
+      model.replace(updatedItems)
+      rescheduleExpiryTimer(now: now)
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
+  }
+
+  /// Sets the timer for the next moment something expires: an item or one of
+  /// its saved revisions in the store, or a step the session can undo.
+  private func rescheduleExpiryTimer(now: Date = Date()) {
+    expiryTimer?.invalidate()
+    expiryTimer = nil
+    guard !isHistoryArchiveOperationRunning,
+          historyStore.lockState == .unlocked else {
+      return
+    }
+
+    let storeExpiry = try? historyStore.nextExpiryDate()
+    let undoExpiry = sessionUndoEntriesByToken.values.compactMap(\.earliestExpiresAt).min()
+    guard let nextExpiry = [storeExpiry, undoExpiry].compactMap({ $0 }).min() else {
+      return
+    }
+
+    scheduleExpiryCheck(at: max(nextExpiry, now.addingTimeInterval(1)))
   }
 
   private func scheduleExpiryCheck(at date: Date) {
@@ -2403,6 +2590,7 @@ final class AppCoordinator: ObservableObject {
   func toggleFavorite(_ item: ClipboardItem) {
     do {
       var updated = resolvingPendingLinkPreviewUpdate(for: item)
+      let wasKept = updated.isKeptByUser
       updated.isFavorite.toggle()
       if !updated.isFavorite {
         updated.favoriteOrder = nil
@@ -2410,6 +2598,9 @@ final class AppCoordinator: ObservableObject {
       try historyStore.upsert(updated)
       pendingLinkPreviewModelUpdatesByItemID[updated.id] = nil
       model.replace(updated)
+      if updated.isKeptByUser && !wasKept {
+        try keepRevisionsOfKeptItems(withIDs: [updated.id])
+      }
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -2504,14 +2695,19 @@ final class AppCoordinator: ObservableObject {
 
   func setFavorite(_ isFavorite: Bool, for items: [ClipboardItem]) {
     var updatedItems: [ClipboardItem] = []
+    var newlyKeptIDs: [UUID] = []
     for item in items {
       var updated = resolvingPendingLinkPreviewUpdate(for: item)
       guard updated.isFavorite != isFavorite else {
         continue
       }
+      let wasKept = updated.isKeptByUser
       updated.isFavorite = isFavorite
       if !isFavorite {
         updated.favoriteOrder = nil
+      }
+      if updated.isKeptByUser && !wasKept {
+        newlyKeptIDs.append(updated.id)
       }
       updatedItems.append(updated)
     }
@@ -2535,6 +2731,7 @@ final class AppCoordinator: ObservableObject {
         }
         model.replace(updatedItems)
       }
+      try keepRevisionsOfKeptItems(withIDs: newlyKeptIDs)
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -2850,9 +3047,14 @@ final class AppCoordinator: ObservableObject {
 
     do {
       let tagNamesByID = Dictionary(uniqueKeysWithValues: model.tags.map { ($0.id, $0.name) })
+      var newlyKeptIDs: [UUID] = []
       let updatedItems = items.map { item -> ClipboardItem in
         var updated = resolvingPendingLinkPreviewUpdate(for: item)
+        let wasKept = updated.isKeptByUser
         update(&updated.tags)
+        if updated.isKeptByUser && !wasKept {
+          newlyKeptIDs.append(updated.id)
+        }
         updated.tags.sort {
           (tagNamesByID[$0] ?? "").localizedCaseInsensitiveCompare(tagNamesByID[$1] ?? "") == .orderedAscending
         }
@@ -2874,6 +3076,7 @@ final class AppCoordinator: ObservableObject {
         }
         model.replace(updatedItems)
       }
+      try keepRevisionsOfKeptItems(withIDs: newlyKeptIDs)
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -3127,8 +3330,12 @@ final class AppCoordinator: ObservableObject {
       let isCancelled = Task.isCancelled
       await MainActor.run {
         // A cancelled task no longer owns the dictionary entry, which may
-        // already belong to a newer task for the same item.
-        guard let self, !isCancelled else {
+        // already belong to a newer task for the same item. Cancelling can
+        // also come after the check above, while the task waits for the main
+        // actor, so it is checked again here. Only cancelling removes an
+        // entry other than the task's own, so a task that is not cancelled
+        // still owns its entry.
+        guard let self, !isCancelled, !Task.isCancelled else {
           return
         }
 
@@ -3455,19 +3662,6 @@ final class AppCoordinator: ObservableObject {
     return urls
   }
 
-  /// Deletes the image files of deleted items. Each captured or imported image
-  /// has a file of its own, but a file another item still names is kept
-  /// anyway, and nothing outside the images folder is ever deleted.
-  private func removeAssetFiles(for deletedItems: [ClipboardItem], remainingItems: [ClipboardItem]) {
-    let urls = evictAndCollectManagedAssetFileURLsToDelete(
-      for: deletedItems,
-      remainingAssetPaths: Set(remainingItems.compactMap(\.assetPath))
-    )
-    if !urls.isEmpty {
-      ImageAssetStore.secureUnlinkBatch(urls)
-    }
-  }
-
   /// Deletes the files in the images and link previews folders that no item
   /// names any more. They were left behind by versions that kept the files of
   /// a deleted item or saved a link preview for an item deleted while it was
@@ -3666,7 +3860,7 @@ final class AppCoordinator: ObservableObject {
   }
 
   private func deleteExistingMatches(for item: ClipboardItem) throws {
-    var deletedIDs: Set<ClipboardItem.ID> = []
+    var matches: [ClipboardItem] = []
     for existingItem in model.items where
       existingItem.id != item.id
       && existingItem.kind == item.kind
@@ -3683,14 +3877,10 @@ final class AppCoordinator: ObservableObject {
             loaded.filePaths == item.filePaths else {
         continue
       }
-      try historyStore.delete(existingItem.id)
-      deletedIDs.insert(existingItem.id)
-      let remainingItems = model.items.filter { !deletedIDs.contains($0.id) }
-      removeFilePreviewFiles(for: [existingItem], remainingItems: remainingItems)
-      removeAssetFiles(for: [existingItem], remainingItems: remainingItems)
+      matches.append(existingItem)
     }
-    if !deletedIDs.isEmpty {
-      model.remove(deletedIDs)
+    if !matches.isEmpty {
+      try removeFromHistory(matches)
       HiddenUnicodeCache.removeAll()
     }
   }
@@ -4376,6 +4566,7 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       }
 
       if outcome.purged {
+        purgeSessionUndoEntries(for: [itemID])
         model.remove([itemID])
         HistoryRowTextCache.removeAll()
         deleteExpiredItems()

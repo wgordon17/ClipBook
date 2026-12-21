@@ -3695,3 +3695,381 @@ extension SharedProcessStateTests {
         }
     }
 }
+
+extension SharedProcessStateTests {
+    @Suite(.serialized)
+    struct ItemRevisionUndoTests {
+        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        private static func textItem(_ text: String, at offset: TimeInterval) -> ClipboardItem {
+            .fixture(kind: .text, text: text, copiedAt: baseDate.addingTimeInterval(offset))
+        }
+
+        private static func expiringItem(_ text: String, at offset: TimeInterval, expiresIn seconds: TimeInterval) -> ClipboardItem {
+            var item = textItem(text, at: offset)
+            item.expiresAt = Date().addingTimeInterval(seconds)
+            return item
+        }
+
+        /// The coordinator keeps its expiry timer private, so it is read by reflection.
+        @MainActor
+        private static func expiryTimer(of coordinator: AppCoordinator) -> Timer? {
+            for child in Mirror(reflecting: coordinator).children where child.label == "expiryTimer" {
+                let optional = Mirror(reflecting: child.value)
+                return optional.children.first?.value as? Timer
+            }
+            return nil
+        }
+
+        @MainActor
+        private static func undoManager(of coordinator: AppCoordinator) -> UndoManager? {
+            for child in Mirror(reflecting: coordinator).children where child.label == "historyUndoManager" {
+                return child.value as? UndoManager
+            }
+            return nil
+        }
+
+        @MainActor
+        private static func forkPreferences(of monitor: PasteboardMonitor) -> ForkPreferences? {
+            for child in Mirror(reflecting: monitor).children where child.label == "forkPreferences" {
+                return child.value as? ForkPreferences
+            }
+            return nil
+        }
+
+        /// Runs the expiry check and arms the timer for what is left, by way of a
+        /// change that clears the expiry of `trigger`.
+        @MainActor
+        private static func runExpiryCheck(_ harness: TestCoordinatorHarness, using trigger: ClipboardItem) {
+            harness.coordinator.setSensitive(false, for: harness.currentItem(trigger.id) ?? trigger)
+        }
+
+        private static func snapshot(
+            sequence: Int,
+            text: String,
+            expiresAt: Date? = nil,
+            isSensitive: Bool = false
+        ) -> ClipboardRevisionSnapshot {
+            ClipboardRevisionSnapshot(
+                summary: ClipboardRevisionSummary(
+                    sequence: sequence, action: sequence == 0 ? nil : .edit, transformRawValue: nil,
+                    createdAt: baseDate, kind: .text, title: nil, byteSize: text.utf8.count, preview: text,
+                    isSensitive: isSensitive, sensitivity: isSensitive ? .sensitive : nil, expiresAt: expiresAt
+                ),
+                text: text, html: nil, rtfData: nil
+            )
+        }
+
+        // MARK: Undo chains
+
+        @Test
+        @MainActor
+        func aSingleUndoSkipsATrashStepWhoseItemWasPurged() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let kept = Self.textItem("Trashed first", at: 100)
+            let purged = Self.textItem("Trashed second", at: 200)
+            try harness.seedHistory([kept, purged])
+
+            harness.coordinator.delete(kept)
+            harness.coordinator.delete(purged)
+            #expect(try Set(harness.trashedIDs()) == [kept.id, purged.id])
+            #expect(harness.coordinator.undoGroupSlots.count == 2)
+
+            // The Trash period purges only the item trashed long ago.
+            try harness.historyStore.moveToTrash(ids: [purged.id], at: Date().addingTimeInterval(-10 * 86_400))
+            let days = harness.model.preferences.trashRetentionDays == 5 ? 6 : 5
+            harness.coordinator.setTrashRetentionDays(days)
+            #expect(try harness.trashedIDs() == [kept.id])
+
+            harness.coordinator.undoHistoryChange()
+
+            #expect(harness.currentItem(kept.id) != nil)
+            #expect(harness.currentItem(purged.id) == nil)
+            #expect(try harness.trashedIDs().isEmpty)
+            #expect(harness.coordinator.undoGroupSlots.isEmpty)
+            #expect(harness.coordinator.redoGroupSlots.count == 1)
+
+            // The skipped step left nothing on the redo stack, so the slots and
+            // the undo manager still agree, and the next pair is one key press each.
+            let undoManager = try #require(Self.undoManager(of: harness.coordinator))
+            #expect(undoManager.canRedo == !harness.coordinator.redoGroupSlots.isEmpty)
+            #expect(!undoManager.canUndo == harness.coordinator.undoGroupSlots.isEmpty)
+
+            harness.coordinator.redoHistoryChange()
+            #expect(harness.currentItem(kept.id) == nil)
+            #expect(try harness.trashedIDs() == [kept.id])
+            #expect(undoManager.canRedo == !harness.coordinator.redoGroupSlots.isEmpty)
+            #expect(harness.coordinator.undoGroupSlots.count == 1)
+
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(kept.id) != nil)
+            #expect(try harness.trashedIDs().isEmpty)
+            #expect(undoManager.canRedo == !harness.coordinator.redoGroupSlots.isEmpty)
+            #expect(undoManager.canRedo)
+        }
+
+        @Test
+        @MainActor
+        func undoAndRedoKeepTheirSlotsInStepWithTheUndoManager() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let first = Self.textItem("First", at: 100)
+            let second = Self.textItem("Second", at: 200)
+            try harness.seedHistory([first, second])
+
+            harness.coordinator.delete(first)
+            harness.coordinator.delete(second)
+            #expect(harness.coordinator.undoGroupSlots.count == 2)
+            #expect(harness.coordinator.redoGroupSlots.isEmpty)
+
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.coordinator.undoGroupSlots.count == 1)
+            #expect(harness.coordinator.redoGroupSlots.count == 1)
+            #expect(harness.currentItem(second.id) != nil)
+            #expect(harness.currentItem(first.id) == nil)
+
+            harness.coordinator.redoHistoryChange()
+            #expect(harness.coordinator.undoGroupSlots.count == 2)
+            #expect(harness.coordinator.redoGroupSlots.isEmpty)
+            #expect(harness.currentItem(second.id) == nil)
+
+            // A new step clears what could have been redone.
+            harness.coordinator.undoHistoryChange()
+            let third = Self.textItem("Third", at: 300)
+            try harness.seedHistory([third])
+            harness.coordinator.delete(third)
+            #expect(harness.coordinator.redoGroupSlots.isEmpty)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func deletingAnItemForGoodDropsItsUndoStepWithoutALostKeyPress() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let survivor = Self.textItem("Survivor", at: 100)
+            let doomed = Self.textItem("Doomed", at: 200)
+            try harness.seedHistory([survivor, doomed])
+            harness.coordinator.delete(survivor)
+            harness.coordinator.delete(doomed)
+
+            // Trash retention of zero deletes everything in the Trash for good.
+            harness.model.preferences.trashRetentionDays = 30
+            harness.coordinator.setTrashRetentionDays(0)
+            #expect(try harness.trashedIDs().isEmpty)
+
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.model.items.isEmpty)
+            #expect(harness.coordinator.undoGroupSlots.isEmpty)
+        }
+
+        // MARK: Clear history
+
+        @Test(arguments: [true, false])
+        @MainActor
+        func clearingHistoryDropsUndoStepsAndDisarmsTheExpiryTimer(keepsFavorites: Bool) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.preferences.keepFavoritesOnClearHistory = keepsFavorites
+            let trashed = Self.textItem("Trashed before clearing", at: 100)
+            var favorite = Self.textItem("Favorite", at: 200)
+            favorite.isFavorite = true
+            let expiring = Self.expiringItem("Expiring", at: 300, expiresIn: 3_600)
+            let trigger = Self.expiringItem("Trigger", at: 400, expiresIn: 7_200)
+            try harness.seedHistory([trashed, favorite, expiring, trigger])
+            harness.coordinator.delete(trashed)
+            #expect(harness.coordinator.undoGroupSlots.count == 1)
+
+            Self.runExpiryCheck(harness, using: trigger)
+            #expect(Self.expiryTimer(of: harness.coordinator)?.isValid == true)
+
+            #expect(harness.coordinator.clearHistory())
+
+            #expect(Self.expiryTimer(of: harness.coordinator) == nil)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(try harness.trashedIDs().isEmpty)
+            #expect(harness.model.items.map(\.id) == (keepsFavorites ? [favorite.id] : []))
+            if !keepsFavorites {
+                #expect(harness.coordinator.undoGroupSlots.isEmpty)
+                #expect(harness.coordinator.redoGroupSlots.isEmpty)
+            }
+
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(trashed.id) == nil)
+            #expect(try harness.trashedIDs().isEmpty)
+        }
+
+        // MARK: Fork preferences
+
+        @Test
+        @MainActor
+        func savingForkPreferencesPersistsThemAndTellsTheMonitor() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.hasSuspiciousUnicodeWarning = true
+
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = false
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.sanitized(25)
+            harness.model.forkPreferences.includeRevisionsInExport = true
+            harness.coordinator.saveForkPreferences()
+
+            #expect(!harness.model.hasSuspiciousUnicodeWarning)
+            let stored = harness.preferencesStore.loadForkPreferences()
+            #expect(stored == harness.model.forkPreferences)
+            #expect(stored.revisionHistoryLimit == 25)
+            #expect(stored.includeRevisionsInExport)
+            #expect(Self.forkPreferences(of: harness.clipboardMonitor) == harness.model.forkPreferences)
+        }
+
+        @Test
+        @MainActor
+        func savingForkPreferencesKeepsTheWarningWhileWarningsStayOn() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.hasSuspiciousUnicodeWarning = true
+            harness.model.forkPreferences.includeRevisionsInExport = true
+
+            harness.coordinator.saveForkPreferences()
+
+            #expect(harness.model.hasSuspiciousUnicodeWarning)
+            #expect(harness.preferencesStore.loadForkPreferences().includeRevisionsInExport)
+        }
+
+        // MARK: Expiry of revisions
+
+        @Test
+        @MainActor
+        func favoritingOrTaggingAnExpiringItemKeepsItsRevisionsFromExpiring() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let favorite = Self.expiringItem("Will be starred", at: 100, expiresIn: 3_600)
+            let tagged = Self.expiringItem("Will be tagged", at: 200, expiresIn: 3_600)
+            try harness.seedHistory([favorite, tagged])
+            for item in [favorite, tagged] {
+                _ = try harness.historyStore.applyTrackedMutation(
+                    to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
+                ) { $0.text = "changed \(item.text ?? "")" }
+            }
+            harness.coordinator.loadHistory()
+            for item in [favorite, tagged] {
+                #expect(try harness.historyStore.fetchRevisions(for: item.id).allSatisfy { $0.expiresAt != nil })
+            }
+
+            harness.coordinator.toggleFavorite(try #require(harness.currentItem(favorite.id)))
+            #expect(try harness.historyStore.fetchRevisions(for: favorite.id).allSatisfy { $0.expiresAt == nil })
+            #expect(try harness.historyStore.fetchRevisions(for: tagged.id).allSatisfy { $0.expiresAt != nil })
+
+            let tag = try harness.historyStore.createTag(name: "Keep", color: "#3B85ED")
+            harness.coordinator.loadHistory()
+            harness.coordinator.addTag(tag, to: try #require(harness.currentItem(tagged.id)))
+            #expect(try harness.historyStore.fetchRevisions(for: tagged.id).allSatisfy { $0.expiresAt == nil })
+            #expect(harness.currentItem(tagged.id)?.expiresAt == nil)
+        }
+
+        @Test
+        @MainActor
+        func theExpiryTimerFiresForTheEarliestOfItemsAndRevisions() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.expiringItem("Revised", at: 100, expiresIn: 500)
+            let trigger = Self.expiringItem("Trigger", at: 200, expiresIn: 9_000)
+            try harness.seedHistory([item, trigger])
+            _ = try harness.historyStore.applyTrackedMutation(
+                to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
+            ) { $0.text = "revised again" }
+            let revisionExpiry = try #require(try harness.historyStore.fetchRevisions(for: item.id).first?.expiresAt)
+
+            var later = try #require(try harness.historyStore.fetchActiveItemHeader(id: item.id))
+            later.expiresAt = Date().addingTimeInterval(4_000)
+            try harness.historyStore.upsert(later)
+            harness.coordinator.loadHistory()
+
+            Self.runExpiryCheck(harness, using: trigger)
+
+            let fireDate = try #require(Self.expiryTimer(of: harness.coordinator)?.fireDate)
+            #expect(abs(fireDate.timeIntervalSince(revisionExpiry)) < 2)
+            #expect(try harness.historyStore.nextExpiryDate().map { abs($0.timeIntervalSince(revisionExpiry)) < 1 } == true)
+        }
+
+        @Test
+        @MainActor
+        func theExpiryCheckPurgesExpiredRevisionsAndKeepsTheClip() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.expiringItem("Outlives its revisions", at: 100, expiresIn: 7_200)
+            let trigger = Self.expiringItem("Trigger", at: 200, expiresIn: 9_000)
+            try harness.seedHistory([item, trigger])
+            let now = Date()
+            _ = try harness.historyStore.replaceRevisions(
+                [
+                    Self.snapshot(sequence: 0, text: "expired original", expiresAt: now.addingTimeInterval(-60)),
+                    Self.snapshot(sequence: 1, text: "survivor", expiresAt: now.addingTimeInterval(3_600)),
+                ],
+                for: item.id, modifiedAt: now, lastAction: .edit, lastTransformRawValue: nil
+            )
+            harness.coordinator.loadHistory()
+            #expect(harness.currentItem(item.id)?.revisionCount == 2)
+
+            Self.runExpiryCheck(harness, using: trigger)
+
+            let kept = try #require(harness.currentItem(item.id))
+            #expect(kept.revisionCount == 1)
+            let revisions = try harness.historyStore.fetchRevisions(for: item.id)
+            #expect(revisions.map(\.sequence) == [0])
+            #expect(revisions.first?.preview == "survivor")
+            #expect(try harness.historyStore.fetchActiveItemHeader(id: item.id) != nil)
+        }
+
+        // MARK: Undo entries
+
+        @Test
+        func undoEntriesReportTheirExpirySensitivityAndRevisionCount() throws {
+            let early = Self.baseDate.addingTimeInterval(100)
+            let late = Self.baseDate.addingTimeInterval(900)
+            var previous = ClipboardItem.fixture(text: "before")
+            previous.expiresAt = late
+            let post = ClipboardItem.fixture(id: previous.id, text: "after")
+            var entry = SessionRevisionUndoEntry(itemID: previous.id, previousItem: previous, postItem: post, recordedSequence: 4)
+            #expect(entry.earliestExpiresAt == late)
+            #expect(!entry.holdsSensitiveState)
+
+            entry.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 4, text: "before", expiresAt: early))
+            entry.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 1, text: "old", expiresAt: nil))]
+            #expect(entry.earliestExpiresAt == early)
+
+            #expect(!entry.exceedsUndoLimit(.unlimited))
+            #expect(entry.exceedsUndoLimit(.off))
+            #expect(entry.exceedsUndoLimit(.originalOnly))
+            #expect(entry.exceedsUndoLimit(.revisions(3)))
+            #expect(!entry.exceedsUndoLimit(.revisions(4)))
+
+            entry.clearExpiry()
+            #expect(entry.earliestExpiresAt == nil)
+            #expect(entry.previousItem.expiresAt == nil)
+
+            let unrecorded = SessionRevisionUndoEntry(itemID: post.id, previousItem: post, postItem: post)
+            #expect(!unrecorded.exceedsUndoLimit(.off))
+            #expect(!unrecorded.exceedsUndoLimit(.originalOnly))
+
+            var sensitive = entry
+            sensitive.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 1, text: "secret", isSensitive: true))]
+            #expect(sensitive.holdsSensitiveState)
+            #expect(!entry.holdsSensitiveState)
+            var marked = entry
+            marked.markSensitive()
+            #expect(marked.holdsSensitiveState)
+        }
+
+        @Test
+        @MainActor
+        func noItemExceedsTheUndoLimitOrHoldsSensitiveStateBeforeAnyStepIsRecorded() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            #expect(harness.coordinator.itemIDsExceedingUndoLimit(.off).isEmpty)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
+        }
+    }
+}

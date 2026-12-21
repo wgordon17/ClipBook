@@ -56,7 +56,7 @@ struct SettingsView: View {
             coordinator.savePreferences()
         }
         .onChange(of: model.forkPreferences) { _ in
-            coordinator.savePreferences()
+            coordinator.saveForkPreferences()
         }
         .onDisappear {
             coordinator.savePreferences()
