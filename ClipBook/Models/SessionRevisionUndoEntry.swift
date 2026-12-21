@@ -6,13 +6,36 @@ import Foundation
 /// item sits in memory in the clear. A step belongs to one item, and the
 /// coordinator drops it when the item or the revisions it relies on go away.
 struct SessionRevisionUndoEntry {
+    enum Direction {
+        case undo
+        case redo
+
+        var opposite: Direction {
+            self == .undo ? .redo : .undo
+        }
+    }
+
+    enum Operation {
+        /// An edit, a transform, a rename or a merge.
+        case change
+        /// Going back to an earlier revision.
+        case revert
+        /// Deleting the item's saved revisions.
+        case clear
+    }
+
     let itemID: UUID
+    let operation: Operation
     var previousItem: ClipboardItem
     var postItem: ClipboardItem
 
-    /// The sequence the store gave the revision it recorded for the change,
-    /// or nil when it recorded none, as with the history turned off.
+    /// The sequence the store gave the revision it recorded for a change, or
+    /// nil when it recorded none, as with the history turned off.
     var recordedSequence: Int?
+
+    /// The action and transform that made the item what it is after a change.
+    var action: ClipboardModificationAction?
+    var transformRawValue: String?
 
     /// The state before a change, with the action and transform that had
     /// produced it, so undoing the change gives them back.
@@ -25,38 +48,98 @@ struct SessionRevisionUndoEntry {
     /// Revisions the change pushed out of the history's limit.
     var evictedRevisions: [EncodedRevisionSnapshot] = []
 
-    /// What a revert holds: the state the item had before it, the state it
-    /// went back to, and the revisions it removed.
+    /// What a revert holds: the state the item had before it, and the revisions
+    /// it removed, the first of which is the state it went back to.
     var preRevertSnapshot: EncodedRevisionSnapshot?
-    var targetPayload: EncodedRevisionPayload?
-    var targetConfidentialContentKey: Data?
     var poppedRevisions: [EncodedRevisionSnapshot] = []
 
     /// The revisions deleted when the item's change history was cleared.
     var clearedRevisions: [EncodedRevisionSnapshot] = []
-    /// Whether undoing or redoing the step puts the item's body and
-    /// formatting back. Clearing the change history leaves the body as it is.
-    var restoresBodyAndFormatting = true
 
     init(
         itemID: UUID,
+        operation: Operation = .change,
         previousItem: ClipboardItem,
         postItem: ClipboardItem,
         recordedSequence: Int? = nil
     ) {
         self.itemID = itemID
+        self.operation = operation
         self.previousItem = previousItem
         self.postItem = postItem
         self.recordedSequence = recordedSequence
     }
 
-    var prePayload: EncodedRevisionPayload? {
-        previousSnapshot?.payload
+    // MARK: - Making entries
+
+    static func change(
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        previousAction: ClipboardModificationAction?,
+        previousTransformRawValue: String?,
+        previousSnapshot: EncodedRevisionSnapshot,
+        postPayload: EncodedRevisionPayload,
+        postConfidentialContentKey: Data?,
+        recordedSequence: Int?,
+        evictedRevisions: [EncodedRevisionSnapshot]
+    ) -> SessionRevisionUndoEntry {
+        var entry = SessionRevisionUndoEntry(
+            itemID: item.id,
+            operation: .change,
+            previousItem: previousItem,
+            postItem: item
+        )
+        entry.recordedSequence = recordedSequence
+        entry.action = action
+        entry.transformRawValue = transformRawValue
+        entry.previousAction = previousAction
+        entry.previousTransformRawValue = previousTransformRawValue
+        entry.previousSnapshot = previousSnapshot
+        entry.postPayload = postPayload
+        entry.postConfidentialContentKey = postConfidentialContentKey
+        entry.evictedRevisions = evictedRevisions
+        return entry
     }
 
-    var preConfidentialContentKey: Data? {
-        previousSnapshot?.summary.confidentialContentKey
+    static func revert(
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        preRevertSnapshot: EncodedRevisionSnapshot,
+        poppedRevisions: [EncodedRevisionSnapshot]
+    ) -> SessionRevisionUndoEntry {
+        var entry = SessionRevisionUndoEntry(
+            itemID: item.id,
+            operation: .revert,
+            previousItem: previousItem,
+            postItem: item
+        )
+        entry.preRevertSnapshot = preRevertSnapshot
+        entry.poppedRevisions = poppedRevisions
+        return entry
     }
+
+    static func clear(
+        previousItem: ClipboardItem,
+        item: ClipboardItem,
+        previousAction: ClipboardModificationAction?,
+        previousTransformRawValue: String?,
+        clearedRevisions: [EncodedRevisionSnapshot]
+    ) -> SessionRevisionUndoEntry {
+        var entry = SessionRevisionUndoEntry(
+            itemID: item.id,
+            operation: .clear,
+            previousItem: previousItem,
+            postItem: item
+        )
+        entry.previousAction = previousAction
+        entry.previousTransformRawValue = previousTransformRawValue
+        entry.clearedRevisions = clearedRevisions
+        return entry
+    }
+
+    // MARK: - Held states
 
     private var heldSnapshots: [EncodedRevisionSnapshot] {
         (previousSnapshot.map { [$0] } ?? [])
@@ -106,6 +189,124 @@ struct SessionRevisionUndoEntry {
         }
         return heldSnapshots.contains { $0.summary.sequence > sequence }
     }
+
+    // MARK: - Restoring
+
+    /// What the store needs to put the item in the state this step leads to
+    /// when it is undone or redone.
+    func restoreRequest(_ direction: Direction) -> ClipboardRevisionRestoreRequest {
+        switch (operation, direction) {
+        case (.change, .undo):
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: true,
+                target: previousSnapshot,
+                linkPreviewDetails: previousItem.linkPreviewDetails,
+                targetCopyMetadata: action == .copyAndMerge ? copyMetadata(of: previousItem) : nil,
+                modifiedAt: previousItem.modifiedAt,
+                lastAction: previousAction,
+                lastTransformRawValue: previousTransformRawValue,
+                insertingRevisions: evictedRevisions,
+                deletingSequences: recordedSequence.map { [$0] } ?? []
+            )
+        case (.change, .redo):
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: true,
+                target: postSnapshot,
+                linkPreviewDetails: postItem.linkPreviewDetails,
+                targetCopyMetadata: action == .copyAndMerge ? copyMetadata(of: postItem) : nil,
+                modifiedAt: postItem.modifiedAt,
+                lastAction: action,
+                lastTransformRawValue: transformRawValue,
+                insertingRevisions: recordedSequence == nil ? [] : (previousSnapshot.map { [$0] } ?? []),
+                deletingSequences: evictedRevisions.map(\.summary.sequence)
+            )
+        case (.revert, .undo):
+            let keepsModification = previousItem.modifiedAt != nil
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: true,
+                target: preRevertSnapshot,
+                linkPreviewDetails: previousItem.linkPreviewDetails,
+                targetCopyMetadata: nil,
+                modifiedAt: previousItem.modifiedAt,
+                lastAction: keepsModification ? preRevertSnapshot?.summary.action : nil,
+                lastTransformRawValue: keepsModification ? preRevertSnapshot?.summary.transformRawValue : nil,
+                insertingRevisions: poppedRevisions,
+                deletingSequences: []
+            )
+        case (.revert, .redo):
+            let target = poppedRevisions.first
+            let keepsModification = postItem.modifiedAt != nil
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: true,
+                target: target,
+                linkPreviewDetails: postItem.linkPreviewDetails,
+                targetCopyMetadata: nil,
+                modifiedAt: postItem.modifiedAt,
+                lastAction: keepsModification ? target?.summary.action : nil,
+                lastTransformRawValue: keepsModification ? target?.summary.transformRawValue : nil,
+                insertingRevisions: [],
+                deletingSequences: poppedRevisions.map(\.summary.sequence)
+            )
+        case (.clear, .undo):
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: false,
+                target: nil,
+                linkPreviewDetails: nil,
+                targetCopyMetadata: nil,
+                modifiedAt: previousItem.modifiedAt,
+                lastAction: previousAction,
+                lastTransformRawValue: previousTransformRawValue,
+                insertingRevisions: clearedRevisions,
+                deletingSequences: []
+            )
+        case (.clear, .redo):
+            return ClipboardRevisionRestoreRequest(
+                clipID: itemID,
+                restoresBodyAndFormatting: false,
+                target: nil,
+                linkPreviewDetails: nil,
+                targetCopyMetadata: nil,
+                modifiedAt: nil,
+                lastAction: nil,
+                lastTransformRawValue: nil,
+                insertingRevisions: [],
+                deletingSequences: clearedRevisions.map(\.summary.sequence)
+            )
+        }
+    }
+
+    private func copyMetadata(of item: ClipboardItem) -> ClipboardRevisionCopyMetadata {
+        ClipboardRevisionCopyMetadata(copiedAt: item.copiedAt, copyCount: item.copyCount)
+    }
+
+    /// The item after a change, as a state the store can restore it to.
+    private var postSnapshot: EncodedRevisionSnapshot? {
+        guard let postPayload else {
+            return nil
+        }
+        let summary = ClipboardRevisionSummary(
+            sequence: (recordedSequence ?? 0) + 1,
+            action: action,
+            transformRawValue: transformRawValue,
+            createdAt: postItem.modifiedAt ?? postItem.copiedAt,
+            kind: postItem.kind,
+            title: postItem.title,
+            byteSize: postItem.byteSize,
+            preview: nil,
+            isSensitive: postItem.sensitivity == .sensitive,
+            sensitivity: postItem.sensitivity,
+            expiresAt: postItem.expiresAt,
+            confidentialContentKey: postConfidentialContentKey
+        )
+        return EncodedRevisionSnapshot(summary: summary, payload: postPayload)
+    }
+
+    // MARK: - Editing held states
 
     /// Makes the step keep until it is dropped, as it does for an item the
     /// user starred or tagged.

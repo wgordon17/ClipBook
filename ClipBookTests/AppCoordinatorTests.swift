@@ -2244,10 +2244,10 @@ extension SharedProcessStateTests {
             spyStore.suppressBrowserURLOnLoadingContent = false
             #expect(harness.model.items.allSatisfy { !$0.isContentLoaded })
 
-            // 4. transform(..., using: .upperCase) hydrates .body (skipping html/rtf even on .richText) and keeps model unloaded.
+            // 4. transform(..., using: .upperCase) reads the body inside the store's tracked mutation (no coordinator hydration) and keeps model unloaded.
             spyStore.resetRecordedCalls()
             harness.coordinator.transform(richHeader, using: .upperCase)
-            #expect(spyStore.loadingContentCalls == [.init(id: richHeader.id, scope: .body)])
+            #expect(spyStore.loadingContentCalls.isEmpty)
             let transformedRichHeader = try #require(harness.currentItem(richHeader.id))
             #expect(!transformedRichHeader.isContentLoaded)
             #expect(!transformedRichHeader.hasFormatting)
@@ -2388,7 +2388,7 @@ extension SharedProcessStateTests {
 
             spyStore.resetRecordedCalls()
             harness.coordinator.editContent(editableHeader, text: edited40KB)
-            #expect(spyStore.loadingContentCalls == [.init(id: editableHeader.id, scope: .body)])
+            #expect(spyStore.loadingContentCalls.isEmpty)
             let afterEditHeader = try #require(harness.currentItem(editableHeader.id))
             #expect(!afterEditHeader.isContentLoaded)
             #expect(!afterEditHeader.hasFormatting)
@@ -4070,6 +4070,454 @@ extension SharedProcessStateTests {
             defer { harness.cleanup() }
             #expect(harness.coordinator.itemIDsExceedingUndoLimit(.off).isEmpty)
             #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
+        }
+    }
+}
+
+extension SharedProcessStateTests {
+    @Suite(.serialized)
+    struct ItemRevisionCoordinatorTests {
+        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        private static func textItem(_ text: String, at offset: TimeInterval = 100) -> ClipboardItem {
+            .fixture(kind: .text, text: text, copiedAt: baseDate.addingTimeInterval(offset))
+        }
+
+        private static let rtf = Data("{\\rtf1\\ansi Formatted body}".utf8)
+        private static let html = "<p>Formatted <b>body</b></p>"
+
+        private static func richItem(at offset: TimeInterval = 100) -> ClipboardItem {
+            .fixture(
+                kind: .richText, text: "Formatted body", rtfData: rtf, html: html,
+                copiedAt: baseDate.addingTimeInterval(offset)
+            )
+        }
+
+        @MainActor
+        private static func revisions(_ harness: TestCoordinatorHarness, _ item: ClipboardItem) throws -> [ClipboardRevisionSummary] {
+            try harness.historyStore.fetchRevisions(for: item.id)
+        }
+
+        @MainActor
+        private static func fullItem(_ harness: TestCoordinatorHarness, _ item: ClipboardItem) throws -> ClipboardItem {
+            try harness.historyStore.loadingContent(of: try #require(harness.currentItem(item.id)), scope: .full)
+        }
+
+        @MainActor
+        private static func copiedFormats(_ harness: TestCoordinatorHarness, _ item: ClipboardItem) throws -> (rtf: Data?, html: String?, string: String?) {
+            harness.pasteboard.clearContents()
+            #expect(harness.coordinator.copy(try #require(harness.currentItem(item.id))))
+            return (harness.pasteboard.data(forType: .rtf), harness.pasteboard.string(forType: .html), harness.pasteboard.string(forType: .string))
+        }
+
+        // MARK: Tracked changes
+
+        @Test
+        @MainActor
+        func editsTransformsAndRenamesAreRecordedAndCanBeRevertedStepByStep() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("original words")
+            try harness.seedHistory([item])
+
+            harness.coordinator.editContent(item, text: "edited words")
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .upperCase)
+            harness.coordinator.rename(try #require(harness.currentItem(item.id)), title: "Named")
+
+            let current = try #require(harness.currentItem(item.id))
+            #expect(current.modifiedAt != nil)
+            #expect(current.revisionCount == 3)
+            #expect(current.title == "Named")
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [2, 1, 0])
+            #expect(harness.coordinator.fetchRevisions(for: current).map(\.sequence) == [2, 1, 0])
+            let summaries = try Self.revisions(harness, item)
+            #expect(summaries[0].action == .transform && summaries[0].transformRawValue == ClipboardTextTransform.upperCase.rawValue)
+            #expect(summaries[1].action == .edit)
+            #expect(summaries[2].isOriginal)
+
+            harness.coordinator.revertLastChange(for: current)
+            #expect(harness.currentItem(item.id)?.title == nil)
+            #expect(try Self.fullItem(harness, item).text == "EDITED WORDS")
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
+
+            harness.coordinator.revert(try #require(harness.currentItem(item.id)), toSequence: 1)
+            #expect(try Self.fullItem(harness, item).text == "edited words")
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            let original = try Self.fullItem(harness, item)
+            #expect(original.text == "original words")
+            #expect(original.modifiedAt == nil)
+            #expect(original.revisionCount == nil)
+            #expect(try Self.revisions(harness, item).isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func noOpTransformsAndRenamesRecordNothingAndKeepFormatting() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let shouting = Self.textItem("ALREADY UPPER")
+            let rich = ClipboardItem.fixture(
+                kind: .richText, text: "ALREADY UPPER RICH", rtfData: Self.rtf, html: Self.html,
+                copiedAt: Self.baseDate.addingTimeInterval(200)
+            )
+            try harness.seedHistory([shouting, rich])
+
+            harness.coordinator.transform(shouting, using: .upperCase)
+            harness.coordinator.rename(shouting, title: nil)
+            harness.coordinator.rename(shouting, title: "   ")
+            harness.coordinator.transform(rich, using: .upperCase)
+
+            for item in [shouting, rich] {
+                #expect(try Self.revisions(harness, item).isEmpty)
+                #expect(harness.currentItem(item.id)?.modifiedAt == nil)
+            }
+            let keptRich = try Self.fullItem(harness, rich)
+            #expect(keptRich.kind == .richText)
+            #expect(keptRich.html == Self.html)
+            #expect(keptRich.rtfData == Self.rtf)
+            #expect(harness.coordinator.undoGroupSlots.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func transformingAnImageSetsAnErrorAndRecordsNothing() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let image = ClipboardItem.fixture(kind: .image, text: "Recognized", assetPath: nil)
+            try harness.seedHistory([image])
+            harness.model.lastError = nil
+
+            harness.coordinator.transform(image, using: .upperCase)
+
+            #expect(harness.model.lastError == L10n.string("%@ cannot be transformed.", ClipboardKind.image.title))
+            #expect(try Self.revisions(harness, image).isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func editingToWhitespaceTrashesTheItemAndKeepsItsEarlierRevisions() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("keep my history")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: "first edit")
+            #expect(try Self.revisions(harness, item).count == 1)
+
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: " \n\t ")
+
+            #expect(harness.currentItem(item.id) == nil)
+            #expect(try harness.trashedIDs() == [item.id])
+            #expect(try Self.revisions(harness, item).count == 1)
+        }
+
+        @Test
+        @MainActor
+        func editingAfterCopyingKeepsTheLiveCopyDetailsWhenUndone() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("copy me")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: "copy me edited")
+            #expect(harness.coordinator.copy(try #require(harness.currentItem(item.id))))
+            let copied = try #require(harness.currentItem(item.id))
+            #expect(copied.copyCount == item.copyCount + 1)
+
+            harness.coordinator.undoHistoryChange()
+
+            let undone = try #require(harness.currentItem(item.id))
+            #expect(try Self.fullItem(harness, item).text == "copy me")
+            #expect(undone.copyCount == copied.copyCount)
+            #expect(undone.copiedAt == copied.copiedAt)
+            #expect(undone.modifiedAt == nil)
+        }
+
+        @Test
+        @MainActor
+        func aLargeTailEditAdvancesTheSearchRevisionWhenReverted() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem(String(repeating: "a", count: 12_000))
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: String(repeating: "a", count: 12_000) + "TAIL")
+            let edited = try #require(harness.currentItem(item.id))
+
+            harness.coordinator.revertLastChange(for: edited)
+
+            let reverted = try #require(harness.currentItem(item.id))
+            #expect(reverted.searchRevision != edited.searchRevision)
+            #expect(try Self.fullItem(harness, item).text?.utf8.count == 12_000)
+        }
+
+        @Test
+        @MainActor
+        func tagOrdersSurviveRevertUndoAndRedo() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let tag = try harness.historyStore.createTag(name: "Ordered", color: "#3B85ED")
+            var item = Self.textItem("tagged text")
+            item.tags = [tag.id]
+            item.tagOrders = [tag.id: 6]
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "tagged text edited")
+            #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
+
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
+            #expect(try Self.fullItem(harness, item).text == "tagged text edited")
+            harness.coordinator.redoHistoryChange()
+            #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
+            #expect(try Self.fullItem(harness, item).text == "tagged text")
+        }
+
+        // MARK: Rich text and pasteboard
+
+        @Test
+        @MainActor
+        func richTextFormattingFollowsEditRevertUndoAndRedoOntoThePasteboard() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.richItem()
+            try harness.seedHistory([item])
+            #expect(harness.currentItem(item.id)?.isContentLoaded == false)
+
+            func expectFormatted(_ step: String) throws {
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == Self.rtf, "\(step)")
+                #expect(formats.html == Self.html, "\(step)")
+            }
+            func expectPlain(_ step: String, text: String) throws {
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == nil, "\(step)")
+                #expect(formats.html == nil, "\(step)")
+                #expect(formats.string == text, "\(step)")
+            }
+
+            try expectFormatted("start")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "plain now")
+            try expectPlain("edit", text: "plain now")
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            try expectFormatted("revert")
+            harness.coordinator.undoHistoryChange()
+            try expectPlain("undo revert", text: "plain now")
+            harness.coordinator.redoHistoryChange()
+            try expectFormatted("redo revert")
+            harness.coordinator.undoHistoryChange()
+            harness.coordinator.undoHistoryChange()
+            try expectFormatted("undo edit")
+            harness.coordinator.redoHistoryChange()
+            try expectPlain("redo edit", text: "plain now")
+        }
+
+        @Test
+        @MainActor
+        func renamingARichTextItemKeepsItsFormattingThroughUndoAndRedo() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.richItem()
+            try harness.seedHistory([item])
+
+            func expectFormatted(_ step: String) throws {
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == Self.rtf, "\(step)")
+                #expect(formats.html == Self.html, "\(step)")
+            }
+            harness.coordinator.rename(try #require(harness.currentItem(item.id)), title: "Renamed rich")
+            #expect(harness.currentItem(item.id)?.title == "Renamed rich")
+            try expectFormatted("rename")
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(item.id)?.title == nil)
+            try expectFormatted("undo")
+            harness.coordinator.redoHistoryChange()
+            #expect(harness.currentItem(item.id)?.title == "Renamed rich")
+            try expectFormatted("redo")
+        }
+
+        @Test
+        @MainActor
+        func aRichTextItemEditedIntoALinkLeavesNoLinkPreviewFilesBehind() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.richItem()
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: "https://example.com/page")
+            #expect(harness.currentItem(item.id)?.kind == .link)
+
+            let png = try TestSupport.makePNGData(pixelWidth: 8, pixelHeight: 8, color: .systemBlue)
+            let previewURL = try harness.historyStore.writeManagedAsset(pngData: png, role: .linkPreview, clipID: item.id, encrypted: false)
+            var header = try #require(try harness.historyStore.fetchActiveItemHeader(id: item.id))
+            header.linkPreviewDetails = LinkPreviewDetails(
+                url: "https://example.com/page", title: "Page", description: nil,
+                imagePath: previewURL.path, faviconPath: nil, fetchedAt: Date()
+            )
+            try harness.historyStore.upsert(header)
+            harness.coordinator.loadHistory()
+            #expect(FileManager.default.fileExists(atPath: previewURL.path))
+
+            let linkPreviews = harness.supportDirectory.appendingPathComponent("LinkPreviews", isDirectory: true)
+            func previewFiles() -> [String] {
+                (try? FileManager.default.contentsOfDirectory(atPath: linkPreviews.path)) ?? []
+            }
+
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            #expect(harness.currentItem(item.id)?.kind == .richText)
+            #expect(previewFiles().isEmpty)
+            harness.coordinator.undoHistoryChange()
+            #expect(previewFiles().isEmpty)
+            #expect(harness.currentItem(item.id)?.kind == .link)
+            harness.coordinator.redoHistoryChange()
+            #expect(previewFiles().isEmpty)
+            #expect(harness.currentItem(item.id)?.kind == .richText)
+        }
+
+        // MARK: Images
+
+        @Test
+        @MainActor
+        func renamingAnImageWhileItsTextIsBeingRecognizedKeepsItsFileEncrypted() async throws {
+            defer { ImageDragFiles.removeAll() }
+            let gate = DispatchSemaphore(value: 0)
+            let harness = try TestSupport.makeTestCoordinator(
+                recognizeImageData: { _ in
+                    _ = gate.wait(timeout: .now() + 20)
+                    return .empty
+                },
+                bindsMonitorDelegate: true
+            )
+            defer { harness.cleanup() }
+            let png = try TestSupport.makePNGData(pixelWidth: 12, pixelHeight: 12, color: .systemPurple)
+            harness.pasteboard.clearContents()
+            harness.pasteboard.setData(png, forType: .png)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+
+            let image = try #require(harness.model.items.first)
+            #expect(harness.clipboardMonitor.isImageRecognitionPending(for: image.id))
+            let encURL = harness.supportDirectory.appendingPathComponent("Images/\(image.id.uuidString).enc")
+            #expect(FileManager.default.fileExists(atPath: encURL.path))
+
+            harness.coordinator.rename(image, title: "Screenshot name")
+
+            #expect(harness.currentItem(image.id)?.title == "Screenshot name")
+            #expect(FileManager.default.fileExists(atPath: encURL.path))
+            let entries = try FileManager.default.contentsOfDirectory(
+                atPath: harness.supportDirectory.appendingPathComponent("Images").path
+            )
+            #expect(entries == ["\(image.id.uuidString).enc"])
+            #expect(try Data(contentsOf: encURL).starts(with: ImageAssetStore.encryptedMagic))
+
+            gate.signal()
+            _ = await TestSupport.waitUntil { !harness.clipboardMonitor.isImageRecognitionPending(for: image.id) }
+        }
+
+        // MARK: Clearing change history
+
+        @Test
+        @MainActor
+        func clearingChangeHistoryIsUndoableAndRedoable() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("clearable")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: "clearable one")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "clearable two")
+            #expect(try Self.revisions(harness, item).count == 2)
+
+            harness.coordinator.clearChangeHistory(for: try #require(harness.currentItem(item.id)))
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.currentItem(item.id)?.modifiedAt == nil)
+            #expect(harness.currentItem(item.id)?.revisionCount == nil)
+            #expect(try Self.fullItem(harness, item).text == "clearable two")
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
+            #expect(try Self.fullItem(harness, item).text == "clearable two")
+
+            harness.coordinator.redoHistoryChange()
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.currentItem(item.id)?.modifiedAt == nil)
+        }
+
+        @Test
+        @MainActor
+        func clearingSensitiveChangeHistoryNeedsConfirmationAndDropsUndoSteps() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["sk", "-proj-", "COORD_CLEAR_", "0123456789abcdef"].joined()
+            let item = ClipboardItem.fixture(kind: .text, text: secret, copiedAt: Self.baseDate, sensitivity: .sensitive)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(item, text: "redacted")
+            let edited = try #require(harness.currentItem(item.id))
+            #expect(edited.holdsSensitiveRevisionContent)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState() == [item.id])
+
+            let alert = harness.coordinator.makeClearSensitiveRevisionsAlert()
+            #expect(alert.buttons.count == 2)
+
+            harness.coordinator.applyClearChangeHistory(for: edited, isSensitiveClear: true, confirmed: false)
+            #expect(try Self.revisions(harness, item).count == 1)
+            #expect(!harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+
+            harness.coordinator.applyClearChangeHistory(for: edited, isSensitiveClear: true, confirmed: true)
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.currentItem(item.id)?.revisionCount == nil)
+            #expect(harness.currentItem(item.id)?.hasSensitiveRevisions == nil)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullItem(harness, item).text == "redacted")
+            #expect(try Self.revisions(harness, item).isEmpty)
+        }
+
+        // MARK: Undo chains
+
+        @Test
+        @MainActor
+        func permanentlyDeletingAnEditedItemDoesNotCostAKeyPress() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let first = Self.textItem("first item", at: 100)
+            let second = Self.textItem("second item", at: 200)
+            try harness.seedHistory([first, second])
+            harness.coordinator.editContent(first, text: "first item edited")
+            harness.coordinator.editContent(second, text: "second item edited")
+            harness.coordinator.delete(try #require(harness.currentItem(second.id)))
+
+            // Delete the second item for good: it is trashed long ago, and the Trash period passes.
+            try harness.historyStore.moveToTrash(ids: [second.id], at: Date().addingTimeInterval(-10 * 86_400))
+            harness.coordinator.setTrashRetentionDays(harness.model.preferences.trashRetentionDays == 5 ? 6 : 5)
+            #expect(try harness.trashedIDs().isEmpty)
+
+            harness.coordinator.undoHistoryChange()
+
+            #expect(try Self.fullItem(harness, first).text == "first item")
+            #expect(harness.currentItem(first.id)?.modifiedAt == nil)
+            #expect(harness.currentItem(second.id) == nil)
+        }
+
+        @Test
+        @MainActor
+        func undoStillWorksWhenTheHistoryIsOffAndNoRevisionIsKept() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.off.rawValue
+            let item = Self.textItem("untracked")
+            try harness.seedHistory([item])
+
+            harness.coordinator.editContent(item, text: "untracked edited")
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
+            #expect(try Self.fullItem(harness, item).text == "untracked edited")
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullItem(harness, item).text == "untracked")
+            #expect(try Self.revisions(harness, item).isEmpty)
+            harness.coordinator.redoHistoryChange()
+            #expect(try Self.fullItem(harness, item).text == "untracked edited")
         }
     }
 }

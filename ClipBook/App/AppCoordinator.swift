@@ -1922,6 +1922,7 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
+    applyPendingLinkPreviewModelUpdates()
     // A step whose item or entry is gone does nothing, so the key press goes
     // on to the step before it rather than being lost.
     repeat {
@@ -1936,6 +1937,7 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
+    applyPendingLinkPreviewModelUpdates()
     repeat {
       lastUndoExecutionWasPurgedNoOp = false
       historyUndoManager.redo()
@@ -2038,7 +2040,15 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    alert.beginSheetModal(for: window, completionHandler: completionHandler)
+    // An alert opened over a sheet, such as the preview, goes on top of it
+    // rather than closing it, and stays hidden from screen capture as the
+    // history is.
+    var hostWindow: NSWindow = window
+    while let sheet = hostWindow.attachedSheet {
+      hostWindow = sheet
+    }
+    alert.window.setSharingTypeIncludingAttachedWindows(window.screenCaptureSharingType)
+    alert.beginSheetModal(for: hostWindow, completionHandler: completionHandler)
   }
 
   /// Applies a new Trash period. Items that have been in the Trash longer
@@ -2830,15 +2840,14 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
+    applyPendingLinkPreviewModelUpdates()
+    let newTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    let tagNamesByID = tagNamesByIDForMutation()
     do {
-      let resolvedItem = resolvingPendingLinkPreviewUpdate(for: item)
-      var updated = resolvedItem
-      updated.title = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-      updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
-      let convertsAssets = !shouldDeferImageAssetConversion(for: updated)
-      let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: convertsAssets)
-      reconcileSideEffectsAfterItemMutation(previous: resolvedItem, updated: saved)
-      model.replace(saved)
+      try performTrackedMutation(of: item, action: .rename, transformRawValue: nil) { updated in
+        updated.title = newTitle
+        updated = updated.rebuildingSearchText(tagNames: updated.tags.compactMap { tagNamesByID[$0] })
+      }
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -2854,15 +2863,26 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
+    applyPendingLinkPreviewModelUpdates()
     do {
-      let resolvedItem = resolvingPendingLinkPreviewUpdate(for: item)
-      let item = try historyStore.loadingContent(of: resolvedItem, scope: .body)
       guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        try moveToTrash([item])
+        // Blank text is not a change to keep: the item goes to the Trash with
+        // the revisions it already has.
+        let resolvedItem = resolvingPendingLinkPreviewUpdate(for: item)
+        try moveToTrash([try historyStore.loadingContent(of: resolvedItem, scope: .body)])
         return
       }
 
-      try persistReplacedTextContent(text, for: item)
+      let tagNamesByID = tagNamesByIDForMutation()
+      let treatsDigitNumbersAsColor = model.preferences.treatDigitNumbersAsColor
+      try performTrackedMutation(of: item, action: .edit, transformRawValue: nil) { updated in
+        Self.replaceText(
+          of: &updated,
+          with: text,
+          tagNamesByID: tagNamesByID,
+          treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+        )
+      }
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -2873,43 +2893,351 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    do {
-      let resolvedItem = resolvingPendingLinkPreviewUpdate(for: item)
-      let item = try historyStore.loadingContent(of: resolvedItem, scope: .body)
-      guard let text = item.text else {
-        model.lastError = L10n.string("%@ cannot be transformed.", item.kind.title)
-        return
-      }
+    applyPendingLinkPreviewModelUpdates()
+    guard item.kind.canEditTextContent, item.hasTextContent else {
+      model.lastError = L10n.string("%@ cannot be transformed.", item.kind.title)
+      return
+    }
 
-      try persistReplacedTextContent(transform.apply(to: text), for: item)
+    let tagNamesByID = tagNamesByIDForMutation()
+    let treatsDigitNumbersAsColor = model.preferences.treatDigitNumbersAsColor
+    do {
+      try performTrackedMutation(of: item, action: .transform, transformRawValue: transform.rawValue) { updated in
+        let currentText = updated.text ?? ""
+        let transformedText = transform.apply(to: currentText)
+        // A transform that changes nothing keeps the formatting and the kind.
+        guard transformedText != currentText else {
+          return
+        }
+
+        Self.replaceText(
+          of: &updated,
+          with: transformedText,
+          tagNamesByID: tagNamesByID,
+          treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+        )
+      }
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
   }
 
-  private func persistReplacedTextContent(_ newText: String, for item: ClipboardItem) throws {
-    var updated = item
+  private func tagNamesByIDForMutation() -> [Int: String] {
+    Dictionary(model.tags.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  /// The change an edit or a transform makes to the item's text. It reads
+  /// nothing outside the item, as the store runs it inside a transaction.
+  private static func replaceText(
+    of updated: inout ClipboardItem,
+    with newText: String,
+    tagNamesByID: [Int: String],
+    treatsDigitNumbersAsColor: Bool
+  ) {
     let previousContentKey = updated.contentKey
     updated.text = newText
     updated.byteSize = newText.utf8.count
-    updated.kind = ClipboardKind.classifyText(
-      newText,
-      treatDigitNumbersAsColor: model.preferences.treatDigitNumbersAsColor
-    )
-    if item.kind == .richText {
+    updated.kind = ClipboardKind.classifyText(newText, treatDigitNumbersAsColor: treatsDigitNumbersAsColor)
+    if updated.hasFormatting {
       updated.removeFormatting()
     }
-    if updated.kind != .link || updated.contentKey != previousContentKey {
-      removeLinkPreviewFiles(for: updated)
-      updated.linkPreviewDetails = nil
-      cancelLinkPreviewTask(for: item.id)
+    // Text that no longer looks like a secret no longer expires as one.
+    if updated.sensitivity != .sensitive && !SensitiveContent.shouldEncryptAtRest(updated) {
+      updated.expiresAt = nil
     }
-    updated = updated.rebuildingSearchText(tagNames: model.tagNames(for: updated.tags))
-    let convertsAssets = !shouldDeferImageAssetConversion(for: updated)
-    let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: convertsAssets)
-    HiddenUnicodeCache.invalidate(itemID: saved.id)
-    reconcileSideEffectsAfterItemMutation(previous: item, updated: saved)
-    model.replace(saved)
+    if updated.kind != .link || updated.contentKey != previousContentKey {
+      updated.linkPreviewDetails = nil
+    }
+    updated = updated.rebuildingSearchText(tagNames: updated.tags.compactMap { tagNamesByID[$0] })
+  }
+
+  // MARK: - Tracked changes
+
+  /// Changes the item in the store and, when something changed, records the
+  /// state it had as a revision and registers the step for undo. The model
+  /// and the side effects follow the store.
+  private func performTrackedMutation(
+    of item: ClipboardItem,
+    action: ClipboardModificationAction,
+    transformRawValue: String?,
+    mutating mutate: (inout ClipboardItem) throws -> Void
+  ) throws {
+    let liveItem = resolvingPendingLinkPreviewUpdate(for: item)
+    guard let outcome = try historyStore.applyTrackedMutation(
+      to: item.id,
+      action: action,
+      transformRawValue: transformRawValue,
+      limit: RevisionHistoryLimit(rawValue: model.forkPreferences.revisionHistoryLimit),
+      modifiedAt: Date(),
+      convertingExternalAssets: !shouldDeferImageAssetConversion(for: liveItem),
+      marksConfidentialContent: false,
+      mutating: mutate
+    ) else {
+      return
+    }
+
+    switch outcome {
+    case .unchanged:
+      return
+    case .updatedWithoutRecord(let previousItem, let updatedItem):
+      // Nothing was kept to go back to, so older steps would undo over this
+      // change without knowing it.
+      purgeSessionUndoEntries(for: [item.id])
+      finishTrackedChange(from: previousItem, to: updatedItem)
+    case .updated(
+      let previousItem,
+      let updatedItem,
+      let previousAction,
+      let previousTransformRawValue,
+      let previousSnapshot,
+      let postPayload,
+      let postConfidentialContentKey,
+      let recordedSequence,
+      let evictedRevisions
+    ):
+      finishTrackedChange(from: previousItem, to: updatedItem)
+      let entry = SessionRevisionUndoEntry.change(
+        action: action,
+        transformRawValue: transformRawValue,
+        previousItem: previousItem,
+        item: updatedItem,
+        previousAction: previousAction,
+        previousTransformRawValue: previousTransformRawValue,
+        previousSnapshot: previousSnapshot,
+        postPayload: postPayload,
+        postConfidentialContentKey: postConfidentialContentKey,
+        recordedSequence: recordedSequence,
+        evictedRevisions: evictedRevisions
+      )
+      registerSessionRevisionUndo(entry)
+      deleteExpiredItemsIfNeeded(after: updatedItem, entry: entry)
+    }
+  }
+
+  /// What follows the store changing an item the user changed, restored or
+  /// reverted: its link preview, its caches and its place in the model.
+  private func finishTrackedChange(from previousItem: ClipboardItem, to updatedItem: ClipboardItem) {
+    if previousItem.kind == .link,
+       updatedItem.kind != .link || updatedItem.contentKey != previousItem.contentKey {
+      cancelLinkPreviewTask(for: updatedItem.id)
+    }
+    if previousItem.linkPreviewDetails != nil, updatedItem.linkPreviewDetails == nil {
+      removeLinkPreviewFiles(for: previousItem)
+    }
+    HiddenUnicodeCache.invalidate(itemID: updatedItem.id)
+    reconcileSideEffectsAfterItemMutation(previous: previousItem, updated: updatedItem)
+    model.replace(updatedItem)
+  }
+
+  /// The change may have left something that expires, an item or a saved or
+  /// undoable state, so the expiry sweep runs and sets its timer.
+  private func deleteExpiredItemsIfNeeded(after item: ClipboardItem, entry: SessionRevisionUndoEntry?) {
+    if item.expiresAt != nil
+        || item.holdsSensitiveRevisionContent
+        || entry?.earliestExpiresAt != nil {
+      deleteExpiredItems()
+    }
+  }
+
+  /// Keeps what an undo or a redo of the change needs, and registers the
+  /// step. The same entry serves both directions.
+  private func registerSessionRevisionUndo(_ entry: SessionRevisionUndoEntry) {
+    let token = UUID()
+    sessionUndoEntriesByToken[token] = entry
+    registerSessionRevisionStep(token: token, direction: .undo)
+  }
+
+  private func registerSessionRevisionStep(token: UUID, direction: SessionRevisionUndoEntry.Direction) {
+    registerHistoryUndo(token: token) { coordinator in
+      coordinator.applySessionRevisionStep(token: token, direction: direction)
+    }
+  }
+
+  /// Puts the item in the state the step leads to and registers the step the
+  /// other way. A step whose entry was dropped, or whose item is gone, does
+  /// nothing, and neither does a step after it that relied on it.
+  private func applySessionRevisionStep(token: UUID, direction: SessionRevisionUndoEntry.Direction) {
+    consumeActiveUndoSlot()
+    guard let entry = sessionUndoEntriesByToken[token] else {
+      markUndoExecutionAsPurgedNoOp()
+      return
+    }
+
+    let liveBeforeRestore = model.items.first(where: { $0.id == entry.itemID })
+    do {
+      guard let restoredItem = try historyStore.restoreMutationState(
+        entry.restoreRequest(direction),
+        convertingExternalAssets: !shouldDeferImageAssetConversion(for: liveBeforeRestore ?? entry.postItem)
+      ) else {
+        purgeSessionUndoEntries(for: [entry.itemID])
+        markUndoExecutionAsPurgedNoOp()
+        return
+      }
+
+      if let liveBeforeRestore,
+         liveBeforeRestore.linkPreviewDetails != nil,
+         restoredItem.linkPreviewDetails == nil
+           || restoredItem.kind != .link
+           || restoredItem.storedContentKey != liveBeforeRestore.storedContentKey {
+        cancelLinkPreviewTask(for: entry.itemID)
+        removeLinkPreviewFiles(for: liveBeforeRestore)
+      }
+      HiddenUnicodeCache.invalidate(itemID: restoredItem.id)
+      reconcileSideEffectsAfterItemMutation(previous: liveBeforeRestore ?? entry.postItem, updated: restoredItem)
+      model.replace(restoredItem)
+      registerSessionRevisionStep(token: token, direction: direction.opposite)
+      deleteExpiredItemsIfNeeded(after: restoredItem, entry: sessionUndoEntriesByToken[token])
+    } catch {
+      // The step cannot be done, so nothing that came before it can be trusted.
+      purgeSessionUndoEntries(for: [entry.itemID])
+      sessionUndoEntriesByToken[token] = nil
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
+  }
+
+  // MARK: - Revisions
+
+  /// The revisions kept for the item, the latest first. Listing them is not a
+  /// use of the item, so it works while the history is read-only.
+  func fetchRevisions(for item: ClipboardItem) -> [ClipboardRevisionSummary] {
+    do {
+      return try historyStore.fetchRevisions(for: item.id)
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+      return []
+    }
+  }
+
+  /// Puts the item back in the state it had before its last change.
+  func revertLastChange(for item: ClipboardItem) {
+    guard allowsUsingHistoryItems() else {
+      return
+    }
+
+    guard let latest = fetchRevisions(for: item).first else {
+      return
+    }
+
+    revert(item, toSequence: latest.sequence)
+  }
+
+  func revertToOriginal(_ item: ClipboardItem) {
+    revert(item, toSequence: 0)
+  }
+
+  /// Puts the item back in the state of the revision, and deletes that
+  /// revision and the ones after it.
+  func revert(_ item: ClipboardItem, toSequence sequence: Int) {
+    guard allowsUsingHistoryItems() else {
+      return
+    }
+
+    applyPendingLinkPreviewModelUpdates()
+    do {
+      let liveItem = resolvingPendingLinkPreviewUpdate(for: item)
+      guard let result = try historyStore.revert(
+        clipID: item.id,
+        toSequence: sequence,
+        convertingExternalAssets: !shouldDeferImageAssetConversion(for: liveItem)
+      ) else {
+        return
+      }
+
+      finishTrackedChange(from: result.previousItem, to: result.item)
+      let entry = SessionRevisionUndoEntry.revert(
+        previousItem: result.previousItem,
+        item: result.item,
+        preRevertSnapshot: result.preRevertSnapshot,
+        poppedRevisions: result.poppedRevisions
+      )
+      registerSessionRevisionUndo(entry)
+      deleteExpiredItemsIfNeeded(after: result.item, entry: entry)
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
+  }
+
+  /// Deletes the revisions of the item. Revisions that hold sensitive content
+  /// are not read, so they are deleted only once the user confirms it, and
+  /// that cannot be undone.
+  func clearChangeHistory(for item: ClipboardItem) {
+    guard allowsUsingHistoryItems() else {
+      return
+    }
+
+    applyPendingLinkPreviewModelUpdates()
+    let liveItem = model.items.first(where: { $0.id == item.id }) ?? item
+    if liveItem.holdsSensitiveRevisionContent || itemIDsHoldingSensitiveUndoState().contains(liveItem.id) {
+      presentClearSensitiveRevisionsAlert(for: liveItem)
+    } else {
+      applyClearChangeHistory(for: liveItem, isSensitiveClear: false, confirmed: true)
+    }
+  }
+
+  func makeClearSensitiveRevisionsAlert() -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = L10n.string("Clear sensitive change history?")
+    alert.informativeText = L10n.string(
+      "This item has sensitive content in its saved change history. Clearing it permanently deletes all saved versions and cannot be undone."
+    )
+    let clearButton = alert.addButton(withTitle: L10n.string("Clear"))
+    clearButton.hasDestructiveAction = true
+    alert.addButton(withTitle: L10n.string("Cancel"))
+    return alert
+  }
+
+  private func presentClearSensitiveRevisionsAlert(for item: ClipboardItem) {
+    presentOnHistoryWindow(makeClearSensitiveRevisionsAlert()) { [weak self] response in
+      self?.applyClearChangeHistory(
+        for: item,
+        isSensitiveClear: true,
+        confirmed: response == .alertFirstButtonReturn
+      )
+    }
+  }
+
+  /// Deletes the revisions of the item once that is confirmed. A clear of
+  /// something that is not sensitive goes through at once, and can be undone,
+  /// unless the store finds sensitive revisions after all, which sends it to
+  /// the confirmation. A confirmed clear of sensitive revisions never reads
+  /// them, and drops the item's undo steps, which may hold them too.
+  func applyClearChangeHistory(for item: ClipboardItem, isSensitiveClear: Bool, confirmed: Bool) {
+    guard confirmed, allowsUsingHistoryItems() else {
+      return
+    }
+
+    do {
+      guard let result = try historyStore.clearRevisions(for: item.id, hydratingSnapshots: !isSensitiveClear) else {
+        return
+      }
+
+      model.replace(result.item)
+      if isSensitiveClear {
+        purgeSessionUndoEntries(for: [item.id])
+        rescheduleExpiryTimer()
+      } else if result.clearedRevisions.isEmpty {
+        // Revisions that could not be read are gone, and no step can bring them back.
+        if result.previousItem.hasRevisions {
+          purgeSessionUndoEntries(for: [item.id])
+        }
+        rescheduleExpiryTimer()
+      } else {
+        let entry = SessionRevisionUndoEntry.clear(
+          previousItem: result.previousItem,
+          item: result.item,
+          previousAction: result.previousAction,
+          previousTransformRawValue: result.previousTransformRawValue,
+          clearedRevisions: result.clearedRevisions
+        )
+        registerSessionRevisionUndo(entry)
+        rescheduleExpiryTimer()
+      }
+    } catch HistoryStoreError.requiresSensitiveConfirmation {
+      presentClearSensitiveRevisionsAlert(for: item)
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
   }
 
   func toggleTag(_ tag: Tag, for item: ClipboardItem) {
@@ -3622,6 +3950,10 @@ final class AppCoordinator: ObservableObject {
     let urls = evictAndCollectManagedLinkPreviewFileURLs(for: [item])
     if !urls.isEmpty {
       ImageAssetStore.secureUnlinkBatch(urls)
+    }
+    // Undo and redo steps of the item no longer have those files to bring back.
+    for token in sessionUndoEntriesByToken.keys where sessionUndoEntriesByToken[token]?.itemID == item.id {
+      sessionUndoEntriesByToken[token]?.clearLinkPreviewDetails()
     }
   }
 
