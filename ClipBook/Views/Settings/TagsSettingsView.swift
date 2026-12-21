@@ -127,14 +127,9 @@ private struct TagSettingsRow: View {
                 .monospacedDigit()
                 .frame(minWidth: 60, alignment: .trailing)
 
-            SettingsActionsMenuButton(
-                title: L10n.string("Tag actions"),
-                isEnabled: isEnabled,
-                onEdit: onEdit,
-                onDelete: onDelete
-            )
-            .frame(width: 24, height: 24)
-            .disabled(!isEnabled)
+            SettingsActionsMenuButton(title: L10n.string("Tag actions"), onEdit: onEdit, onDelete: onDelete)
+                .frame(width: 24, height: 24)
+                .disabled(!isEnabled)
         }
         .padding(.vertical, 9)
     }

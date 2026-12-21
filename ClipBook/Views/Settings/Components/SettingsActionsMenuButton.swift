@@ -5,7 +5,6 @@ import SwiftUI
 struct SettingsActionsMenuButton: NSViewRepresentable {
     /// The tooltip and accessibility description, such as "Tag actions".
     let title: String
-    var isEnabled: Bool = true
     let onEdit: () -> Void
     let onDelete: () -> Void
 
@@ -32,7 +31,6 @@ struct SettingsActionsMenuButton: NSViewRepresentable {
     }
 
     private func configure(_ button: NSButton) {
-        button.isEnabled = isEnabled
         let configuration = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
         button.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: title)?
             .withSymbolConfiguration(configuration)
