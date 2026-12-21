@@ -761,31 +761,51 @@ enum AppModelAndLocalizationTests {
             }
         }
 
-        @Test
-        @MainActor
-        func removingTheLastItemOfASourceApplicationFilterFallsBackToTheDefaultItem() {
-            let items = Items()
-            let expectations: [(HistorySelectionPreference, ClipboardItem)] = [
+        /// The item each selection preference falls back to once the selected
+        /// Safari item of `makeSourceAppModel` is removed.
+        private static func defaultItemsAfterRemovingTheSafariItem(
+            _ items: Items
+        ) -> [(HistorySelectionPreference, ClipboardItem)] {
+            [
                 (.firstItem, items.fav1),
                 (.latestNonFavorite, items.nonFav1),
                 (.lastSelected, items.fav1)
             ]
+        }
 
-            for (selection, expected) in expectations {
-                var safariItem = items.nonFav2
-                safariItem.sourceAppName = "Safari"
-                safariItem.sourceBundleIdentifier = "com.apple.Safari"
-                var others = [items.fav1, items.fav2, items.nonFav1]
-                for index in others.indices {
-                    others[index].sourceAppName = "Notes"
-                    others[index].sourceBundleIdentifier = "com.apple.Notes"
-                }
-                let model = Self.makeModel(others + [safariItem], selection: selection)
+        /// A model with one Safari item while every other item comes from Notes.
+        @MainActor
+        private static func makeSourceAppModel(
+            _ items: Items,
+            selection: HistorySelectionPreference
+        ) -> (model: AppModel, safariItem: ClipboardItem) {
+            var safariItem = items.nonFav2
+            safariItem.sourceAppName = "Safari"
+            safariItem.sourceBundleIdentifier = "com.apple.Safari"
+            var others = [items.fav1, items.fav2, items.nonFav1]
+            for index in others.indices {
+                others[index].sourceAppName = "Notes"
+                others[index].sourceBundleIdentifier = "com.apple.Notes"
+            }
+            return (makeModel(others + [safariItem], selection: selection), safariItem)
+        }
+
+        @MainActor
+        private static func selectOnly(_ item: ClipboardItem, in model: AppModel) {
+            model.selectedItemID = item.id
+            model.selectedItemIDs = [item.id]
+            model.selectedItemIDsInSelectionOrder = [item.id]
+        }
+
+        @Test
+        @MainActor
+        func removingTheLastItemOfASourceApplicationFilterFallsBackToTheDefaultItem() {
+            let items = Items()
+            for (selection, expected) in Self.defaultItemsAfterRemovingTheSafariItem(items) {
+                let (model, safariItem) = Self.makeSourceAppModel(items, selection: selection)
                 model.selectedHistoryFilterSourceApplicationIDs = [HistorySourceApplication.id(forName: "Safari")]
                 #expect(model.filteredItems.map(\.id) == [safariItem.id])
-                model.selectedItemID = safariItem.id
-                model.selectedItemIDs = [safariItem.id]
-                model.selectedItemIDsInSelectionOrder = [safariItem.id]
+                Self.selectOnly(safariItem, in: model)
 
                 model.remove(safariItem.id)
 
@@ -799,27 +819,11 @@ enum AppModelAndLocalizationTests {
         @MainActor
         func removingASelectedItemHiddenByAFilterSelectsTheDefaultItemOfTheFilteredList() {
             let items = Items()
-            let expectations: [(HistorySelectionPreference, ClipboardItem)] = [
-                (.firstItem, items.fav1),
-                (.latestNonFavorite, items.nonFav1),
-                (.lastSelected, items.fav1)
-            ]
-
-            for (selection, expected) in expectations {
-                var safariItem = items.nonFav2
-                safariItem.sourceAppName = "Safari"
-                safariItem.sourceBundleIdentifier = "com.apple.Safari"
-                var others = [items.fav1, items.fav2, items.nonFav1]
-                for index in others.indices {
-                    others[index].sourceAppName = "Notes"
-                    others[index].sourceBundleIdentifier = "com.apple.Notes"
-                }
-                let model = Self.makeModel(others + [safariItem], selection: selection)
+            for (selection, expected) in Self.defaultItemsAfterRemovingTheSafariItem(items) {
+                let (model, safariItem) = Self.makeSourceAppModel(items, selection: selection)
                 model.selectedHistoryFilterSourceApplicationIDs = [HistorySourceApplication.id(forName: "Notes")]
                 #expect(!model.filteredItems.contains { $0.id == safariItem.id })
-                model.selectedItemID = safariItem.id
-                model.selectedItemIDs = [safariItem.id]
-                model.selectedItemIDsInSelectionOrder = [safariItem.id]
+                Self.selectOnly(safariItem, in: model)
 
                 model.remove(safariItem.id)
 

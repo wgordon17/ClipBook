@@ -114,6 +114,10 @@ final class HistoryContentViewController: NSViewController {
     typingPauseRemaining(at: ProcessInfo.processInfo.systemUptime) > 0
   }
 
+  /// Replaces `typingPause` for this controller, so a test can stretch the
+  /// pause and observe the state that lasts until typing pauses.
+  var typingPauseOverride: TimeInterval?
+
   /// How long until typing pauses, counted from the last keystroke that changed
   /// the search terms, which is zero once the pause has passed and while no such
   /// keystroke is being tracked.
@@ -122,7 +126,8 @@ final class HistoryContentViewController: NSViewController {
       return 0
     }
 
-    return max(0, Self.typingPause - (now - lastTermsChangingKeystrokeTime))
+    let typingPause = typingPauseOverride ?? Self.typingPause
+    return max(0, typingPause - (now - lastTermsChangingKeystrokeTime))
   }
   private var searchRefreshDebounceWorkItem: DispatchWorkItem?
   private var searchRefreshJob: HistorySearchJob?

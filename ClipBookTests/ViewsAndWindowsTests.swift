@@ -2580,6 +2580,9 @@ extension SharedProcessStateTests {
                 try #require(isEmpty, "\(name)")
 
                 // The list is scrolled to the match typed, and the details come back later.
+                // The stretched pause keeps a slow main thread from bringing the details
+                // back before the waiting scroll is seen.
+                window.controller.typingPauseOverride = 1
                 window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "clip")
                 let isWaiting = await TestSupport.waitUntilDrainingMainQueue {
                     window.list.hasPendingDefaultScrollAfterLayout
@@ -4113,13 +4116,10 @@ extension SharedProcessStateTests {
             #expect(saved, "The view did not save the changed preference")
         }
 
-        @Test(.timeLimit(.minutes(1)))
+        /// Shows the settings view in an invisible window, laid out, and returns
+        /// what closes the window again.
         @MainActor
-        func choosingTheLastSelectedItemInHistorySettingsPersistsBothPreferenceBlobs() async throws {
-            let harness = try TestSupport.makeTestCoordinator()
-            defer { harness.cleanup() }
-            harness.coordinator.settingsSection = .history
-
+        private static func showHistorySettingsWindow(for harness: TestCoordinatorHarness) -> () -> Void {
             let hostingView = NSHostingView(
                 rootView: SettingsView(model: harness.model).environmentObject(harness.coordinator)
             )
@@ -4133,13 +4133,23 @@ extension SharedProcessStateTests {
             window.alphaValue = 0
             window.contentView = hostingView
             window.orderFront(nil)
-            defer {
+            hostingView.layoutSubtreeIfNeeded()
+            return {
                 TestSupport.drainDelayedPerforms([window, hostingView])
                 window.orderOut(nil)
                 window.contentView = nil
                 TestSupport.drainDelayedPerforms([window, hostingView])
             }
-            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func choosingTheLastSelectedItemInHistorySettingsPersistsBothPreferenceBlobs() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.settingsSection = .history
+            let closeSettingsWindow = Self.showHistorySettingsWindow(for: harness)
+            defer { closeSettingsWindow() }
 
             #expect(harness.preferencesStore.loadForkPreferences().historySelection == "firstItem")
             #expect(harness.preferencesStore.load().updateHistoryAfterAction)
@@ -4169,27 +4179,8 @@ extension SharedProcessStateTests {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
             harness.coordinator.settingsSection = .history
-
-            let hostingView = NSHostingView(
-                rootView: SettingsView(model: harness.model).environmentObject(harness.coordinator)
-            )
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            window.isReleasedWhenClosed = false
-            window.alphaValue = 0
-            window.contentView = hostingView
-            window.orderFront(nil)
-            defer {
-                TestSupport.drainDelayedPerforms([window, hostingView])
-                window.orderOut(nil)
-                window.contentView = nil
-                TestSupport.drainDelayedPerforms([window, hostingView])
-            }
-            hostingView.layoutSubtreeIfNeeded()
+            let closeSettingsWindow = Self.showHistorySettingsWindow(for: harness)
+            defer { closeSettingsWindow() }
 
             harness.model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
             let savedChoice = await TestSupport.waitUntil(timeout: .seconds(5)) {
