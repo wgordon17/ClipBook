@@ -2842,6 +2842,174 @@ extension SharedProcessStateTests {
             try Self.expectSectionHeaderInView(above: target, in: window, "compact and reset")
         }
 
+        /// The Trash lists the items by when they were deleted without grouping the favorites, so
+        /// it opens on the one deleted last, a favorite here, whichever selection option is set.
+        @Test
+        @MainActor
+        func enteringTheTrashWhileTheHistoryIsOpenSelectsTheItemDeletedLastWhicheverSelectionOptionIsSet() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try ViewportWindow(
+                    selection: selection,
+                    size: NSSize(width: 620, height: 500),
+                    favoriteCount: 20,
+                    nonFavoriteCount: 50
+                )
+                defer { window.cleanup() }
+                let context = "selection=\(selection.rawValue)"
+                // The favorite is deleted after the other item, which was copied after it.
+                let trashedFavorite = ClipboardItem.fixture(
+                    text: "clip TrashedFav",
+                    copiedAt: ViewportWindow.base,
+                    isFavorite: true,
+                    deletedAt: ViewportWindow.base.addingTimeInterval(900)
+                )
+                let trashedOther = ClipboardItem.fixture(
+                    text: "clip TrashedOther",
+                    copiedAt: ViewportWindow.base.addingTimeInterval(50),
+                    deletedAt: ViewportWindow.base.addingTimeInterval(800)
+                )
+                let defaultItem = selection == .latestNonFavorite ? window.nonFavorites[0] : window.favorites[0]
+                let defaultScrollFits = selection != .latestNonFavorite
+
+                window.historyWindow.show()
+                await window.settle()
+                #expect(window.model.selectedItemID == defaultItem.id, "\(context) opening")
+                try Self.expectDefaultScroll(to: defaultItem, in: window, fits: defaultScrollFits, "\(context) opening")
+
+                // A started coordinator reads the Trash from the store when it is shown, which this
+                // one, as it is not started, leaves to the test.
+                window.model.trashedItems = [trashedOther, trashedFavorite]
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .trash, isSelected: true)
+                await window.settle()
+                try #require(window.model.isShowingTrash, "\(context)")
+                #expect(!window.model.pinsFavoritesInCurrentView, "\(context)")
+                #expect(window.model.filteredItems.map(\.id) == [trashedFavorite.id, trashedOther.id], "\(context)")
+                #expect(window.model.selectedItemID == trashedFavorite.id, "\(context) trash")
+                #expect(window.model.selectedItemIDs == [trashedFavorite.id], "\(context) trash")
+                #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: trashedFavorite)), "\(context) trash")
+                #expect(window.isFullyVisible(try window.rowRect(of: trashedFavorite)), "\(context) trash")
+                #expect(abs(window.originY - window.topY) <= 0.5, "\(context) trash: at the top")
+
+                // Leaving the Trash goes back to the default item of the history, and scrolls to it.
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .trash, isSelected: false)
+                await window.settle()
+                #expect(!window.model.isShowingTrash, "\(context) leaving")
+                #expect(window.model.selectedItemID == defaultItem.id, "\(context) leaving")
+                try Self.expectDefaultScroll(to: defaultItem, in: window, fits: defaultScrollFits, "\(context) leaving")
+            }
+        }
+
+        /// Changing the selection option in the Settings while the history is showing selects the
+        /// default item of the new option at once, and scrolls the list to it.
+        @Test
+        @MainActor
+        func changingTheSelectionOptionWhileTheHistoryIsOpenScrollsToTheNewDefaultItem() async throws {
+            let window = try ViewportWindow(
+                selection: .firstItem,
+                size: NSSize(width: 620, height: 500),
+                favoriteCount: 20,
+                nonFavoriteCount: 50
+            )
+            defer { window.cleanup() }
+            let firstFavorite = window.favorites[0]
+            let firstNonFavorite = window.nonFavorites[0]
+            window.historyWindow.show()
+            await window.settle()
+            #expect(window.model.selectedItemID == firstFavorite.id)
+            try Self.expectDefaultScroll(to: firstFavorite, in: window, fits: true, "first item")
+
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+            await window.settle()
+            #expect(window.model.selectedItemID == firstNonFavorite.id, "latest non-favorite")
+            #expect(window.model.selectedItemIDs == [firstNonFavorite.id], "latest non-favorite")
+            #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: firstNonFavorite)), "latest non-favorite")
+            try Self.expectDefaultScroll(to: firstNonFavorite, in: window, fits: false, "latest non-favorite")
+
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.firstItem.rawValue
+            await window.settle()
+            #expect(window.model.selectedItemID == firstFavorite.id, "back to first item")
+            #expect(window.model.selectedItemIDs == [firstFavorite.id], "back to first item")
+            #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: firstFavorite)), "back to first item")
+            try Self.expectDefaultScroll(to: firstFavorite, in: window, fits: true, "back to first item")
+        }
+
+        /// Deleting the selected item selects the next one in the list. The next row takes the place
+        /// of the deleted one, so it is in view where the item was in view. The list scrolls to show
+        /// it when the user has scrolled away from the selection, and stays where it is otherwise.
+        @Test
+        @MainActor
+        func deletingTheSelectedItemOfAnOverflowingListRevealsTheNextSelectionOnlyWhenItIsOutOfView() async throws {
+            func makeWindow() throws -> ViewportWindow {
+                try ViewportWindow(
+                    size: NSSize(width: 620, height: 500),
+                    favoriteCount: 20,
+                    nonFavoriteCount: 50
+                )
+            }
+
+            // The default item is flush above the bottom inset, where the next one takes its place.
+            do {
+                let window = try makeWindow()
+                defer { window.cleanup() }
+                let deleted = window.nonFavorites[0]
+                let next = window.nonFavorites[1]
+                window.historyWindow.show()
+                await window.settle()
+                try Self.expectDefaultScroll(to: deleted, in: window, fits: false, "before the deletion")
+
+                window.harness.coordinator.delete(deleted)
+                await window.settle()
+                #expect(!window.list.tableRows.indices.contains { window.list.tableRows.itemID(at: $0) == deleted.id })
+                #expect(window.model.selectedItemID == next.id, "default item")
+                #expect(window.model.selectedItemIDs == [next.id], "default item")
+                #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: next)), "default item")
+                #expect(window.isFullyVisible(try window.rowRect(of: next)), "default item: the next item is above the bottom inset")
+            }
+
+            // The user scrolled to the top, away from the selection, and the list shows the next item.
+            do {
+                let window = try makeWindow()
+                defer { window.cleanup() }
+                let deleted = window.nonFavorites[0]
+                let next = window.nonFavorites[1]
+                window.historyWindow.show()
+                await window.settle()
+                window.scroll(to: window.topY)
+                try #require(!window.isFullyVisible(try window.rowRect(of: deleted)), "the selection is out of view")
+                try #require(!window.isFullyVisible(try window.rowRect(of: next)), "the next item is out of view")
+
+                window.harness.coordinator.delete(deleted)
+                await window.settle()
+                #expect(window.model.selectedItemID == next.id, "scrolled away")
+                #expect(window.model.selectedItemIDs == [next.id], "scrolled away")
+                #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: next)), "scrolled away")
+                #expect(window.isFullyVisible(try window.rowRect(of: next)), "scrolled away: the next item is above the bottom inset")
+            }
+
+            // The list was scrolled so that the next item is in view, and stays where it is.
+            do {
+                let window = try makeWindow()
+                defer { window.cleanup() }
+                let deleted = window.nonFavorites[0]
+                let next = window.nonFavorites[1]
+                window.historyWindow.show()
+                await window.settle()
+                let inViewY = window.topEdgeY(of: try window.rowRect(of: deleted))
+                window.scroll(to: inViewY)
+                try #require(window.isFullyVisible(try window.rowRect(of: deleted)))
+                try #require(window.isFullyVisible(try window.rowRect(of: next)), "the next item is in view")
+                let originBefore = window.originY
+
+                window.harness.coordinator.delete(deleted)
+                await window.settle()
+                #expect(window.model.selectedItemID == next.id, "in view")
+                #expect(window.model.selectedItemIDs == [next.id], "in view")
+                #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: try window.row(of: next)), "in view")
+                #expect(window.isFullyVisible(try window.rowRect(of: next)), "in view")
+                #expect(abs(window.originY - originBefore) <= 0.5, "in view: the list does not scroll")
+            }
+        }
+
         /// The default scroll that follows the layout of the window gives way to the user, who has
         /// seen the list where it is, also while it is yet to come right after the history opens.
         @Test
