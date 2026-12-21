@@ -10,6 +10,15 @@ final class OverlayScrollView: NSScrollView {
     set { super.scrollerStyle = .overlay }
   }
 
+  /// Called for every scroll wheel event, which covers a mouse wheel as well as
+  /// a trackpad, before the view scrolls.
+  var onUserScroll: (() -> Void)?
+
+  override func scrollWheel(with event: NSEvent) {
+    onUserScroll?()
+    super.scrollWheel(with: event)
+  }
+
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     scrollerStyle = .overlay
