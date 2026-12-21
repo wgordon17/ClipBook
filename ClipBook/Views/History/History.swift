@@ -122,6 +122,8 @@ final class History: NSView {
     showsTiles ? tileGrid : tableView
   }
   let scrollView = OverlayScrollView()
+  /// The local monitor of scroll wheel events, installed while the view is in a window.
+  private var scrollWheelMonitor: Any?
   // Every scroll scheduled for a later turn of the run loop carries the value
   // this had when it was scheduled, and runs only if it is still the same, so
   // a newer selection or scroll is never overwritten by an older one.
@@ -899,6 +901,49 @@ final class History: NSView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     updateScrollContentInsets()
+    if window == nil {
+      removeScrollWheelMonitor()
+    } else {
+      installScrollWheelMonitor()
+    }
+  }
+
+  /// Watches the scroll wheel events of the window without overriding
+  /// `scrollWheel(with:)` on the scroll view, which would opt it out of
+  /// responsive scrolling.
+  private func installScrollWheelMonitor() {
+    guard scrollWheelMonitor == nil else {
+      return
+    }
+
+    scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+      self?.scrollWheelEventWillScroll(event)
+      return event
+    }
+  }
+
+  private func removeScrollWheelMonitor() {
+    guard let scrollWheelMonitor else {
+      return
+    }
+
+    NSEvent.removeMonitor(scrollWheelMonitor)
+    self.scrollWheelMonitor = nil
+  }
+
+  /// Ends the scrolls scheduled for a later turn when a scroll wheel event, from
+  /// a mouse wheel as well as a trackpad, lands on the list.
+  private func scrollWheelEventWillScroll(_ event: NSEvent) {
+    guard let window, event.window === window else {
+      return
+    }
+
+    let location = scrollView.convert(event.locationInWindow, from: nil)
+    guard scrollView.bounds.contains(location) else {
+      return
+    }
+
+    supersedeScheduledScrolls()
   }
 
   private func updateScrollContentInsets() {
@@ -1424,10 +1469,8 @@ final class History: NSView {
     scrollView.documentView = tableView
     // Whoever scrolls the list, with a wheel, a trackpad or the scroller, has
     // seen it where it is, so no scroll scheduled for a later turn may move it
-    // again.
-    scrollView.onUserScroll = { [weak self] in
-      self?.supersedeScheduledScrolls()
-    }
+    // again. A live scroll posts this notification; a mouse wheel notch does
+    // not, and is seen by the scroll wheel monitor instead.
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(scrollViewWillStartLiveScroll(_:)),
