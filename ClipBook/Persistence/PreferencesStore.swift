@@ -32,8 +32,10 @@ final class PreferencesStore {
     }
 
     /// The boot time earlier builds stored, estimated as `Date() - systemUptime`.
-    /// Uptime pauses while the Mac sleeps, so the estimate is never earlier than
-    /// the real boot time.
+    /// Uptime pauses while the Mac sleeps, so the estimate runs later than the
+    /// real boot time by the time spent asleep. While the Mac is awake, the wall
+    /// clock also drifts from the uptime clock, so the estimate can end up
+    /// earlier or later than `kern.boottime` by an amount that has no bound.
     func lastKnownUptimeRelativeBootTime() -> Double? {
         userDefaults.object(forKey: Self.legacyUptimeBootTimeKey) as? Double
     }

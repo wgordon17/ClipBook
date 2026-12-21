@@ -4021,15 +4021,25 @@ final class AppCoordinator: ObservableObject {
     guard historyStore.isOpen, historyStore.lockState == .unlocked else {
       return
     }
-    // The first launch after updating from a build that stored only the uptime
-    // estimate falls back to it. The estimate is never earlier than the real
-    // boot time, so the one-sided check below still ignores time spent asleep,
-    // and a restart since that launch still counts as a reboot.
-    let previousBootTime = preferencesStore.lastKnownKernelBootTime()
-      ?? preferencesStore.lastKnownUptimeRelativeBootTime()
+    let didReboot: Bool
+    if let previousKernelBootTime = preferencesStore.lastKnownKernelBootTime() {
+      didReboot = Self.isReboot(previousBootTime: previousKernelBootTime, currentBootTime: kernelBootTime)
+    } else {
+      // The first launch after updating from a build that stored only the uptime
+      // estimate falls back to it. That estimate runs later than the real boot
+      // time by the time spent asleep, and while the Mac is awake the wall clock
+      // drifts from the uptime clock, without a bound, in either direction. So
+      // it must look like a reboot both against the kernel boot time, which
+      // ignores sleep, and against the current uptime estimate, which carries
+      // the drift accumulated since boot. That drift changes slowly between
+      // launches, so drift alone or sleep alone does not look like a reboot, but
+      // drift past the threshold followed by sleep since that launch still does.
+      let legacyBootTime = preferencesStore.lastKnownUptimeRelativeBootTime()
+      didReboot = Self.isReboot(previousBootTime: legacyBootTime, currentBootTime: kernelBootTime)
+        && Self.isReboot(previousBootTime: legacyBootTime, currentBootTime: uptimeRelativeBootTime)
+    }
 
-    guard model.preferences.clearHistoryOnReboot,
-          Self.isReboot(previousBootTime: previousBootTime, currentBootTime: kernelBootTime) else {
+    guard model.preferences.clearHistoryOnReboot, didReboot else {
       preferencesStore.recordBootTimes(
         kernelBootTime: kernelBootTime,
         uptimeRelativeBootTime: uptimeRelativeBootTime
