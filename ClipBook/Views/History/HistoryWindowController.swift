@@ -111,8 +111,18 @@ final class HistoryContentViewController: NSViewController {
   /// waits for the pane to settle before its default scroll is final has an
   /// update of the pane pending.
   private var isTypingSearchPauseActive: Bool {
-    lastTermsChangingKeystrokeTime > 0
-      && (ProcessInfo.processInfo.systemUptime - lastTermsChangingKeystrokeTime) < Self.typingPause
+    typingPauseRemaining(at: ProcessInfo.processInfo.systemUptime) > 0
+  }
+
+  /// How long until typing pauses, counted from the last keystroke that changed
+  /// the search terms, which is zero once the pause has passed and while no such
+  /// keystroke is being tracked.
+  private func typingPauseRemaining(at now: TimeInterval) -> TimeInterval {
+    guard lastTermsChangingKeystrokeTime > 0 else {
+      return 0
+    }
+
+    return max(0, Self.typingPause - (now - lastTermsChangingKeystrokeTime))
   }
   private var searchRefreshDebounceWorkItem: DispatchWorkItem?
   private var searchRefreshJob: HistorySearchJob?
@@ -763,8 +773,9 @@ final class HistoryContentViewController: NSViewController {
   }
 
   /// Selects the default item when the list has none of the selected rows.
-  /// The change is not marked as originating from the list, so the model
-  /// observers sync the list on the next run loop turn.
+  /// It must not touch `selectionModelUpdatesOriginatingFromList`, so that the
+  /// model observers see the change as one the list has yet to show and
+  /// schedule a sync of the list on the next run loop turn.
   private func applyDefaultHistorySelectionFromEmptySync() {
     assignDefaultSelection()
   }
@@ -900,7 +911,7 @@ final class HistoryContentViewController: NSViewController {
       let shouldResetSelection = isSearchActive
       cancelHeldSearchUpdate()
       let now = ProcessInfo.processInfo.systemUptime
-      let isTypingBurst = (now - lastTermsChangingKeystrokeTime) < Self.typingPause
+      let isTypingBurst = typingPauseRemaining(at: now) > 0
       let listedItemCount = model.isShowingTrash ? model.trashedItems.count : model.items.count
       if !HistorySearchTerms(query: model.searchQuery).isEmpty,
          listedItemCount > Self.largeResultRowCount || (isTypingBurst && listedItemCount > Self.largeClearRowCount) {
@@ -1042,7 +1053,7 @@ final class HistoryContentViewController: NSViewController {
     let isRapidTypingBurst = (lastTermsChangingKeystrokeTime - previousTermsChangingKeystrokeTime) < Self.typingPause
     if result.matchCount > Self.largeResultRowCount
         || (isRapidTypingBurst && listPaneView.items.count > Self.largeResultRowCount && result.matchCount > 15_000) {
-      let remainingDelay = Self.typingPause - (ProcessInfo.processInfo.systemUptime - lastTermsChangingKeystrokeTime)
+      let remainingDelay = typingPauseRemaining(at: ProcessInfo.processInfo.systemUptime)
       if remainingDelay > 0 {
         scheduleHeldSearchUpdate(.search(result: result, query: query), delay: remainingDelay)
         return
@@ -2076,7 +2087,7 @@ final class HistoryContentViewController: NSViewController {
   // search field puts it off, until typing pauses.
   private func setNeedsPreviewPaneUpdate() {
     let now = ProcessInfo.processInfo.systemUptime
-    let typingRemaining = Self.typingPause - (now - lastTermsChangingKeystrokeTime)
+    let typingRemaining = typingPauseRemaining(at: now)
     let isTyping = typingRemaining > 0
     let deadline = now + (isTyping ? typingRemaining + 0.03 : 0.03)
     if previewPaneUpdateWorkItem != nil, !isTyping || previewPaneUpdateDeadline >= deadline {

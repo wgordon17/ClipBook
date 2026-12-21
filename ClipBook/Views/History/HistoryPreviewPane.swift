@@ -438,7 +438,7 @@ final class HistoryPreviewSplitView: NSView {
   // Fades the rows out just above a pane at the bottom of the window, so the
   // list runs into the pane rather than being cut off along its edge.
   private let listFadeView = HistoryListFadeView()
-  private static let listFadeHeight: CGFloat = 32
+  static let listFadeHeight: CGFloat = 32
   private var listBottomFade: CGFloat = 0
 
   init(listView: NSView, previewPane: HistoryPreviewPane) {

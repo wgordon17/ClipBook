@@ -1239,12 +1239,31 @@ final class History: NSView {
 
   private func scheduleScrollToRevealSelectedRow(_ row: Int) {
     let generation = supersedeScheduledScrolls()
-    performAfterMainQueueHops(2, generation: generation) { history in
-      guard history.tableRows.indices.contains(row) else {
+    performAfterMainQueueHops(2, generation: generation, forItemAt: row) { history, row in
+      history.scrollToRevealSelectedRow(row)
+    }
+  }
+
+  /// Runs `action` with the row of the item that `row` holds now, once the
+  /// main queue has turned `hops` times. Rows inserted above the item in the
+  /// meantime do not move the scroll to another item, and an item that left
+  /// the list is not scrolled to.
+  private func performAfterMainQueueHops(
+    _ hops: Int,
+    generation: Int,
+    forItemAt row: Int,
+    _ action: @escaping (History, Int) -> Void
+  ) {
+    guard let itemID = tableRows.itemID(at: row) else {
+      return
+    }
+
+    performAfterMainQueueHops(hops, generation: generation) { history in
+      guard let row = history.tableRowIndex(forItemID: itemID) else {
         return
       }
 
-      history.scrollToRevealSelectedRow(row)
+      action(history, row)
     }
   }
 
@@ -1263,11 +1282,7 @@ final class History: NSView {
     }
     // The window may still change its size after this turn, which the scroll
     // above then has to follow.
-    performAfterMainQueueHops(2, generation: generation) { history in
-      guard history.tableRows.indices.contains(row) else {
-        return
-      }
-
+    performAfterMainQueueHops(2, generation: generation, forItemAt: row) { history, row in
       history.scrollDefaultSelectionIntoView(row)
     }
   }
@@ -1400,9 +1415,10 @@ final class History: NSView {
     scrollView.backgroundColor = HistoryAppearance.backgroundColor
     scrollView.documentView = tableView
     // Whoever scrolls the list, with a wheel, a trackpad or the scroller, has
-    // seen it where it is, so the default scroll must not move it again.
+    // seen it where it is, so no scroll scheduled for a later turn may move it
+    // again.
     scrollView.onUserScroll = { [weak self] in
-      self?.hasPendingDefaultScrollAfterLayout = false
+      self?.supersedeScheduledScrolls()
     }
     NotificationCenter.default.addObserver(
       self,
@@ -1506,7 +1522,7 @@ final class History: NSView {
   }
 
   @objc private func scrollViewWillStartLiveScroll(_ notification: Notification) {
-    hasPendingDefaultScrollAfterLayout = false
+    supersedeScheduledScrolls()
   }
 
   private func configureTileGrid(menu: NSMenu) {
