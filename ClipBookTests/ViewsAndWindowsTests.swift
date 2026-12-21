@@ -2270,10 +2270,16 @@ extension SharedProcessStateTests {
             #expect(window.isFullyVisible(headerRect), "\(context): the section header is in view", sourceLocation: sourceLocation)
         }
 
-        /// A scroll wheel event that does not move anything, as the view scrolls by it a moment
-        /// after it has handled it, which would move the list in the middle of the test.
+        /// A scroll wheel event over the middle of `scrollView` that does not move anything, as the
+        /// view scrolls by it a moment after it has handled it, which would move the list in the
+        /// middle of the test. It targets the window of the view, as an event of the window server
+        /// does, so `NSApp.sendEvent(_:)` passes it to the local monitors.
         @MainActor
-        private static func makeScrollWheelEvent() throws -> NSEvent {
+        private static func makeScrollWheelEvent(over scrollView: NSScrollView) throws -> NSEvent {
+            let window = try #require(scrollView.window)
+            let center = scrollView.convert(NSPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY), to: nil)
+            let screenPoint = window.convertPoint(toScreen: center)
+            let primaryScreenHeight = try #require(NSScreen.screens.first).frame.height
             let cgEvent = try #require(CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .line,
@@ -2282,6 +2288,18 @@ extension SharedProcessStateTests {
                 wheel2: 0,
                 wheel3: 0
             ))
+            cgEvent.location = CGPoint(x: screenPoint.x, y: primaryScreenHeight - screenPoint.y)
+            // The window number and the location in the window, which `NSEvent` reads from the
+            // event; the window server fills them in for a real one.
+            let windowNumberField = try #require(CGEventField(rawValue: 51))
+            cgEvent.setIntegerValueField(windowNumberField, value: Int64(window.windowNumber))
+            let setWindowLocation = try #require(
+                dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
+            )
+            unsafeBitCast(setWindowLocation, to: (@convention(c) (CGEvent, CGPoint) -> Void).self)(
+                cgEvent,
+                CGPoint(x: center.x, y: window.frame.height - center.y)
+            )
             return try #require(NSEvent(cgEvent: cgEvent))
         }
 
@@ -2291,7 +2309,16 @@ extension SharedProcessStateTests {
         private static var userScrolls: [(String, @MainActor (ViewportWindow) throws -> Void)] {
             [
                 ("scroll wheel", { window in
-                    window.list.scrollView.scrollWheel(with: try Self.makeScrollWheelEvent())
+                    window.layOut()
+                    // AppKit may post the live scroll notification while it handles the event,
+                    // so the list stops listening for it, which leaves the scroll wheel monitor
+                    // as the only way the list can see this scroll.
+                    NotificationCenter.default.removeObserver(
+                        window.list,
+                        name: NSScrollView.willStartLiveScrollNotification,
+                        object: window.list.scrollView
+                    )
+                    NSApp.sendEvent(try Self.makeScrollWheelEvent(over: window.list.scrollView))
                 }),
                 ("live scroll", { window in
                     NotificationCenter.default.post(
