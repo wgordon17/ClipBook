@@ -684,9 +684,25 @@ final class AppModel: ObservableObject {
         return items.filter { $0.tags.contains(tagID) }.sorted(by: order.ordersBefore(_:_:))
     }
 
+    /// Whether the current list groups pinned favorites at the top.
+    var pinsFavoritesInCurrentView: Bool {
+        preferences.pinFavoritesToTop && !isShowingTrash && orderingTagID == nil
+    }
+
+    /// The item the history selects when nothing else decides the selection.
+    var defaultSelectedItem: ClipboardItem? {
+        let items = filteredItems
+        guard forkPreferences.historySelectionPreference == .latestNonFavorite,
+              pinsFavoritesInCurrentView,
+              !selectedHistoryFilterContentTypes.contains(.favorites) else {
+            return items.first
+        }
+        return items.first { !$0.isFavorite } ?? items.first
+    }
+
     var selectedItem: ClipboardItem? {
         guard let selectedItemID else {
-            return filteredItems.first
+            return defaultSelectedItem
         }
         if let cached = cachedFilteredItems?.first, cached.id == selectedItemID {
             return cached
@@ -907,12 +923,12 @@ final class AppModel: ObservableObject {
             let nextSelectedItem = selectedVisibleIndex.flatMap { visibleIndex in
                 visibleItems[(visibleIndex + 1)...].first { !ids.contains($0.id) }
                     ?? visibleItems[..<visibleIndex].last { !ids.contains($0.id) }
-            } ?? filteredItems.first
+            } ?? defaultSelectedItem
 
             if selectedVisibleIndex != nil {
                 selectedItemID = nextSelectedItem?.id
             } else {
-                selectedItemID = filteredItems.first?.id
+                selectedItemID = defaultSelectedItem?.id
             }
             selectedItemIDs = selectedItemID.map { [$0] } ?? []
             selectedItemIDsInSelectionOrder = selectedItemID.map { [$0] } ?? []

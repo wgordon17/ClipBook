@@ -1208,7 +1208,7 @@ extension SharedProcessStateTests {
             let toolbar = HistoryToolbar()
             toolbar.delegate = controller
             controller.attachToolbar(toolbar)
-            controller.selectFirstHistoryItem()
+            controller.selectDefaultHistoryItem()
             #expect(harness.model.selectedItemID == unrelated.id)
 
             controller.historyToolbar(toolbar, didChangeSearchQuery: "needle")
@@ -1246,7 +1246,7 @@ extension SharedProcessStateTests {
             let toolbar = HistoryToolbar()
             toolbar.delegate = controller
             controller.attachToolbar(toolbar)
-            controller.selectFirstHistoryItem()
+            controller.selectDefaultHistoryItem()
             #expect(harness.model.selectedItemID == unrelatedTop.id)
 
             controller.historyToolbar(toolbar, didChangeSearchQuery: "target")
@@ -1276,7 +1276,7 @@ extension SharedProcessStateTests {
             let toolbar = HistoryToolbar()
             toolbar.delegate = controller
             controller.attachToolbar(toolbar)
-            controller.selectFirstHistoryItem()
+            controller.selectDefaultHistoryItem()
             #expect(harness.model.selectedItemID == unrelatedTop.id)
 
             // `historyToolbarDidRequestCopy` flushes pending debounced query before copying selection.
@@ -1536,7 +1536,7 @@ extension SharedProcessStateTests {
                     sectionDate: sectionDate,
                     showsTiles: showsTiles,
                     showsCompactRows: showsCompactRows,
-                    onSelectFirstItem: { _ in }
+                    onSelectDefaultItem: {}
                 )
                 history.layoutSubtreeIfNeeded()
                 history.tableView.layoutSubtreeIfNeeded()

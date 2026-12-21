@@ -3990,7 +3990,7 @@ final class AppCoordinator: ObservableObject {
         pruneFilePreviewCache()
         removeOrphanedStoredFiles()
       }
-      model.selectedItemID = model.items.first?.id
+      model.selectedItemID = model.defaultSelectedItem?.id
       model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
       model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
       return true

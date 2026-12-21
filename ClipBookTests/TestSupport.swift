@@ -387,6 +387,19 @@ enum TestSupport {
         return true
     }
 
+    /// Lets the main queue run `turns` times in a row, without sleeping, so Combine pipelines
+    /// delivered on the main run loop and `DispatchQueue.main.async` blocks queued by them settle.
+    @MainActor
+    static func drainMainQueue(turns: Int = 5) async {
+        for _ in 0..<turns {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     static func keyDownEvent(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags = [],

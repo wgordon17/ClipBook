@@ -268,7 +268,7 @@ final class History: NSView {
     showsTiles: Bool = false,
     showsCompactRows: Bool = false,
     storeLockState: StoreLockState = .unlocked,
-    onSelectFirstItem: @escaping (ClipboardItem) -> Void
+    onSelectDefaultItem: @escaping () -> Void
   ) {
     let previousItems = self.items
     let previousRows = tableRows
@@ -359,7 +359,7 @@ final class History: NSView {
     syncSelection(
       selectedItemID: selectedItemID,
       selectedItemIDs: selectedItemIDs,
-      onSelectFirstItem: onSelectFirstItem
+      onSelectDefaultItem: onSelectDefaultItem
     )
     // The rows above the selection change their height, which moves it.
     if changesRowStyle {
@@ -542,7 +542,7 @@ final class History: NSView {
     }
   }
 
-  func syncSelection(selectedItemID: UUID?, selectedItemIDs: Set<UUID>, onSelectFirstItem: (ClipboardItem) -> Void) {
+  func syncSelection(selectedItemID: UUID?, selectedItemIDs: Set<UUID>, onSelectDefaultItem: () -> Void) {
     guard !isSyncingSelection else {
       return
     }
@@ -579,8 +579,8 @@ final class History: NSView {
         selectionAnchorRow = focusedRow
         selectionLeadRow = focusedRow
       }
-    } else if let firstItem = items.first {
-      onSelectFirstItem(firstItem)
+    } else if !items.isEmpty {
+      onSelectDefaultItem()
     } else {
       isKeyboardMultipleSelectionMode = false
       isSyncingSelection = true

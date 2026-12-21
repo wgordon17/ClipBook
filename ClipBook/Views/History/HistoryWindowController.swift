@@ -110,7 +110,7 @@ final class HistoryContentViewController: NSViewController {
   private let copyTextFromQRCodeSystemImageName = "qrcode.viewfinder"
   private var isNewTagSheetPresented = false
 
-  private let listPaneView = History()
+  let listPaneView = History()
   private let previewPane = HistoryPreviewPane()
   private lazy var splitView = HistoryPreviewSplitView(listView: listPaneView, previewPane: previewPane)
   // Shows the selected item in the preview pane. It is the controller of the
@@ -284,13 +284,13 @@ final class HistoryContentViewController: NSViewController {
     )
   }
 
-  func selectFirstHistoryItem() {
-    selectFirstHistoryItem(syncsList: true)
+  func selectDefaultHistoryItem() {
+    selectDefaultHistoryItem(syncsList: true)
   }
 
-  /// Selects the item the history opens with: the first item, or the item that
-  /// was selected when the history was closed if the selection is remembered
-  /// and that item is still listed.
+  /// Selects the item the history opens with: the default item, or the item
+  /// that was selected when the history was closed if the selection is
+  /// remembered and that item is still listed.
   func selectHistoryItemOnOpen() {
     flushPendingSearch()
     if isViewLoaded {
@@ -301,10 +301,13 @@ final class HistoryContentViewController: NSViewController {
     guard model.forkPreferences.historySelectionPreference == .lastSelected,
           let selectedItemID = model.selectedItemID,
           model.filteredItems.contains(where: { $0.id == selectedItemID }) else {
-      selectFirstHistoryItem()
+      selectDefaultHistoryItem()
       return
     }
 
+    if isViewLoaded {
+      selectionModelUpdatesOriginatingFromList += 1
+    }
     model.selectedItemIDs = [selectedItemID]
     model.selectedItemIDsInSelectionOrder = [selectedItemID]
 
@@ -312,26 +315,33 @@ final class HistoryContentViewController: NSViewController {
       return
     }
 
-    syncSelectionFromModel()
-    updateToolbarState()
+    if needsListReload {
+      reloadList()
+    } else {
+      syncSelectionFromModel()
+      updateToolbarState()
+      setNeedsPreviewPaneUpdate()
+    }
     listPaneView.scrollSelectionIntoView()
   }
 
-  private func selectFirstHistoryItem(syncsList: Bool) {
+  private func selectDefaultHistoryItem(syncsList: Bool) {
     if isViewLoaded {
       selectionModelUpdatesOriginatingFromList += 2
     }
-    model.selectedItemID = model.filteredItems.first?.id
-    model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
-    model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
+    assignDefaultSelection()
 
     guard syncsList, isViewLoaded else {
       return
     }
 
-    syncSelectionFromModel()
-    updateToolbarState()
-    setNeedsPreviewPaneUpdate()
+    if needsListReload {
+      reloadList()
+    } else {
+      syncSelectionFromModel()
+      updateToolbarState()
+      setNeedsPreviewPaneUpdate()
+    }
   }
 
   /// The list insets its content by the safe area, which AppKit changes without
@@ -525,6 +535,26 @@ final class HistoryContentViewController: NSViewController {
       }
       .store(in: &cancellables)
 
+    // Changing the default selection in the Settings applies at once while the
+    // history is showing. While it is hidden the remembered selection stays
+    // until the history opens. $forkPreferences publishes before the new value
+    // is stored, so the live value is read once the change is delivered.
+    model.$forkPreferences
+      .map(\.historySelectionPreference)
+      .removeDuplicates()
+      .dropFirst()
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self,
+              self.model.forkPreferences.historySelectionPreference != .lastSelected,
+              self.isViewLoaded,
+              self.view.window?.isVisible == true else {
+          return
+        }
+        self.selectDefaultHistoryItem()
+      }
+      .store(in: &cancellables)
+
     reloadListOnChange(of: model.$searchQuery.map(HistorySearchTerms.init(query:)).removeDuplicates())
     reloadListOnChange(of: model.$historySortOption)
     reloadListOnChange(of: model.$isHistorySortReversed)
@@ -577,17 +607,15 @@ final class HistoryContentViewController: NSViewController {
       preferPastingAsPlainText: model.preferences.preferPastingAsPlainText,
       // The items of a tag follow the order the user gives them, which the
       // pinned favorites and the dates of the items would only break up.
-      groupPinnedFavorites: model.preferences.pinFavoritesToTop && !model.isShowingTrash && !isArrangedByTag,
+      groupPinnedFavorites: model.pinsFavoritesInCurrentView,
       sectionDate: isArrangedByTag ? nil : historySectionDate(for: model.historySortOption),
       arrangesEveryItem: isArrangedByTag,
       isShowingTrash: model.isShowingTrash,
       showsTiles: showsImageTiles,
       showsCompactRows: model.preferences.compactHistory,
       storeLockState: model.storeLockState
-    ) { [weak self] firstItem in
-      self?.model.selectedItemID = firstItem.id
-      self?.model.selectedItemIDs = [firstItem.id]
-      self?.model.selectedItemIDsInSelectionOrder = [firstItem.id]
+    ) { [weak self] in
+      self?.applyDefaultHistorySelectionFromEmptySync()
     }
     updateToolbarFilterState()
     updateToolbarState()
@@ -655,11 +683,28 @@ final class HistoryContentViewController: NSViewController {
   }
 
   private func syncSelectionFromModel() {
-    listPaneView.syncSelection(selectedItemID: model.selectedItemID, selectedItemIDs: model.selectedItemIDs) { [weak self] firstItem in
-      self?.model.selectedItemID = firstItem.id
-      self?.model.selectedItemIDs = [firstItem.id]
-      self?.model.selectedItemIDsInSelectionOrder = [firstItem.id]
+    // The list rows are stale until the pending reload runs, and the selection
+    // must not be evaluated against them.
+    guard !needsListReload else {
+      return
     }
+
+    listPaneView.syncSelection(selectedItemID: model.selectedItemID, selectedItemIDs: model.selectedItemIDs) { [weak self] in
+      self?.applyDefaultHistorySelectionFromEmptySync()
+    }
+  }
+
+  /// Selects the default item when the list has none of the selected rows.
+  /// The change is not marked as originating from the list, so the model
+  /// observers sync the list on the next run loop turn.
+  private func applyDefaultHistorySelectionFromEmptySync() {
+    assignDefaultSelection()
+  }
+
+  private func assignDefaultSelection() {
+    model.selectedItemID = model.defaultSelectedItem?.id
+    model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
+    model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
   }
 
   private func handleSelectionModelDidChange() {
@@ -1129,7 +1174,7 @@ final class HistoryContentViewController: NSViewController {
     }
     guard model.searchQuery != query else {
       if shouldResetSelection {
-        selectFirstHistoryItem(syncsList: !reloadsListSeparately)
+        selectDefaultHistoryItem(syncsList: !reloadsListSeparately)
       }
       if !reloadsListSeparately {
         updateToolbarState()
@@ -1141,7 +1186,7 @@ final class HistoryContentViewController: NSViewController {
     let syncsImmediately = !changesTerms && !reloadsListSeparately
     model.searchQuery = query
     if shouldResetSelection {
-      selectFirstHistoryItem(syncsList: syncsImmediately)
+      selectDefaultHistoryItem(syncsList: syncsImmediately)
     }
     if syncsImmediately {
       updateToolbarState()
@@ -1225,7 +1270,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterContentTypes = contentTypes
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func setHistoryFilterTagID(_ tagID: Tag.ID, isSelected: Bool) {
@@ -1240,7 +1285,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterTagIDs = tagIDs
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func setHistoryFilterSourceApplicationID(_ sourceApplicationID: HistorySourceApplication.ID, isSelected: Bool) {
@@ -1255,7 +1300,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterSourceApplicationIDs = sourceApplicationIDs
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func clearHistoryFilterGroup(_ group: SearchTokenGroup) {
@@ -1277,7 +1322,7 @@ final class HistoryContentViewController: NSViewController {
       }
       model.selectedHistoryFilterSourceApplicationIDs = []
     }
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func clearHistoryFilters() {
@@ -1286,7 +1331,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.clearHistoryFilters()
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   /// `true` when the item can be shown among its neighbors, which only makes

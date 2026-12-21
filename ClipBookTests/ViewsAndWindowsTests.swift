@@ -1510,6 +1510,585 @@ extension SharedProcessStateTests {
             #expect(historyWindow.window.allowsToolTipsWhenApplicationIsInactive)
         }
 
+        // MARK: - Default history selection
+
+        /// A history window over Fav1 "apple pie", Fav2 "cherry tart", NonFav1 "banana" and
+        /// NonFav2 "apple crisp", newest first, with a given history selection preference.
+        /// Fav1, Fav2 and NonFav2 come from "Alpha App", NonFav1 from "Beta App". Fav2, Fav1 and
+        /// NonFav1 carry tag one in that manual order, and NonFav2 carries tag two.
+        @MainActor
+        private final class SelectionWindow {
+            let harness: TestCoordinatorHarness
+            let historyWindow: HistoryWindow
+            let fav1: ClipboardItem
+            let fav2: ClipboardItem
+            let nonFav1: ClipboardItem
+            let nonFav2: ClipboardItem
+            let tagOneID: ClipBook.Tag.ID
+            let tagTwoID: ClipBook.Tag.ID
+
+            static let alphaAppID = HistorySourceApplication.id(forName: "Alpha App")
+            static let betaAppID = HistorySourceApplication.id(forName: "Beta App")
+
+            init(selection: HistorySelectionPreference) throws {
+                TestSupport.ensureAppKitInitialized()
+                let harness = try TestSupport.makeTestCoordinator()
+                harness.model.preferences.hideOnFocusLoss = false
+                harness.model.preferences.showPreviewForLinks = false
+                harness.model.forkPreferences.historySelection = selection.rawValue
+
+                let tagOne = try harness.historyStore.createTag(name: "One", color: "#FF0000")
+                let tagTwo = try harness.historyStore.createTag(name: "Two", color: "#00FF00")
+                let base = Date(timeIntervalSince1970: 1_700_000_000)
+                var fav1 = ClipboardItem.fixture(
+                    text: "apple pie",
+                    sourceAppName: "Alpha App",
+                    copiedAt: base.addingTimeInterval(400),
+                    isFavorite: true,
+                    tags: [tagOne.id]
+                )
+                fav1.tagOrders = [tagOne.id: 1]
+                var fav2 = ClipboardItem.fixture(
+                    text: "cherry tart",
+                    sourceAppName: "Alpha App",
+                    copiedAt: base.addingTimeInterval(300),
+                    isFavorite: true,
+                    tags: [tagOne.id]
+                )
+                fav2.tagOrders = [tagOne.id: 0]
+                var nonFav1 = ClipboardItem.fixture(
+                    text: "banana",
+                    sourceAppName: "Beta App",
+                    copiedAt: base.addingTimeInterval(200),
+                    tags: [tagOne.id]
+                )
+                nonFav1.tagOrders = [tagOne.id: 2]
+                let nonFav2 = ClipboardItem.fixture(
+                    text: "apple crisp",
+                    sourceAppName: "Alpha App",
+                    copiedAt: base.addingTimeInterval(100),
+                    tags: [tagTwo.id]
+                )
+                try harness.seedHistory([fav1, fav2, nonFav1, nonFav2])
+
+                let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+                historyWindow.window.alphaValue = 0
+
+                self.harness = harness
+                self.historyWindow = historyWindow
+                self.fav1 = fav1
+                self.fav2 = fav2
+                self.nonFav1 = nonFav1
+                self.nonFav2 = nonFav2
+                self.tagOneID = tagOne.id
+                self.tagTwoID = tagTwo.id
+            }
+
+            var model: AppModel { harness.model }
+            var controller: HistoryContentViewController { historyWindow.contentViewController }
+            var toolbar: HistoryToolbar { historyWindow.historyToolbar }
+            var list: History { controller.listPaneView }
+            var selectedRows: IndexSet { list.rowsView.selectedRowIndexes }
+
+            /// What the history opens with for the preference it was made with.
+            func openingItem(for selection: HistorySelectionPreference) -> ClipboardItem {
+                selection == .latestNonFavorite ? nonFav1 : fav1
+            }
+
+            func row(of item: ClipboardItem) -> Int? {
+                list.tableRows.indices.first { list.tableRows.itemID(at: $0) == item.id }
+            }
+
+            func select(_ item: ClipboardItem) {
+                model.selectedItemID = item.id
+                model.selectedItemIDs = [item.id]
+                model.selectedItemIDsInSelectionOrder = [item.id]
+            }
+
+            func cleanup() {
+                TestSupport.tearDownHistoryWindow(historyWindow)
+                harness.cleanup()
+            }
+        }
+
+        private static func settle() async {
+            await TestSupport.drainMainQueue(turns: 10)
+        }
+
+        /// The model and the list agree that `item`, and only it, is selected.
+        @MainActor
+        private static func expectSelected(_ item: ClipboardItem, in window: SelectionWindow, _ context: String = "") {
+            let row = window.row(of: item)
+            #expect(window.model.selectedItemID == item.id, "\(context)")
+            #expect(window.model.selectedItemIDs == [item.id], "\(context)")
+            #expect(window.model.selectedItemIDsInSelectionOrder == [item.id], "\(context)")
+            #expect(row != nil, "\(context)")
+            #expect(window.selectedRows == (row.map { IndexSet(integer: $0) } ?? IndexSet()), "\(context)")
+        }
+
+        @Test
+        @MainActor
+        func showOpensOnTheDefaultItemOfEachSelectionOptionAndRestoresTheLastSelectedOne() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                let opening = window.openingItem(for: selection)
+                let context = "selection=\(selection.rawValue)"
+
+                // The selection is in place in the same turn, before anything is drained.
+                window.historyWindow.show()
+                Self.expectSelected(opening, in: window, "\(context) first show")
+                await Self.settle()
+                Self.expectSelected(opening, in: window, "\(context) first show settled")
+
+                window.select(window.nonFav2)
+                await Self.settle()
+                Self.expectSelected(window.nonFav2, in: window, "\(context) manual")
+
+                // Showing the visible window leaves the manual selection alone.
+                window.historyWindow.show()
+                Self.expectSelected(window.nonFav2, in: window, "\(context) show while visible")
+
+                window.historyWindow.hide()
+                window.historyWindow.show()
+                let reopened = selection == .lastSelected ? window.nonFav2 : opening
+                Self.expectSelected(reopened, in: window, "\(context) reopened")
+                await Self.settle()
+                Self.expectSelected(reopened, in: window, "\(context) reopened settled")
+            }
+        }
+
+        @Test
+        @MainActor
+        func loadHistoryAndReUnlockSelectTheDefaultItemOfEachSelectionOption() throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                let opening = window.openingItem(for: selection)
+                let context = "selection=\(selection.rawValue)"
+
+                window.model.selectedItemID = nil
+                window.model.selectedItemIDs = []
+                window.model.selectedItemIDsInSelectionOrder = []
+                #expect(window.harness.coordinator.loadHistory(), "\(context)")
+                #expect(window.model.selectedItemID == opening.id, "\(context)")
+                #expect(window.model.selectedItemIDs == [opening.id], "\(context)")
+                #expect(window.model.selectedItemIDsInSelectionOrder == [opening.id], "\(context)")
+
+                // Unlocking the store loads the history again.
+                window.select(window.nonFav2)
+                #expect(window.harness.coordinator.retryUnlockHistoryStore(), "\(context)")
+                #expect(window.model.selectedItemID == opening.id, "\(context) unlock")
+                #expect(window.model.selectedItemIDs == [opening.id], "\(context) unlock")
+            }
+        }
+
+        @Test
+        @MainActor
+        func lastSelectedOpenFallsBackWhenTheRememberedItemIsGoneOrUnlisted() async throws {
+            let window = try SelectionWindow(selection: .lastSelected)
+            defer { window.cleanup() }
+            window.historyWindow.show()
+            await Self.settle()
+
+            // The neighbor that took over the selection when the item was removed is restored.
+            window.select(window.nonFav2)
+            await Self.settle()
+            window.historyWindow.hide()
+            window.model.remove([window.nonFav2.id])
+            #expect(window.model.selectedItemID == window.nonFav1.id)
+            await Self.settle()
+            window.historyWindow.show()
+            Self.expectSelected(window.nonFav1, in: window, "removed item")
+            await Self.settle()
+
+            // Without a selection, or with one that is not listed, the first item opens.
+            window.historyWindow.hide()
+            window.model.selectedItemID = nil
+            window.model.selectedItemIDs = []
+            window.model.selectedItemIDsInSelectionOrder = []
+            await Self.settle()
+            window.historyWindow.show()
+            Self.expectSelected(window.fav1, in: window, "nil selection")
+            await Self.settle()
+
+            window.historyWindow.hide()
+            window.model.selectedItemID = UUID()
+            window.model.selectedItemIDs = []
+            window.model.selectedItemIDsInSelectionOrder = []
+            await Self.settle()
+            window.historyWindow.show()
+            Self.expectSelected(window.fav1, in: window, "unlisted selection")
+            await Self.settle()
+
+            // A selection the filter hides is not listed either.
+            window.select(window.nonFav1)
+            await Self.settle()
+            window.historyWindow.hide()
+            window.model.selectedHistoryFilterContentTypes = [.favorites]
+            await Self.settle()
+            window.historyWindow.show()
+            Self.expectSelected(window.fav1, in: window, "filtered out selection")
+        }
+
+        @Test
+        @MainActor
+        func activeSearchFallsBackToTheDefaultMatchOfEachSelectionOption() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                window.select(window.nonFav1)
+                await Self.settle()
+
+                // "banana" no longer matches, so the list picks the default of the two matches.
+                window.model.searchQuery = "apple"
+                await Self.settle()
+
+                #expect(window.model.filteredItems.map(\.id) == [window.fav1.id, window.nonFav2.id])
+                let expected = selection == .latestNonFavorite ? window.nonFav2 : window.fav1
+                Self.expectSelected(expected, in: window, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func typingASearchSelectsTheDefaultMatchOfEachSelectionOption() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                let expected = selection == .latestNonFavorite ? window.nonFav2 : window.fav1
+                // Start from an item that is not the expected match.
+                window.select(selection == .latestNonFavorite ? window.fav1 : window.nonFav2)
+                await Self.settle()
+
+                window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "apple")
+                let applied = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                    window.model.searchQuery == "apple"
+                        && window.model.searchResult?.terms == HistorySearchTerms(query: "apple")
+                }
+                #expect(applied, "selection=\(selection.rawValue)")
+                await Self.settle()
+
+                Self.expectSelected(expected, in: window, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func clearingASearchByHandSelectsTheDefaultItemOfEachSelectionOption() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                let opening = window.openingItem(for: selection)
+                let context = "selection=\(selection.rawValue)"
+
+                // From a search that is applied.
+                window.model.searchQuery = "apple"
+                await Self.settle()
+                window.select(window.nonFav2)
+                await Self.settle()
+                window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "")
+                let cleared = await TestSupport.waitUntil(timeout: .seconds(5)) { window.model.searchQuery.isEmpty }
+                #expect(cleared, "\(context) committed")
+                await Self.settle()
+                Self.expectSelected(opening, in: window, "\(context) committed")
+
+                // From a search that is still waiting for its debounce.
+                window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "apple")
+                #expect(window.model.searchQuery.isEmpty, "\(context) pending")
+                window.select(window.fav2)
+                await Self.settle()
+                window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "")
+                await Self.settle()
+                #expect(window.model.searchQuery.isEmpty, "\(context) pending")
+                Self.expectSelected(opening, in: window, "\(context) pending")
+            }
+        }
+
+        @Test
+        @MainActor
+        func hiddenIntervalSearchClearResetsTheSelectionExceptWhenItIsRemembered() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                window.model.searchQuery = "apple"
+                await Self.settle()
+                window.select(window.nonFav2)
+                await Self.settle()
+                window.historyWindow.hide()
+
+                window.controller.clearSearchAfterHiddenInterval()
+                await Self.settle()
+
+                #expect(window.model.searchQuery.isEmpty, "selection=\(selection.rawValue)")
+                let expected = selection == .lastSelected ? window.nonFav2 : window.openingItem(for: selection)
+                Self.expectSelected(expected, in: window, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func filterChipsSelectTheDefaultItemOfTheFilteredList() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                let opening = window.openingItem(for: selection)
+                let context = "selection=\(selection.rawValue)"
+                let alphaFirst = selection == .latestNonFavorite ? window.nonFav2 : window.fav1
+
+                // Content type chip.
+                window.select(window.nonFav2)
+                await Self.settle()
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: true)
+                await Self.settle()
+                Self.expectSelected(window.fav1, in: window, "\(context) favorites on")
+                window.select(window.fav2)
+                await Self.settle()
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: false)
+                await Self.settle()
+                Self.expectSelected(opening, in: window, "\(context) favorites off")
+
+                // Source application chip.
+                window.select(window.nonFav1)
+                await Self.settle()
+                window.controller.historyToolbar(
+                    window.toolbar,
+                    didSetFilterSourceApplicationID: SelectionWindow.alphaAppID,
+                    isSelected: true
+                )
+                await Self.settle()
+                Self.expectSelected(alphaFirst, in: window, "\(context) Alpha App on")
+                window.controller.historyToolbar(
+                    window.toolbar,
+                    didSetFilterSourceApplicationID: SelectionWindow.alphaAppID,
+                    isSelected: false
+                )
+                await Self.settle()
+                Self.expectSelected(opening, in: window, "\(context) Alpha App off")
+
+                // A group clear and a clear of every filter.
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: true)
+                await Self.settle()
+                window.controller.historyToolbar(window.toolbar, didRequestClearFilterGroup: .contentType)
+                await Self.settle()
+                #expect(window.model.selectedHistoryFilterContentTypes.isEmpty, "\(context)")
+                Self.expectSelected(opening, in: window, "\(context) group cleared")
+
+                window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: true)
+                window.controller.historyToolbar(
+                    window.toolbar,
+                    didSetFilterSourceApplicationID: SelectionWindow.alphaAppID,
+                    isSelected: true
+                )
+                await Self.settle()
+                Self.expectSelected(window.fav1, in: window, "\(context) both on")
+                window.controller.historyToolbarDidRequestClearFilters(window.toolbar)
+                await Self.settle()
+                #expect(!window.model.isHistoryFilterActive, "\(context)")
+                Self.expectSelected(opening, in: window, "\(context) all cleared")
+            }
+        }
+
+        @Test
+        @MainActor
+        func singleTagChipFollowsItsManualOrderWhileTwoTagsPinFavoritesAgain() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                let context = "selection=\(selection.rawValue)"
+                window.select(window.nonFav2)
+                await Self.settle()
+
+                window.controller.historyToolbar(window.toolbar, didSetFilterTagID: window.tagOneID, isSelected: true)
+                await Self.settle()
+                #expect(window.model.orderingTagID == window.tagOneID, "\(context)")
+                #expect(!window.model.pinsFavoritesInCurrentView, "\(context)")
+                // No pinned section: the first row is the first item in the tag's manual order.
+                let firstRowItemID = window.list.tableRows.first.flatMap { row -> UUID? in
+                    if case .item(let item, itemIndex: 0) = row {
+                        return item.id
+                    }
+                    return nil
+                }
+                #expect(firstRowItemID == window.fav2.id, "\(context)")
+                Self.expectSelected(window.fav2, in: window, "\(context) one tag")
+                #expect(window.selectedRows == IndexSet(integer: 0), "\(context)")
+
+                window.controller.historyToolbar(window.toolbar, didSetFilterTagID: window.tagTwoID, isSelected: true)
+                await Self.settle()
+                #expect(window.model.orderingTagID == nil, "\(context)")
+                #expect(window.model.pinsFavoritesInCurrentView, "\(context)")
+                #expect(window.model.filteredItems.map(\.id) == [window.fav1.id, window.fav2.id, window.nonFav1.id, window.nonFav2.id], "\(context)")
+                Self.expectSelected(window.openingItem(for: selection), in: window, "\(context) two tags")
+            }
+        }
+
+        @Test
+        @MainActor
+        func changingTheSelectionPreferenceInSettingsAppliesWhileTheHistoryIsOpen() async throws {
+            let window = try SelectionWindow(selection: .firstItem)
+            defer { window.cleanup() }
+            window.historyWindow.show()
+            await Self.settle()
+            Self.expectSelected(window.fav1, in: window, "first item")
+
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+            await Self.settle()
+            Self.expectSelected(window.nonFav1, in: window, "latest non-favorite")
+
+            // Switching to the remembered selection keeps the current one.
+            window.select(window.nonFav2)
+            await Self.settle()
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            await Self.settle()
+            Self.expectSelected(window.nonFav2, in: window, "last selected")
+
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.firstItem.rawValue
+            await Self.settle()
+            Self.expectSelected(window.fav1, in: window, "back to first item")
+        }
+
+        @Test
+        @MainActor
+        func changingTheSelectionPreferenceWhileHiddenKeepsTheRememberedItem() async throws {
+            let window = try SelectionWindow(selection: .lastSelected)
+            defer { window.cleanup() }
+            window.historyWindow.show()
+            window.select(window.nonFav2)
+            await Self.settle()
+            window.historyWindow.hide()
+            await Self.settle()
+
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+            await Self.settle()
+            #expect(window.model.selectedItemID == window.nonFav2.id)
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            await Self.settle()
+            #expect(window.model.selectedItemID == window.nonFav2.id)
+
+            // Upstream's own toggle, which drops the remembered selection, and restoring it.
+            window.model.preferences.updateHistoryAfterAction = true
+            await Self.settle()
+            #expect(window.model.forkPreferences.historySelectionPreference == .firstItem)
+            #expect(window.model.selectedItemID == window.nonFav2.id)
+            window.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            await Self.settle()
+            #expect(window.model.selectedItemID == window.nonFav2.id)
+
+            window.historyWindow.show()
+            Self.expectSelected(window.nonFav2, in: window, "reopened")
+            await Self.settle()
+            Self.expectSelected(window.nonFav2, in: window, "reopened settled")
+        }
+
+        @Test
+        @MainActor
+        func quickPasteNumbersFollowListPositionWhateverTheSelectionOption() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                await Self.settle()
+                let context = "selection=\(selection.rawValue)"
+
+                let itemIndexes = window.list.tableRows.compactMap { row -> (UUID, Int)? in
+                    if case .item(let item, let itemIndex) = row {
+                        return (item.id, itemIndex)
+                    }
+                    return nil
+                }
+                #expect(itemIndexes.map(\.0) == [window.fav1.id, window.fav2.id, window.nonFav1.id, window.nonFav2.id], "\(context)")
+                #expect(itemIndexes.map(\.1) == [0, 1, 2, 3], "\(context)")
+                #expect(window.list.quickPasteIndex(forItemIndex: 0) == 1, "\(context)")
+                #expect(window.list.quickPasteIndex(forItemIndex: 2) == 3, "\(context)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func settingTheDefaultSelectionDoesNotSwallowLaterModelSelectionChanges() async throws {
+            let window = try SelectionWindow(selection: .latestNonFavorite)
+            defer { window.cleanup() }
+            window.historyWindow.show()
+            await Self.settle()
+
+            // The default selection replaces another one, and then repeats itself.
+            window.select(window.nonFav2)
+            await Self.settle()
+            window.controller.selectDefaultHistoryItem()
+            await Self.settle()
+            Self.expectSelected(window.nonFav1, in: window, "default after manual")
+            window.controller.selectDefaultHistoryItem()
+            await Self.settle()
+            Self.expectSelected(window.nonFav1, in: window, "default repeated")
+
+            window.select(window.fav2)
+            await Self.settle()
+            Self.expectSelected(window.fav2, in: window, "model change after default")
+
+            // A reset caused by a filter chip.
+            window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: true)
+            await Self.settle()
+            window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: false)
+            await Self.settle()
+            window.select(window.nonFav2)
+            await Self.settle()
+            Self.expectSelected(window.nonFav2, in: window, "model change after chip")
+        }
+
+        @Test
+        @MainActor
+        func openingOnTheRememberedSelectionDoesNotSwallowLaterModelSelectionChanges() async throws {
+            let window = try SelectionWindow(selection: .lastSelected)
+            defer { window.cleanup() }
+            window.historyWindow.show()
+            window.select(window.nonFav2)
+            await Self.settle()
+
+            for round in 1...2 {
+                window.historyWindow.hide()
+                window.historyWindow.show()
+                Self.expectSelected(window.nonFav2, in: window, "round \(round) reopened")
+                await Self.settle()
+
+                window.select(round == 1 ? window.fav2 : window.nonFav1)
+                await Self.settle()
+                Self.expectSelected(round == 1 ? window.fav2 : window.nonFav1, in: window, "round \(round) model change")
+                window.select(window.nonFav2)
+                await Self.settle()
+            }
+        }
+
+        @Test
+        @MainActor
+        func aCapturedItemSelectedWhileOpenIsNotReplacedByTheDefaultSelection() async throws {
+            for selection in HistorySelectionPreference.allCases {
+                let window = try SelectionWindow(selection: selection)
+                defer { window.cleanup() }
+                window.historyWindow.show()
+                window.select(window.nonFav2)
+                await Self.settle()
+
+                let captured = ClipboardItem.fixture(
+                    text: "freshly captured",
+                    copiedAt: Date(timeIntervalSince1970: 1_700_000_900)
+                )
+                window.model.insert(captured)
+                await Self.settle()
+
+                #expect(window.model.selectedItemID == captured.id, "selection=\(selection.rawValue)")
+                #expect(window.model.selectedItemIDs == [captured.id], "selection=\(selection.rawValue)")
+                #expect(window.row(of: captured) != nil, "selection=\(selection.rawValue)")
+                Self.expectSelected(captured, in: window, "selection=\(selection.rawValue)")
+            }
+        }
+
         @MainActor
         private static func collectLabels(in root: NSView) -> [HistoryFixedTextColorLabel] {
             var results: [HistoryFixedTextColorLabel] = []
@@ -2617,7 +3196,7 @@ extension SharedProcessStateTests {
                     groupPinnedFavorites: false,
                     sectionDate: nil,
                     storeLockState: .locked(.notFound),
-                    onSelectFirstItem: { _ in }
+                    onSelectDefaultItem: {}
                 )
                 #expect(findVisibleNSButton(titled: unlockTitle, in: standaloneHistory) != nil)
                 #expect(!visibleTextFieldStrings(in: standaloneHistory).contains(emptyListTitle))
@@ -2636,7 +3215,7 @@ extension SharedProcessStateTests {
                     groupPinnedFavorites: false,
                     sectionDate: nil,
                     storeLockState: .unlocked,
-                    onSelectFirstItem: { _ in }
+                    onSelectDefaultItem: {}
                 )
                 #expect(findVisibleNSButton(titled: unlockTitle, in: standaloneHistory) == nil)
                 #expect(visibleTextFieldStrings(in: standaloneHistory).contains(emptyListTitle))
@@ -3157,7 +3736,7 @@ extension SharedProcessStateTests {
                 sectionDate: nil,
                 showsTiles: false,
                 showsCompactRows: false,
-                onSelectFirstItem: { _ in }
+                onSelectDefaultItem: {}
             )
 
             // Row 1 is richHeader: plain-text drag (no Option key) requests .body, skipping html/rtf!

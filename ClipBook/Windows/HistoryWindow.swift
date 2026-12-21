@@ -139,8 +139,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
   private let model: AppModel
   private let coordinator: AppCoordinator
   private(set) var window: HistoryContentWindow
-  private let contentViewController: HistoryContentViewController
-  private let historyToolbar = HistoryToolbar()
+  let contentViewController: HistoryContentViewController
+  let historyToolbar = HistoryToolbar()
   private var didRestoreWindowFrame = false
   private var shouldIgnoreNextResignKey = false
   private var clearSearchAfterHideWorkItem: DispatchWorkItem?
