@@ -387,6 +387,21 @@ enum TestSupport {
         return true
     }
 
+    /// Runs the main queue until `condition` holds, a turn at a time, so that a state that only
+    /// lasts until the next timer is not missed the way a poll with a sleep would. Returns whether
+    /// it held within `timeout`.
+    @MainActor
+    static func waitUntilDrainingMainQueue(timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                return false
+            }
+            await drainMainQueue(turns: 1)
+        }
+        return true
+    }
+
     /// Lets the main queue run `turns` times in a row, without sleeping, so Combine pipelines
     /// delivered on the main run loop and `DispatchQueue.main.async` blocks queued by them settle.
     @MainActor
@@ -777,6 +792,41 @@ enum TestSupport {
     @MainActor
     static func tearDownHistoryWindow(_ historyWindow: HistoryWindow, keepingAlive extraTargets: [AnyObject] = []) {
         tearDownWindow(historyWindow.window, keepingAlive: [historyWindow] + extraTargets)
+    }
+
+    /// A coordinator for a history window that stays open on focus loss, with the given history
+    /// selection preference.
+    @MainActor
+    static func makeHistoryWindowTestCoordinator(selection: HistorySelectionPreference) throws -> TestCoordinatorHarness {
+        ensureAppKitInitialized()
+        let harness = try makeTestCoordinator()
+        harness.model.preferences.hideOnFocusLoss = false
+        harness.model.preferences.showPreviewForLinks = false
+        harness.model.forkPreferences.historySelection = selection.rawValue
+        return harness
+    }
+
+    /// A history window over the coordinator's model that is made invisible, which a test shows
+    /// and hides without it appearing on screen.
+    @MainActor
+    static func makeInvisibleHistoryWindow(for harness: TestCoordinatorHarness) -> HistoryWindow {
+        let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+        historyWindow.window.alphaValue = 0
+        return historyWindow
+    }
+
+    /// Makes `item` the only selected item of the model, the way a click on its row does.
+    @MainActor
+    static func select(_ item: ClipboardItem, in model: AppModel) {
+        model.selectedItemID = item.id
+        model.selectedItemIDs = [item.id]
+        model.selectedItemIDsInSelectionOrder = [item.id]
+    }
+
+    /// Lets the main queue turn often enough for a history window to catch up with its model.
+    @MainActor
+    static func settleHistoryWindow() async {
+        await drainMainQueue(turns: 10)
     }
 }
 

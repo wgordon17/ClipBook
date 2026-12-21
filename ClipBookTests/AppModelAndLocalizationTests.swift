@@ -695,6 +695,54 @@ enum AppModelAndLocalizationTests {
             }
         }
 
+        /// The first item that is not a favorite is the one right below the pinned favorites in the
+        /// order the list shows, whichever way it is sorted, which is not the newest copy.
+        @Test
+        @MainActor
+        func latestNonFavoriteIsTheFirstOneInTheDisplayOrderOfEverySort() throws {
+            func item(_ text: String, copiedAt: TimeInterval, byteSize: Int, copyCount: Int, isFavorite: Bool = false) -> ClipboardItem {
+                ClipboardItem.fixture(
+                    text: text,
+                    copiedAt: Self.baseDate.addingTimeInterval(copiedAt),
+                    byteSize: byteSize,
+                    isFavorite: isFavorite,
+                    copyCount: copyCount
+                )
+            }
+            // The favorites are the biggest and the most copied items, and the newest copy is A.
+            let all = [
+                item("FavSmall", copiedAt: 900, byteSize: 900, copyCount: 90, isFavorite: true),
+                item("FavBig", copiedAt: 800, byteSize: 1_000, copyCount: 100, isFavorite: true),
+                item("A", copiedAt: 300, byteSize: 50, copyCount: 2),
+                item("B", copiedAt: 200, byteSize: 500, copyCount: 10),
+                item("C", copiedAt: 100, byteSize: 150, copyCount: 5)
+            ]
+            let cases: [(option: HistorySortOption, reversed: Bool, order: [String])] = [
+                (.lastCopyTime, false, ["A", "B", "C"]),
+                (.size, false, ["B", "C", "A"]),
+                (.size, true, ["A", "C", "B"]),
+                (.numberOfCopies, false, ["B", "C", "A"]),
+                (.numberOfCopies, true, ["A", "C", "B"])
+            ]
+
+            for testCase in cases {
+                let context = "sort=\(testCase.option.rawValue) reversed=\(testCase.reversed)"
+                let model = Self.makeModel(all, selection: .latestNonFavorite)
+                model.historySortOption = testCase.option
+                model.isHistorySortReversed = testCase.reversed
+
+                let listed = model.filteredItems
+                try #require(listed.count == all.count, "\(context)")
+                #expect(listed.prefix(2).allSatisfy { $0.isFavorite }, "\(context): the favorites stay pinned")
+                #expect(listed.dropFirst(2).compactMap(\.text) == testCase.order, "\(context)")
+                #expect(model.defaultSelectedItem?.text == testCase.order[0], "\(context)")
+                #expect(model.selectedItem?.text == testCase.order[0], "\(context)")
+
+                model.forkPreferences.historySelection = HistorySelectionPreference.firstItem.rawValue
+                #expect(model.defaultSelectedItem?.id == listed.first?.id, "\(context): the first item is still a favorite")
+            }
+        }
+
         @Test
         @MainActor
         func removingTheSelectedFavoriteSelectsItsNeighbor() {

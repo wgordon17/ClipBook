@@ -1531,11 +1531,7 @@ extension SharedProcessStateTests {
             static let betaAppID = HistorySourceApplication.id(forName: "Beta App")
 
             init(selection: HistorySelectionPreference) throws {
-                TestSupport.ensureAppKitInitialized()
-                let harness = try TestSupport.makeTestCoordinator()
-                harness.model.preferences.hideOnFocusLoss = false
-                harness.model.preferences.showPreviewForLinks = false
-                harness.model.forkPreferences.historySelection = selection.rawValue
+                let harness = try TestSupport.makeHistoryWindowTestCoordinator(selection: selection)
 
                 let tagOne = try harness.historyStore.createTag(name: "One", color: "#FF0000")
                 let tagTwo = try harness.historyStore.createTag(name: "Two", color: "#00FF00")
@@ -1571,8 +1567,7 @@ extension SharedProcessStateTests {
                 )
                 try harness.seedHistory([fav1, fav2, nonFav1, nonFav2])
 
-                let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
-                historyWindow.window.alphaValue = 0
+                let historyWindow = TestSupport.makeInvisibleHistoryWindow(for: harness)
 
                 self.harness = harness
                 self.historyWindow = historyWindow
@@ -1600,9 +1595,7 @@ extension SharedProcessStateTests {
             }
 
             func select(_ item: ClipboardItem) {
-                model.selectedItemID = item.id
-                model.selectedItemIDs = [item.id]
-                model.selectedItemIDsInSelectionOrder = [item.id]
+                TestSupport.select(item, in: model)
             }
 
             func cleanup() {
@@ -1612,7 +1605,7 @@ extension SharedProcessStateTests {
         }
 
         private static func settle() async {
-            await TestSupport.drainMainQueue(turns: 10)
+            await TestSupport.settleHistoryWindow()
         }
 
         /// The model and the list agree that `item`, and only it, is selected.
@@ -2116,17 +2109,13 @@ extension SharedProcessStateTests {
                 sortOption: HistorySortOption = .lastCopyTime,
                 pinsFavorites: Bool = true
             ) throws {
-                TestSupport.ensureAppKitInitialized()
-                let harness = try TestSupport.makeTestCoordinator()
-                harness.model.preferences.hideOnFocusLoss = false
-                harness.model.preferences.showPreviewForLinks = false
+                let harness = try TestSupport.makeHistoryWindowTestCoordinator(selection: selection)
                 harness.model.preferences.historyWindowWidth = size.width
                 harness.model.preferences.historyWindowHeight = size.height
                 harness.model.preferences.showPreviewPane = showsPreviewPane
                 harness.model.preferences.showPreviewPaneDetails = showsDetails
                 harness.model.preferences.pinFavoritesToTop = pinsFavorites
                 harness.model.historySortOption = sortOption
-                harness.model.forkPreferences.historySelection = selection.rawValue
                 if kind == .image {
                     harness.model.preferences.showImagesAsTiles = true
                     harness.model.selectedHistoryFilterContentTypes = [.images]
@@ -2148,8 +2137,7 @@ extension SharedProcessStateTests {
                 let nonFavorites = makeItems("NonFav", count: nonFavoriteCount, isFavorite: false)
                 try harness.seedHistory(favorites + nonFavorites)
 
-                let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
-                historyWindow.window.alphaValue = 0
+                let historyWindow = TestSupport.makeInvisibleHistoryWindow(for: harness)
 
                 self.harness = harness
                 self.historyWindow = historyWindow
@@ -2194,9 +2182,7 @@ extension SharedProcessStateTests {
             }
 
             func rowRect(of item: ClipboardItem, sourceLocation: SourceLocation = #_sourceLocation) throws -> NSRect {
-                let row = try row(of: item, sourceLocation: sourceLocation)
-                layOut()
-                return list.rowsView.rect(ofRow: row)
+                try rowRect(ofItemID: item.id, sourceLocation: sourceLocation)
             }
 
             func rowRect(ofItemID id: UUID, sourceLocation: SourceLocation = #_sourceLocation) throws -> NSRect {
@@ -2228,13 +2214,11 @@ extension SharedProcessStateTests {
             }
 
             func select(_ item: ClipboardItem) {
-                model.selectedItemID = item.id
-                model.selectedItemIDs = [item.id]
-                model.selectedItemIDsInSelectionOrder = [item.id]
+                TestSupport.select(item, in: model)
             }
 
             func settle() async {
-                await TestSupport.drainMainQueue(turns: 10)
+                await TestSupport.settleHistoryWindow()
             }
 
             func cleanup() {
@@ -2270,6 +2254,22 @@ extension SharedProcessStateTests {
             #expect(!window.list.hasPendingDefaultScrollAfterLayout, "\(context): nothing left to scroll", sourceLocation: sourceLocation)
         }
 
+        /// Whether the header of the section that opens with `item` is in view above it, which is
+        /// what tells the user which section the revealed item belongs to.
+        @MainActor
+        private static func expectSectionHeaderInView(
+            above item: ClipboardItem,
+            in window: ViewportWindow,
+            _ context: String,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) throws {
+            let row = try window.row(of: item, sourceLocation: sourceLocation)
+            try #require(window.list.tableRows.isSectionHeader(at: row - 1), "\(context): a header opens the section", sourceLocation: sourceLocation)
+            window.layOut()
+            let headerRect = window.list.rowsView.rect(ofRow: row - 1)
+            #expect(window.isFullyVisible(headerRect), "\(context): the section header is in view", sourceLocation: sourceLocation)
+        }
+
         /// A scroll wheel event that does not move anything, as the view scrolls by it a moment
         /// after it has handled it, which would move the list in the middle of the test.
         @MainActor
@@ -2285,18 +2285,21 @@ extension SharedProcessStateTests {
             return try #require(NSEvent(cgEvent: cgEvent))
         }
 
-        /// Runs the main queue until `condition` holds, a turn at a time, so that a state that only
-        /// lasts until the next timer is not missed the way a poll with a sleep would.
+        /// The ways the user scrolls the list, each of which a scroll scheduled for a later turn
+        /// must give way to.
         @MainActor
-        private static func spinMainQueue(timeout: Duration = .seconds(5), until condition: () -> Bool) async -> Bool {
-            let deadline = ContinuousClock.now + timeout
-            while !condition() {
-                guard ContinuousClock.now < deadline else {
-                    return false
-                }
-                await TestSupport.drainMainQueue(turns: 1)
-            }
-            return true
+        private static var userScrolls: [(String, @MainActor (ViewportWindow) throws -> Void)] {
+            [
+                ("scroll wheel", { window in
+                    window.list.scrollView.scrollWheel(with: try Self.makeScrollWheelEvent())
+                }),
+                ("live scroll", { window in
+                    NotificationCenter.default.post(
+                        name: NSScrollView.willStartLiveScrollNotification,
+                        object: window.list.scrollView
+                    )
+                })
+            ]
         }
 
         @Test
@@ -2349,6 +2352,7 @@ extension SharedProcessStateTests {
             #expect(window.list.rowsView.frame.height > 3000)
             #expect(window.model.selectedItemID == target.id)
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "first show")
+            try Self.expectSectionHeaderInView(above: target, in: window, "first show")
 
             window.scroll(to: 2200)
             #expect(window.originY > 2000)
@@ -2356,6 +2360,7 @@ extension SharedProcessStateTests {
             window.historyWindow.show()
             await window.settle()
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "reopened")
+            try Self.expectSectionHeaderInView(above: target, in: window, "reopened")
         }
 
         @Test
@@ -2458,7 +2463,7 @@ extension SharedProcessStateTests {
             window.historyWindow.show()
             await TestSupport.drainMainQueue()
             // The pane is in place before the scroll, so nothing is left to scroll again.
-            #expect(window.list.additionalBottomContentInset == 32)
+            #expect(window.list.additionalBottomContentInset == HistoryPreviewSplitView.listFadeHeight)
             #expect(!window.list.hasPendingDefaultScrollAfterLayout)
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "details under the list")
             #expect(window.insets.bottom >= window.list.additionalBottomContentInset)
@@ -2480,18 +2485,21 @@ extension SharedProcessStateTests {
             await window.settle()
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "first show")
 
-            // Nothing matches, so there are no details to fade the list out for.
+            // Nothing matches, so there are no details to fade the list out for. The inset
+            // being gone shows that typing has paused and the pane has been updated.
             window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "zzzz")
             let isEmpty = await TestSupport.waitUntil(timeout: .seconds(5)) {
                 window.list.additionalBottomContentInset == 0
             }
             try #require(isEmpty)
 
-            // Clearing the search comes right after the keystroke, before typing has paused.
+            // Another keystroke changes the search terms again, so typing is under way once
+            // more, and the search is cleared in the same turn, before typing has paused.
+            window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "zzzzz")
             window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "")
             await TestSupport.drainMainQueue()
             #expect(window.model.searchQuery.isEmpty)
-            #expect(window.list.additionalBottomContentInset == 32)
+            #expect(window.list.additionalBottomContentInset == HistoryPreviewSplitView.listFadeHeight)
             #expect(!window.list.hasPendingDefaultScrollAfterLayout)
             try Self.expectDefaultScroll(to: target, in: window, fits: false, "search cleared")
 
@@ -2503,12 +2511,16 @@ extension SharedProcessStateTests {
                 window.list.additionalBottomContentInset == 0
             }
             try #require(isEmptyAgain)
+            // The next keystroke narrows the search to an item that only the whole history lists,
+            // and the chip comes in the same turn, before typing has paused.
+            window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "NonFav1")
             window.controller.historyToolbar(window.toolbar, didSetFilterContentType: .favorites, isSelected: false)
             await TestSupport.drainMainQueue()
-            #expect(window.list.additionalBottomContentInset == 32)
+            #expect(window.model.searchQuery == "NonFav1")
+            #expect(window.model.selectedItemID == target.id)
+            #expect(window.list.additionalBottomContentInset == HistoryPreviewSplitView.listFadeHeight)
             #expect(!window.list.hasPendingDefaultScrollAfterLayout)
-            let selectedID = try #require(window.model.selectedItemID)
-            #expect(window.isFullyVisible(try window.rowRect(ofItemID: selectedID)))
+            #expect(window.isFullyVisible(try window.rowRect(of: target)))
         }
 
         @Test
@@ -2535,7 +2547,7 @@ extension SharedProcessStateTests {
             // selection is moved up above it.
             window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "clip")
             let hasFade = await TestSupport.waitUntil(timeout: .seconds(5)) {
-                window.list.additionalBottomContentInset == 32
+                window.list.additionalBottomContentInset == HistoryPreviewSplitView.listFadeHeight
             }
             try #require(hasFade)
             await window.settle()
@@ -2549,18 +2561,7 @@ extension SharedProcessStateTests {
         @Test
         @MainActor
         func aScrollByTheUserEndsTheDefaultScrollThatWaitsForTheDetailsPane() async throws {
-            let userScrolls: [(String, @MainActor (ViewportWindow) throws -> Void)] = [
-                ("scroll wheel", { window in
-                    window.list.scrollView.scrollWheel(with: try Self.makeScrollWheelEvent())
-                }),
-                ("live scroll", { window in
-                    NotificationCenter.default.post(
-                        name: NSScrollView.willStartLiveScrollNotification,
-                        object: window.list.scrollView
-                    )
-                })
-            ]
-            for (name, userScroll) in userScrolls {
+            for (name, userScroll) in Self.userScrolls {
                 let window = try ViewportWindow(
                     size: NSSize(width: 620, height: 700),
                     favoriteCount: 14,
@@ -2580,13 +2581,10 @@ extension SharedProcessStateTests {
 
                 // The list is scrolled to the match typed, and the details come back later.
                 window.controller.historyToolbar(window.toolbar, didChangeSearchQuery: "clip")
-                let isWaiting = await Self.spinMainQueue {
+                let isWaiting = await TestSupport.waitUntilDrainingMainQueue {
                     window.list.hasPendingDefaultScrollAfterLayout
                 }
                 try #require(isWaiting, "\(name): the default scroll waits for the details")
-                // The scrolls that follow the list's own layout have run, the details have not.
-                await TestSupport.drainMainQueue()
-                try #require(window.list.hasPendingDefaultScrollAfterLayout, "\(name): still waiting")
                 #expect(window.list.additionalBottomContentInset == 0, "\(name)")
 
                 try userScroll(window)
@@ -2597,7 +2595,7 @@ extension SharedProcessStateTests {
                 #expect(abs(window.bottomEdgeY(of: selectedRect) - 120) > 0.5, "\(name): the default scroll would have moved the list")
 
                 let hasFade = await TestSupport.waitUntil(timeout: .seconds(5)) {
-                    window.list.additionalBottomContentInset == 32
+                    window.list.additionalBottomContentInset == HistoryPreviewSplitView.listFadeHeight
                 }
                 try #require(hasFade, "\(name)")
                 await window.settle()
@@ -2732,6 +2730,171 @@ extension SharedProcessStateTests {
 
             #expect(window.model.selectedItemID == selected.id)
             #expect(abs(window.originY - window.topY) <= 0.5)
+        }
+
+        /// A filter that hides some of the selected items leaves them selected in the model while the
+        /// list shows the others. The rows that are listed are what the list holds still for, so
+        /// another item changing while the list is scrolled away from them must not scroll it back.
+        @Test
+        @MainActor
+        func aSelectionPartlyHiddenByAFilterDoesNotScrollTheListBackWhenAnotherItemChanges() async throws {
+            let window = try ViewportWindow(
+                size: NSSize(width: 620, height: 500),
+                favoriteCount: 20,
+                nonFavoriteCount: 50
+            )
+            defer { window.cleanup() }
+            let listed = [window.favorites[2], window.favorites[3]]
+            let hidden = window.nonFavorites[0]
+            let picked = listed + [hidden]
+            window.historyWindow.show()
+            window.model.selectedHistoryFilterContentTypes = [.favorites]
+            await window.settle()
+
+            // Three items are selected, one of which the favorites filter does not list.
+            window.model.selectedItemID = listed[0].id
+            window.model.selectedItemIDs = Set(picked.map(\.id))
+            window.model.selectedItemIDsInSelectionOrder = picked.map(\.id)
+            await window.settle()
+            try #require(window.model.selectedItemIDs == Set(picked.map(\.id)), "the model keeps the hidden item selected")
+            try #require(!window.list.tableRows.indices.contains { window.list.tableRows.itemID(at: $0) == hidden.id })
+            try #require(window.list.rowsView.selectedRowIndexes == IndexSet(try listed.map { try window.row(of: $0) }))
+
+            // The user scrolls down the favorites, away from the selected rows.
+            window.scroll(to: 480)
+            let scrolledY = window.originY
+            for item in listed {
+                try #require(!window.isFullyVisible(try window.rowRect(of: item)))
+            }
+            var updated = window.favorites[15]
+            updated.title = "Renamed in the background"
+            window.model.replace(updated)
+            await window.settle()
+
+            #expect(window.model.selectedItemIDs == Set(picked.map(\.id)))
+            #expect(window.list.rowsView.selectedRowIndexes == IndexSet(try listed.map { try window.row(of: $0) }))
+            #expect(abs(window.originY - scrolledY) <= 0.5, "the list stays where the user scrolled it")
+        }
+
+        /// Compact rows change the height of every row above the selection while the history is
+        /// open, which moves the selection out of view unless the list follows it.
+        @Test
+        @MainActor
+        func togglingTheCompactRowsWhileTheHistoryIsOpenScrollsToTheSelection() async throws {
+            let window = try ViewportWindow(
+                size: NSSize(width: 620, height: 500),
+                favoriteCount: 20,
+                nonFavoriteCount: 50
+            )
+            defer { window.cleanup() }
+            let deep = window.nonFavorites[30]
+            window.historyWindow.show()
+            await window.settle()
+            window.select(deep)
+            await window.settle()
+
+            for isCompact in [true, false] {
+                window.scroll(to: window.topY)
+                try #require(!window.isFullyVisible(try window.rowRect(of: deep)), "compact=\(isCompact)")
+                window.model.preferences.compactHistory = isCompact
+                await window.settle()
+
+                #expect(window.model.selectedItemID == deep.id, "compact=\(isCompact)")
+                #expect(window.isFullyVisible(try window.rowRect(of: deep)), "compact=\(isCompact): the selection is in view")
+            }
+        }
+
+        /// The selection is reset to the default one in the turn that the compact rows are turned
+        /// on, which one reload of the list does together. The default scroll places the selection,
+        /// and follows the window as it changes its size after the reload.
+        @Test
+        @MainActor
+        func aReloadThatTurnsOnCompactRowsAndResetsTheSelectionKeepsTheDefaultScroll() async throws {
+            let window = try ViewportWindow(
+                size: NSSize(width: 620, height: 500),
+                favoriteCount: 100,
+                nonFavoriteCount: 20
+            )
+            defer { window.cleanup() }
+            let target = window.nonFavorites[0]
+            window.historyWindow.show()
+            await window.settle()
+            try Self.expectDefaultScroll(to: target, in: window, fits: false, "first show")
+            window.scroll(to: 1000)
+
+            window.model.preferences.compactHistory = true
+            // The list is reloaded for the compact rows, and the selection reset along with it.
+            window.controller.selectDefaultHistoryItem()
+            #expect(window.list.tableView.rowHeight == HistoryRow.height(isCompact: true), "the rows are compact")
+            // The window grows after the reload, and the scroll that follows it has to follow the window.
+            let panel = window.historyWindow.window
+            var frame = panel.frame
+            frame.origin.y -= 260
+            frame.size.height += 260
+            panel.setFrame(frame, display: false)
+            await window.settle()
+
+            #expect(window.model.selectedItemID == target.id)
+            try Self.expectDefaultScroll(to: target, in: window, fits: false, "compact and reset")
+            try Self.expectSectionHeaderInView(above: target, in: window, "compact and reset")
+        }
+
+        /// The default scroll that follows the layout of the window gives way to the user, who has
+        /// seen the list where it is, also while it is yet to come right after the history opens.
+        @Test
+        @MainActor
+        func aScrollByTheUserWhileTheHistoryOpensCancelsTheDefaultScrollThatFollowsTheOpening() async throws {
+            for (name, userScroll) in Self.userScrolls {
+                let window = try ViewportWindow(
+                    size: NSSize(width: 620, height: 500),
+                    favoriteCount: 20,
+                    nonFavoriteCount: 50
+                )
+                defer { window.cleanup() }
+                let target = window.nonFavorites[0]
+
+                // The scrolls that wait for later turns of the main queue have not run yet.
+                window.historyWindow.show()
+                try userScroll(window)
+                window.scroll(to: 1500)
+                let placedY = window.originY
+                let opening = try window.rowRect(of: target)
+                try #require(abs(window.bottomEdgeY(of: opening) - placedY) > 0.5, "\(name): the default scroll would have moved the list")
+
+                await window.settle()
+                #expect(window.model.selectedItemID == target.id, "\(name)")
+                #expect(abs(window.originY - placedY) <= 0.5, "\(name): the list stays where the user put it")
+                #expect(!window.list.hasPendingDefaultScrollAfterLayout, "\(name)")
+            }
+        }
+
+        /// The scrolls that wait for a later turn of the main queue find the selected item again
+        /// then, as rows inserted above it in the meantime move it down.
+        @Test
+        @MainActor
+        func aRowInsertedAboveTheSelectionBeforeTheDefaultScrollFollowsItDoesNotMoveTheScrollToAnotherRow() async throws {
+            let window = try ViewportWindow(
+                size: NSSize(width: 620, height: 500),
+                favoriteCount: 20,
+                nonFavoriteCount: 50
+            )
+            defer { window.cleanup() }
+            let target = window.nonFavorites[0]
+
+            // The scroll that waits for the layout of the window has not run yet.
+            window.historyWindow.show()
+            let newFavorite = ClipboardItem.fixture(
+                text: "clip FavNew",
+                copiedAt: ViewportWindow.base.addingTimeInterval(1_000),
+                isFavorite: true
+            )
+            window.model.items = [newFavorite] + window.model.items
+            await window.settle()
+
+            #expect(window.model.selectedItemID == target.id)
+            try #require(try window.row(of: newFavorite) < window.row(of: target))
+            try Self.expectDefaultScroll(to: target, in: window, fits: false, "a favorite listed above")
+            try Self.expectSectionHeaderInView(above: target, in: window, "a favorite listed above")
         }
 
         /// Favoriting the selected item moves it to the favorites at the top of the list, and
@@ -2949,7 +3112,12 @@ extension SharedProcessStateTests {
             window.historyWindow.show()
             await window.settle()
             try Self.expectDefaultScroll(to: first, in: window, fits: false, "first show")
-            #expect(try window.row(of: first) == 22)
+            // The default item is the first non-favorite, right below the header of its section
+            // that follows the last favorite.
+            let firstRow = try window.row(of: first)
+            let lastFavoriteRow = try window.row(of: try #require(window.favorites.last))
+            #expect(window.list.tableRows.isSectionHeader(at: lastFavoriteRow + 1))
+            #expect(firstRow == lastFavoriteRow + 2)
 
             #expect(window.list.moveSelection(.down))
             #expect(window.model.selectedItemID == second.id)
@@ -3075,7 +3243,7 @@ extension SharedProcessStateTests {
             await window.settle()
             window.select(selected)
             await window.settle()
-            #expect(try window.row(of: selected) == 22)
+            let selectedRow = try window.row(of: selected)
 
             window.scroll(to: 2200)
             #expect(window.originY > 2000)
@@ -3092,8 +3260,8 @@ extension SharedProcessStateTests {
             await window.settle()
             #expect(window.model.selectedItemID == recopy.id)
             #expect(window.list.tableRows.count == rowCount)
-            #expect(try window.row(of: recopy) == 22)
-            #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: 22))
+            #expect(try window.row(of: recopy) == selectedRow)
+            #expect(window.list.rowsView.selectedRowIndexes == IndexSet(integer: selectedRow))
             let recopyRect = try window.rowRect(of: recopy)
             #expect(window.isFullyVisible(recopyRect))
             #expect(window.originY < 2000)

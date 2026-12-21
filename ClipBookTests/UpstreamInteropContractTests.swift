@@ -1615,8 +1615,14 @@ struct UpstreamInteropContractTests {
                 rememberHistorySelection: false
             )
             let loadedFork = Self.makeForkPreferences(.latestNonFavorite)
+            let log = PreferenceEmissionLog(model: model)
             model.applyLoadedPreferences(loaded, forkPreferences: loadedFork)
 
+            // Each struct is assigned once, and the held `.lastSelected` is never reconciled
+            // against the preferences while only one of the two has been replaced.
+            #expect(log.preferences == [loaded], "update=\(updateHistoryAfterAction)")
+            #expect(log.forkPreferences == [loadedFork], "update=\(updateHistoryAfterAction)")
+            #expect(!log.forkPreferences.contains { $0.historySelectionPreference == .firstItem }, "update=\(updateHistoryAfterAction)")
             #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite, "update=\(updateHistoryAfterAction)")
             #expect(model.preferences == loaded, "update=\(updateHistoryAfterAction)")
             #expect(!model.preferences.rememberHistorySelection, "update=\(updateHistoryAfterAction)")
