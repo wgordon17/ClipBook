@@ -93,6 +93,10 @@ enum PersistenceErrorLocalization {
             return L10n.string("The encrypted ClipBook archive is damaged or was modified (%@).", detail)
         case .invalidKeyParameters:
             return L10n.string("The archive encryption parameters are invalid or unsupported.")
+        case .corruptedArchive:
+            return L10n.string("The archive is damaged or cannot be read.")
+        case .archiveLimitExceeded:
+            return L10n.string("The archive exceeds the maximum supported size.")
         }
     }
 }

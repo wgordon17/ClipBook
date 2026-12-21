@@ -1,11 +1,13 @@
 @testable import ClipBook
 import AppKit
+import AppleArchive
 import CryptoKit
 import Darwin
 import Foundation
 import os
 import Security
 import SQLite3
+import System
 import Testing
 
 @Suite
@@ -4346,6 +4348,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     tags: try sourceStore.fetchTags(),
                     to: archiveURL,
                     passphrase: nfdPassphrase,
+                    containerFormat: .directoryBundle,
                     loadItem: { item in
                         try sourceStore.loadingContent(of: item, scope: .full)
                     }
@@ -4590,6 +4593,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     tags: try sourceStore.fetchTags(),
                     to: baseArchiveURL,
                     passphrase: passphrase,
+                    containerFormat: .directoryBundle,
                     loadItem: { try sourceStore.loadingContent(of: $0, scope: .full) }
                 )
 
@@ -4605,7 +4609,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [],
                             tags: [],
                             to: rootDir.appendingPathComponent("StrictLow.clipbookarchive", isDirectory: true),
-                            passphrase: passphrase
+                            passphrase: passphrase,
+                            containerFormat: .directoryBundle
                         )
                     }
 
@@ -4657,7 +4662,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [],
                             tags: [],
                             to: rootDir.appendingPathComponent("EmptyPass.clipbookarchive", isDirectory: true),
-                            passphrase: ""
+                            passphrase: "",
+                            containerFormat: .directoryBundle
                         )
                     }
                     #expect(throws: ClipBookArchiveError.emptyPassphrase) {
@@ -4857,7 +4863,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                         items: [overwriteItem1, secondItem2],
                         tags: [],
                         to: midFailV2URL,
-                        passphrase: passphrase
+                        passphrase: passphrase,
+                        containerFormat: .directoryBundle
                     )
 
                     // Corrupt item 2's CBARC02\0 GCM tag and plant its new SHA-256 in history.json.enc expectedAssets
@@ -5088,7 +5095,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     for (idx, badCase) in badExportItems.enumerated() {
                         let outURL = rootDir.appendingPathComponent("BlockedExport-\(idx).clipbookarchive", isDirectory: true)
                         let err = #expect(throws: ClipBookArchiveError.self, Comment(rawValue: badCase.label)) {
-                            try exportGuardService.export(items: [badCase.item], tags: [], to: outURL)
+                            try exportGuardService.export(items: [badCase.item], tags: [], to: outURL, containerFormat: .directoryBundle)
                         }
                         if case .invalidAssetPath? = err {} else {
                             Issue.record("Expected .invalidAssetPath for \(badCase.label), got \(String(describing: err))")
@@ -5110,7 +5117,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [attackerItem],
                             tags: [],
                             to: rootDir.appendingPathComponent("TransplantPlain.clipbookarchive", isDirectory: true),
-                            passphrase: nil
+                            passphrase: nil,
+                            containerFormat: .directoryBundle
                         )
                     }
                     #expect(throws: HistoryStoreError.authenticationFailed) {
@@ -5118,7 +5126,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [attackerItem],
                             tags: [],
                             to: rootDir.appendingPathComponent("TransplantV2.clipbookarchive", isDirectory: true),
-                            passphrase: passphrase
+                            passphrase: passphrase,
+                            containerFormat: .directoryBundle
                         )
                     }
 
@@ -5139,6 +5148,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             tags: [],
                             to: existingDestURL,
                             passphrase: passphrase,
+                            containerFormat: .directoryBundle,
                             loadItem: { _ in
                                 throw HistoryStoreError.authenticationFailed
                             }
@@ -5183,7 +5193,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     allowTestIterations: true
                 )
                 let craftedV1 = rootDir.appendingPathComponent("crafted-v1.clipbookarchive", isDirectory: true)
-                try exportService.export(items: [seededItem], tags: [], to: craftedV1)
+                try exportService.export(items: [seededItem], tags: [], to: craftedV1, containerFormat: .directoryBundle)
 
                 let originalAssetURL = craftedV1.appendingPathComponent("assets/images/\(itemID.uuidString).png")
                 let craftedAssetURL = craftedV1.appendingPathComponent("assets/images/\(itemID.uuidString).terminal")
@@ -5227,8 +5237,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 // Empty v1 and v2 archives
                 let emptyV1 = rootDir.appendingPathComponent("empty-v1.clipbookarchive", isDirectory: true)
                 let emptyV2 = rootDir.appendingPathComponent("empty-v2.clipbookarchive", isDirectory: true)
-                try service.export(items: [], tags: [], to: emptyV1)
-                try service.export(items: [], tags: [], to: emptyV2, passphrase: "roundtrip-passphrase")
+                try service.export(items: [], tags: [], to: emptyV1, containerFormat: .directoryBundle)
+                try service.export(items: [], tags: [], to: emptyV2, passphrase: "roundtrip-passphrase", containerFormat: .directoryBundle)
 
                 let emptyV1Bytes = try Data(contentsOf: emptyV1.appendingPathComponent("history.json"))
                 #expect(String(decoding: emptyV1Bytes, as: UTF8.self) == "[]")
@@ -5247,8 +5257,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 let second = ClipboardItem.fixture(kind: .text, text: "Second streamed item", copiedAt: baseTime.addingTimeInterval(5))
                 let multiV1 = rootDir.appendingPathComponent("multi-v1.clipbookarchive", isDirectory: true)
                 let multiV2 = rootDir.appendingPathComponent("multi-v2.clipbookarchive", isDirectory: true)
-                try service.export(items: [first, second], tags: [], to: multiV1)
-                try service.export(items: [first, second], tags: [], to: multiV2, passphrase: "roundtrip-passphrase")
+                try service.export(items: [first, second], tags: [], to: multiV1, containerFormat: .directoryBundle)
+                try service.export(items: [first, second], tags: [], to: multiV2, passphrase: "roundtrip-passphrase", containerFormat: .directoryBundle)
 
                 let target2 = GRDBHistoryStore(
                     directory: rootDir.appendingPathComponent("TargetMulti1", isDirectory: true),
@@ -7018,6 +7028,860 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try expiresAt(store, directory, id) == 4_000_000_000)
                 _ = try store.setSensitivity(.notSensitive, for: id)
                 #expect(try expiresAt(store, directory, id) == nil)
+            }
+        }
+    }
+}
+
+extension SQLiteHistoryStoreAndArchiveTests {
+    @Suite
+    struct CompressedArchiveTests {
+        typealias Revisions = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
+
+        // MARK: Helpers
+
+        static let fileManager = FileManager.default
+        let fileManager = FileManager.default
+        static let testIterations = 1_000
+
+        static func makeStore(_ directory: URL) -> GRDBHistoryStore {
+            GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider())
+        }
+
+        static func makeService(_ directory: URL) -> ClipBookArchiveService {
+            ClipBookArchiveService(supportDirectory: directory, kdfIterations: testIterations, allowTestIterations: true)
+        }
+
+        static func permissions(of url: URL) throws -> Int {
+            var info = stat()
+            guard Darwin.lstat(url.path, &info) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return Int(info.st_mode & 0o7777)
+        }
+
+        static func isDirectory(_ url: URL) -> Bool {
+            var isDirectory: ObjCBool = false
+            return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+
+        static func totalRegularFileBytes(under url: URL) -> Int {
+            guard let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else {
+                return 0
+            }
+            var total = 0
+            for case let fileURL as URL in enumerator {
+                let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                if values?.isRegularFile == true {
+                    total += values?.fileSize ?? 0
+                }
+            }
+            return total
+        }
+
+        /// Extracts a single-file archive with the system tool into a fresh folder.
+        static func extract(_ archive: URL, into destination: URL) throws {
+            try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
+            process.arguments = ["extract", "-i", archive.path, "-d", destination.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0, "aa extract failed")
+        }
+
+        static func listDirectory(_ url: URL) throws -> [String] {
+            try fileManager.contentsOfDirectory(atPath: url.path).sorted()
+        }
+
+        static func allDatabaseBytes(in directory: URL) -> [(String, Data)] {
+            ["History.sqlite", "History.sqlite-wal"].compactMap { name in
+                (try? Data(contentsOf: directory.appendingPathComponent(name))).map { (name, $0) }
+            }
+        }
+
+        static func expectNoPlaintext(_ canaries: [String], inDatabaseAt directory: URL) {
+            for (name, bytes) in allDatabaseBytes(in: directory) {
+                for canary in canaries {
+                    for (label, needle) in Revisions.rawBytePatterns(for: canary) {
+                        #expect(bytes.range(of: needle) == nil, "\(label) of \(canary.prefix(12)) found in \(name)")
+                    }
+                }
+            }
+        }
+
+        // MARK: Crafted single-file archives
+
+        struct CraftedEntry {
+            var path: String
+            var type: ArchiveHeader.EntryType
+            var data: Data?
+            var linkTarget: String?
+
+            init(path: String, type: ArchiveHeader.EntryType = .regularFile, data: Data? = nil, linkTarget: String? = nil) {
+                self.path = path
+                self.type = type
+                self.data = data
+                self.linkTarget = linkTarget
+            }
+        }
+
+        static func writeCrafted(_ entry: CraftedEntry, to stream: ArchiveStream) throws {
+            let header = ArchiveHeader()
+            header.append(.string(key: ArchiveHeader.FieldKey("PAT"), value: entry.path))
+            header.append(.uint(key: ArchiveHeader.FieldKey("TYP"), value: UInt64(entry.type.rawValue)))
+            header.append(.uint(key: ArchiveHeader.FieldKey("MOD"), value: 0o600))
+            if let linkTarget = entry.linkTarget {
+                header.append(.string(key: ArchiveHeader.FieldKey("LNK"), value: linkTarget))
+            }
+            if let data = entry.data {
+                header.append(.blob(key: ArchiveHeader.FieldKey("DAT"), size: UInt64(data.count)))
+            }
+            try stream.writeHeader(header)
+            if let data = entry.data {
+                try data.withUnsafeBytes { try stream.writeBlob(key: ArchiveHeader.FieldKey("DAT"), from: $0) }
+            }
+        }
+
+        static func craftArchive(at url: URL, _ body: (ArchiveStream) throws -> Void) throws {
+            let descriptor = try FileDescriptor.open(
+                FilePath(url.path),
+                .readWrite,
+                options: [.create, .truncate],
+                permissions: FilePermissions(rawValue: 0o600)
+            )
+            defer { try? descriptor.close() }
+            try ArchiveByteStream.withFileStream(fd: descriptor, automaticClose: false) { fileStream in
+                try ArchiveByteStream.withCompressionStream(using: .lzfse, writingTo: fileStream, blockSize: 65_536, threadCount: 1) { compressed in
+                    try ArchiveStream.withEncodeStream(writingTo: compressed, threadCount: 1) { encoded in
+                        try body(encoded)
+                    }
+                }
+            }
+        }
+
+        /// The manifest, tags and history of a valid unencrypted archive holding one item.
+        static func validBaseEntries(in workspace: URL) throws -> [CraftedEntry] {
+            let supportDirectory = workspace.appendingPathComponent("BaseSupport", isDirectory: true)
+            try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let store = makeStore(supportDirectory)
+            defer { store.close() }
+            let item = ClipboardItem.fixture(text: "crafted base item")
+            try store.upsert(item)
+            let folder = workspace.appendingPathComponent("BaseFolder.clipbookarchive", isDirectory: true)
+            try makeService(supportDirectory).export(
+                items: try store.fetchAll(),
+                tags: [],
+                to: folder,
+                containerFormat: .directoryBundle
+            )
+            return try ["manifest.json", "tags.json", "history.json"].map {
+                CraftedEntry(path: $0, data: try Data(contentsOf: folder.appendingPathComponent($0)))
+            }
+        }
+
+        /// Imports a crafted archive into an empty store and returns what was thrown and what was left behind.
+        static func importCrafted(
+            in workspace: URL,
+            name: String,
+            appending extra: (ArchiveStream) throws -> Void
+        ) throws -> (error: Error?, itemCount: Int) {
+            let base = try validBaseEntries(in: workspace.appendingPathComponent("Base-\(name)", isDirectory: true))
+            let archiveURL = workspace.appendingPathComponent("\(name).clipbookarchive")
+            try craftArchive(at: archiveURL) { stream in
+                for entry in base { try writeCrafted(entry, to: stream) }
+                try extra(stream)
+            }
+            let supportDirectory = workspace.appendingPathComponent("ImportSupport-\(name)", isDirectory: true)
+            try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let store = makeStore(supportDirectory)
+            defer { store.close() }
+            var thrown: Error?
+            do {
+                _ = try makeService(supportDirectory).import(from: archiveURL, into: store)
+            } catch {
+                thrown = error
+            }
+            return (thrown, try store.fetchAll().count)
+        }
+
+        // MARK: Container layout
+
+        @Test(arguments: [false, true])
+        func singleFileExportIsPrivateCompactAndSmallerThanTheFolderForm(encrypted: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
+                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                let body = String(repeating: "compressible clipboard text ", count: 6_000)
+                for index in 0..<3 {
+                    try store.upsert(ClipboardItem.fixture(text: "\(index) \(body)", copiedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(index))))
+                }
+                let service = Self.makeService(supportDirectory)
+                let passphrase: String? = encrypted ? "compressed-passphrase" : nil
+
+                let singleURL = workspace.appendingPathComponent("Single.clipbookarchive")
+                let folderURL = workspace.appendingPathComponent("Folder.clipbookarchive", isDirectory: true)
+                let loadItem: (ClipboardItem) throws -> ClipboardItem = { try store.loadingContent(of: $0, scope: .full) }
+                let singleResult = try service.export(
+                    items: try store.fetchAll(),
+                    tags: [],
+                    to: singleURL,
+                    passphrase: passphrase,
+                    loadItem: loadItem
+                )
+                let folderResult = try service.export(
+                    items: try store.fetchAll(),
+                    tags: [],
+                    to: folderURL,
+                    passphrase: passphrase,
+                    containerFormat: .directoryBundle,
+                    loadItem: loadItem
+                )
+                #expect(singleResult.itemCount == 3)
+                #expect(folderResult.itemCount == 3)
+
+                #expect(!Self.isDirectory(singleURL))
+                #expect(try Self.permissions(of: singleURL) == 0o600)
+                let singleBytes = try Data(contentsOf: singleURL)
+                #expect(singleBytes.prefix(4) == Data("pbze".utf8))
+                #expect(Self.isDirectory(folderURL))
+                #expect(try Self.permissions(of: folderURL) == 0o700)
+                let folderBytes = Self.totalRegularFileBytes(under: folderURL)
+                if encrypted {
+                    // Ciphertext does not compress, so the packed file only has to stay close to the folder's size.
+                    #expect(singleBytes.count <= folderBytes + folderBytes / 100)
+                } else {
+                    #expect(singleBytes.count < folderBytes / 4)
+                }
+
+                #expect(try service.inspect(at: singleURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 2 : 1, isEncrypted: encrypted))
+                #expect(try service.inspect(at: folderURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 2 : 1, isEncrypted: encrypted))
+
+                let extracted = workspace.appendingPathComponent("Extracted", isDirectory: true)
+                try Self.extract(singleURL, into: extracted)
+                let manifestText = try String(contentsOf: extracted.appendingPathComponent("manifest.json"), encoding: .utf8)
+                #expect(!manifestText.contains("\n"))
+                let historyName = encrypted ? "history.json.enc" : "history.json"
+                #expect(fileManager.fileExists(atPath: extracted.appendingPathComponent(historyName).path))
+                if !encrypted {
+                    let historyText = try String(contentsOf: extracted.appendingPathComponent("history.json"), encoding: .utf8)
+                    #expect(!historyText.contains("\n"))
+                    #expect(!historyText.contains("  \""))
+                }
+                for entry in try Self.listDirectory(extracted) {
+                    let mode = try Self.permissions(of: extracted.appendingPathComponent(entry))
+                    #expect(mode & 0o077 == 0, "\(entry) is readable by others")
+                }
+
+                for (label, url) in [("single", singleURL), ("folder", folderURL)] {
+                    let destSupport = workspace.appendingPathComponent("Dest-\(label)", isDirectory: true)
+                    try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                    let destStore = Self.makeStore(destSupport)
+                    defer { destStore.close() }
+                    let result = try Self.makeService(destSupport).import(from: url, into: destStore, passphrase: passphrase)
+                    #expect(result.itemCount == 3, "\(label) import")
+                    #expect(Set(try destStore.fetchAll().compactMap(\.text)) == Set(try store.fetchAll().compactMap(\.text)))
+                }
+            }
+        }
+
+        @Test
+        func exportPassingTheFolderOrFileLayoutReplacesTheOtherAndLeavesNoStagingSiblings() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
+                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(text: "layout switch"))
+                let service = Self.makeService(supportDirectory)
+                let outputDirectory = workspace.appendingPathComponent("Out", isDirectory: true)
+                try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+                let target = outputDirectory.appendingPathComponent("Archive.clipbookarchive")
+
+                try service.export(items: try store.fetchAll(), tags: [], to: target, containerFormat: .directoryBundle)
+                #expect(Self.isDirectory(target))
+                try service.export(items: try store.fetchAll(), tags: [], to: target)
+                #expect(!Self.isDirectory(target))
+                #expect(try Self.permissions(of: target) == 0o600)
+                try service.export(items: try store.fetchAll(), tags: [], to: target, containerFormat: .directoryBundle)
+                #expect(Self.isDirectory(target))
+                #expect(try Self.permissions(of: target) == 0o700)
+                try service.export(items: try store.fetchAll(), tags: [], to: target)
+                #expect(!Self.isDirectory(target))
+
+                #expect(try Self.listDirectory(outputDirectory) == ["Archive.clipbookarchive"])
+                #expect(try Self.listDirectory(supportDirectory).filter { $0.hasPrefix(".export-staging-") }.isEmpty)
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destStore = Self.makeStore(destSupport)
+                defer { destStore.close() }
+                #expect(try Self.makeService(destSupport).import(from: target, into: destStore).itemCount == 1)
+            }
+        }
+
+        @Test(arguments: [true, false])
+        func replacingAnArchiveTargetAcrossTypesWorksWithAndWithoutRenameSwap(allowsRenameSwap: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let parent = workspace.appendingPathComponent("Parent", isDirectory: true)
+                let stagingParent = workspace.appendingPathComponent("Staging", isDirectory: true)
+                try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+                try fileManager.createDirectory(at: stagingParent, withIntermediateDirectories: true)
+
+                func makeFile(at url: URL, contents: String, mode: Int) throws {
+                    try Data(contents.utf8).write(to: url)
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+                }
+                func makeFolder(at url: URL, contents: String, mode: Int) throws {
+                    try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+                    try Data(contents.utf8).write(to: url.appendingPathComponent("inner.txt"))
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+                }
+
+                // file -> folder
+                let destinationA = parent.appendingPathComponent("A.clipbookarchive")
+                try makeFile(at: destinationA, contents: "old file", mode: 0o644)
+                let stagedFolder = stagingParent.appendingPathComponent("A-staged", isDirectory: true)
+                try makeFolder(at: stagedFolder, contents: "new folder", mode: 0o700)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationA, with: stagedFolder, allowsRenameSwap: allowsRenameSwap)
+                #expect(Self.isDirectory(destinationA))
+                #expect(try String(contentsOf: destinationA.appendingPathComponent("inner.txt"), encoding: .utf8) == "new folder")
+                #expect(try Self.permissions(of: destinationA) == 0o700)
+                #expect(!fileManager.fileExists(atPath: stagedFolder.path))
+
+                // folder -> file
+                let destinationB = parent.appendingPathComponent("B.clipbookarchive", isDirectory: true)
+                try makeFolder(at: destinationB, contents: "old folder", mode: 0o755)
+                let stagedFile = stagingParent.appendingPathComponent("B-staged")
+                try makeFile(at: stagedFile, contents: "new file", mode: 0o600)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationB, with: stagedFile, allowsRenameSwap: allowsRenameSwap)
+                #expect(!Self.isDirectory(destinationB))
+                #expect(try String(contentsOf: destinationB, encoding: .utf8) == "new file")
+                #expect(try Self.permissions(of: destinationB) == 0o600)
+                #expect(!fileManager.fileExists(atPath: stagedFile.path))
+
+                // file -> file
+                let destinationC = parent.appendingPathComponent("C.clipbookarchive")
+                try makeFile(at: destinationC, contents: "old", mode: 0o644)
+                let stagedC = stagingParent.appendingPathComponent("C-staged")
+                try makeFile(at: stagedC, contents: "new", mode: 0o600)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationC, with: stagedC, allowsRenameSwap: allowsRenameSwap)
+                #expect(try String(contentsOf: destinationC, encoding: .utf8) == "new")
+                #expect(try Self.permissions(of: destinationC) == 0o600)
+
+                // folder -> folder
+                let destinationD = parent.appendingPathComponent("D.clipbookarchive", isDirectory: true)
+                try makeFolder(at: destinationD, contents: "old", mode: 0o755)
+                let stagedD = stagingParent.appendingPathComponent("D-staged", isDirectory: true)
+                try makeFolder(at: stagedD, contents: "new", mode: 0o700)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationD, with: stagedD, allowsRenameSwap: allowsRenameSwap)
+                #expect(try String(contentsOf: destinationD.appendingPathComponent("inner.txt"), encoding: .utf8) == "new")
+                #expect(try Self.permissions(of: destinationD) == 0o700)
+
+                // nothing else is left next to the targets or in the staging folder
+                #expect(try Self.listDirectory(parent) == ["A.clipbookarchive", "B.clipbookarchive", "C.clipbookarchive", "D.clipbookarchive"])
+                #expect(try Self.listDirectory(stagingParent).isEmpty)
+            }
+        }
+
+        @Test(arguments: [true, false])
+        func replacingASymbolicLinkDestinationIsRefusedAndLeavesTheLinkTargetUntouched(allowsRenameSwap: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outside = workspace.appendingPathComponent("outside.txt")
+                try Data("outside".utf8).write(to: outside)
+                let link = workspace.appendingPathComponent("Link.clipbookarchive")
+                try fileManager.createSymbolicLink(at: link, withDestinationURL: outside)
+                let staged = workspace.appendingPathComponent("staged")
+                try Data("staged".utf8).write(to: staged)
+
+                #expect(throws: ClipBookArchiveError.invalidAssetPath("Link.clipbookarchive")) {
+                    try ClipBookArchiveService.replaceArchiveTarget(at: link, with: staged, allowsRenameSwap: allowsRenameSwap)
+                }
+                #expect(try String(contentsOf: outside, encoding: .utf8) == "outside")
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: link.path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: staged.path))
+
+                // An export through the service is refused the same way.
+                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
+                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(text: "link export"))
+                let service = Self.makeService(supportDirectory)
+                for format in [ClipBookArchiveContainerFormat.compressedSingleFile, .directoryBundle] {
+                    #expect(throws: ClipBookArchiveError.invalidAssetPath("Link.clipbookarchive")) {
+                        try service.export(items: try store.fetchAll(), tags: [], to: link, containerFormat: format)
+                    }
+                    #expect(try String(contentsOf: outside, encoding: .utf8) == "outside")
+                }
+                #expect(try Self.listDirectory(workspace).filter { $0.contains(".tmp-") || $0.contains(".backup-") }.isEmpty)
+            }
+        }
+
+        // MARK: Revision history privacy
+
+        struct PrivacyMatrix {
+            var text: ClipboardItem
+            var html: ClipboardItem
+            var image: ClipboardItem
+            var link: ClipboardItem
+            var plain: ClipboardItem
+            var secret: String
+
+            var sensitiveItems: [ClipboardItem] { [text, html, image, link] }
+            var allIDs: [UUID] { [text.id, html.id, image.id, link.id, plain.id] }
+        }
+
+        static let secretToken = ["sk-", "proj-", "RevisionMatrix", "9f8e7d6c5b4a3210ZYXW"].joined()
+        static let htmlSecret = ["<a href=\"https://u", ":", "pass12345", "@example.com\">link</a>"].joined()
+        static let imageTitleCanary = "Internal Key Backup"
+        static let linkTitleCanary = "Internal Status"
+
+        static func seedPrivacyMatrix(_ store: GRDBHistoryStore, supportDirectory: URL) throws -> PrivacyMatrix {
+            let imagesDirectory = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+            try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
+
+            // A text secret that was redacted and marked not sensitive.
+            let text = ClipboardItem.fixture(text: secretToken)
+            try store.upsert(text)
+            try Revisions.mutate(store, text.id) { $0.text = "redacted first" }
+            try Revisions.mutate(store, text.id) { $0.text = "redacted second" }
+            _ = try store.setSensitivity(.notSensitive, for: text.id)
+
+            // A secret that lives only in the HTML.
+            let html = ClipboardItem.fixture(kind: .richText, text: "link", html: htmlSecret)
+            try store.upsert(html)
+            try Revisions.mutate(store, html.id) {
+                $0.setFormatting(html: nil, rtfData: nil)
+                $0.text = "link edited"
+            }
+            try Revisions.mutate(store, html.id) { $0.text = "link edited again" }
+
+            // A renamed image whose OCR text holds the secret.
+            let imageID = UUID()
+            let imageURL = imagesDirectory.appendingPathComponent("\(imageID.uuidString).png")
+            try TestSupport.makePNGData(pixelWidth: 16, pixelHeight: 16, color: .systemOrange).write(to: imageURL)
+            let image = ClipboardItem.fixture(
+                id: imageID,
+                kind: .image,
+                title: imageTitleCanary,
+                text: "key \(secretToken)",
+                assetPath: imageURL.path
+            )
+            _ = try store.saveAndReconcileItem(image, convertingExternalAssets: true)
+            try Revisions.mutate(store, imageID) { $0.title = "Renamed" }
+            try Revisions.mutate(store, imageID) { $0.title = "Renamed again" }
+
+            // A starred link whose preview description holds the secret.
+            let link = ClipboardItem.fixture(
+                kind: .link,
+                title: linkTitleCanary,
+                text: "https://example.com/status",
+                isFavorite: true,
+                linkPreviewDetails: LinkPreviewDetails(
+                    url: "https://example.com/status",
+                    title: "Status",
+                    description: "token \(secretToken)",
+                    imagePath: nil,
+                    faviconPath: nil,
+                    fetchedAt: Date(timeIntervalSince1970: 1_700_000_100)
+                )
+            )
+            try store.upsert(link)
+            try Revisions.mutate(store, link.id) { $0.title = "https://example.com" }
+            try Revisions.mutate(store, link.id) { $0.title = "https://example.com/final" }
+
+            // An ordinary rich-text item with plain revisions.
+            let plain = ClipboardItem.fixture(kind: .richText, text: "one", html: "<b>one</b>")
+            try store.upsert(plain)
+            try Revisions.mutate(store, plain.id) {
+                $0.text = "two"
+                $0.setFormatting(html: "<b>two</b>", rtfData: nil)
+            }
+            try Revisions.mutate(store, plain.id) {
+                $0.text = "three"
+                $0.setFormatting(html: "<b>three</b>", rtfData: nil)
+            }
+            return PrivacyMatrix(text: text, html: html, image: image, link: link, plain: plain, secret: secretToken)
+        }
+
+        /// The revision entries of every item in a plain history file, as one string.
+        static func revisionJSON(inHistoryAt url: URL) throws -> String {
+            let items = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+            var pieces: [String] = []
+            for item in items {
+                guard let revisions = item["revisions"] else { continue }
+                let data = try JSONSerialization.data(withJSONObject: revisions, options: [.sortedKeys, .withoutEscapingSlashes])
+                pieces.append(String(decoding: data, as: UTF8.self))
+            }
+            return pieces.joined(separator: "\n")
+        }
+
+        static func exportWithRevisions(
+            _ store: GRDBHistoryStore,
+            ids: [UUID],
+            service: ClipBookArchiveService,
+            to url: URL,
+            passphrase: String?,
+            containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile
+        ) throws -> ClipBookArchiveExportResult {
+            try service.export(
+                itemIDs: ids,
+                tags: [],
+                to: url,
+                passphrase: passphrase,
+                includesRevisionHistory: true,
+                containerFormat: containerFormat,
+                loadBundle: { try store.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+            )
+        }
+
+        @Test
+        func revisionHistoryPrivacyMatrixStripsSensitiveRevisionsFromPlainArchivesAndKeepsThemSealedInEncryptedOnes() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let matrix = try Self.seedPrivacyMatrix(source, supportDirectory: sourceSupport)
+                let service = Self.makeService(sourceSupport)
+
+                // The source holds a sensitive original for every secret-bearing item and none for the plain one.
+                for item in matrix.sensitiveItems {
+                    let revisions = try #require(try source.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                    #expect(revisions.first?.summary.isSensitive == true, "item \(item.kind) original should be sensitive")
+                }
+                let plainSource = try #require(try source.fetchExportableItemBundle(id: matrix.plain.id, includesRevisions: true))
+                #expect(plainSource.revisions.count == 2)
+                #expect(plainSource.revisions.allSatisfy { !$0.summary.isSensitive })
+
+                // Plain (v1) archive: the sensitive revisions are left out.
+                let v1URL = workspace.appendingPathComponent("V1.clipbookarchive", isDirectory: true)
+                let v1Result = try Self.exportWithRevisions(source, ids: matrix.allIDs, service: service, to: v1URL, passphrase: nil, containerFormat: .directoryBundle)
+                #expect(v1Result.itemCount == 5)
+                let v1History = try String(contentsOf: v1URL.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(!v1History.contains("\"isSensitive\""))
+                let v1Revisions = try Self.revisionJSON(inHistoryAt: v1URL.appendingPathComponent("history.json"))
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(!v1Revisions.contains(canary), "\(canary) leaked into v1 revisions")
+                }
+                #expect(v1Revisions.contains("<b>one<\\/b>") || v1Revisions.contains("<b>one</b>"))
+                #expect(v1Revisions.contains("redacted first"))
+
+                let v1Support = workspace.appendingPathComponent("V1Dest", isDirectory: true)
+                try fileManager.createDirectory(at: v1Support, withIntermediateDirectories: true)
+                let v1Dest = Self.makeStore(v1Support)
+                defer { v1Dest.close() }
+                #expect(try Self.makeService(v1Support).import(from: v1URL, into: v1Dest).itemCount == 5)
+                for item in matrix.sensitiveItems {
+                    let bundle = try #require(try v1Dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.allSatisfy { !$0.summary.isSensitive })
+                    #expect(bundle.revisions.allSatisfy { $0.summary.title != Self.imageTitleCanary && $0.summary.title != Self.linkTitleCanary })
+                    #expect(bundle.revisions.allSatisfy { !($0.text ?? "").contains(matrix.secret) && !($0.html ?? "").contains("pass12345") })
+                }
+                let v1Text = try #require(try v1Dest.fetchExportableItemBundle(id: matrix.text.id, includesRevisions: true))
+                #expect(v1Text.revisions.map(\.text) == ["redacted first"])
+                let v1Plain = try #require(try v1Dest.fetchExportableItemBundle(id: matrix.plain.id, includesRevisions: true))
+                #expect(v1Plain.revisions.map(\.text) == ["one", "two"])
+                #expect(v1Plain.revisions.map(\.html) == ["<b>one</b>", "<b>two</b>"])
+                #expect(v1Plain.revisions.allSatisfy { $0.summary.kind == .richText })
+                #expect(try v1Dest.fetchAll().allSatisfy { !$0.holdsSensitiveRevisionContent })
+
+                // Encrypted (v2) archive: every revision round-trips, sealed.
+                let passphrase = "revision-privacy-passphrase"
+                let v2URL = workspace.appendingPathComponent("V2.clipbookarchive")
+                let v2Result = try Self.exportWithRevisions(source, ids: matrix.allIDs, service: service, to: v2URL, passphrase: passphrase)
+                #expect(v2Result.itemCount == 5)
+                let v2Bytes = try Data(contentsOf: v2URL)
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(v2Bytes.range(of: Data(canary.utf8)) == nil, "\(canary) is cleartext in the v2 archive")
+                }
+
+                let v2Support = workspace.appendingPathComponent("V2Dest", isDirectory: true)
+                try fileManager.createDirectory(at: v2Support, withIntermediateDirectories: true)
+                let v2Dest = Self.makeStore(v2Support)
+                defer { v2Dest.close() }
+                #expect(try Self.makeService(v2Support).import(from: v2URL, into: v2Dest, passphrase: passphrase).itemCount == 5)
+
+                let sourceCounts = try Dictionary(uniqueKeysWithValues: matrix.allIDs.map {
+                    ($0, try #require(try source.fetchExportableItemBundle(id: $0, includesRevisions: true)).revisions.count)
+                })
+                for id in matrix.allIDs {
+                    let bundle = try #require(try v2Dest.fetchExportableItemBundle(id: id, includesRevisions: true))
+                    #expect(bundle.revisions.count == sourceCounts[id], "revision count for \(id)")
+                }
+                let importedByID = Dictionary(uniqueKeysWithValues: try v2Dest.fetchAll().map { ($0.id, $0) })
+                for item in matrix.sensitiveItems {
+                    let bundle = try #require(try v2Dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.first?.summary.isSensitive == true)
+                    #expect(importedByID[item.id]?.holdsSensitiveRevisionContent == true)
+                }
+                #expect(importedByID[matrix.plain.id]?.holdsSensitiveRevisionContent != true)
+                let v2Text = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.text.id, includesRevisions: true))
+                #expect(v2Text.revisions.first?.text == matrix.secret)
+                #expect(v2Text.revisions.dropFirst().allSatisfy { $0.summary.sensitivity == .notSensitive || !$0.summary.isSensitive })
+                let v2Image = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.image.id, includesRevisions: true))
+                #expect(v2Image.revisions.first?.summary.title == Self.imageTitleCanary)
+                let v2Link = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.link.id, includesRevisions: true))
+                #expect(v2Link.revisions.first?.summary.title == Self.linkTitleCanary)
+
+                let dbURL = v2Support.appendingPathComponent("History.sqlite")
+                var sensitivePattern: [String: [Bool]] = [:]
+                for (label, id) in [("text", matrix.text.id), ("html", matrix.html.id), ("image", matrix.image.id), ("link", matrix.link.id), ("plain", matrix.plain.id)] {
+                    sensitivePattern[label] = try #require(try v2Dest.fetchExportableItemBundle(id: id, includesRevisions: true)).revisions.map(\.summary.isSensitive)
+                }
+                let sourcePattern = try Dictionary(uniqueKeysWithValues: [("text", matrix.text.id), ("html", matrix.html.id), ("image", matrix.image.id), ("link", matrix.link.id), ("plain", matrix.plain.id)].map {
+                    ($0.0, try #require(try source.fetchExportableItemBundle(id: $0.1, includesRevisions: true)).revisions.map(\.summary.isSensitive))
+                })
+                #expect(sensitivePattern == sourcePattern)
+                let sealedSensitiveRows = try Revisions.count(at: dbURL, "clip_revisions", where: "isSensitive = 1 AND isEncrypted = 1")
+                #expect(sealedSensitiveRows == sourcePattern.values.reduce(0) { $0 + $1.filter { $0 }.count })
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isSensitive = 1 AND isEncrypted = 0") == 0)
+                v2Dest.flushPendingFreePageRelease()
+                Self.expectNoPlaintext([Self.imageTitleCanary, Self.linkTitleCanary, matrix.secret, "pass12345"], inDatabaseAt: v2Support)
+
+                // Exporting the imported history without a passphrase strips the sensitive revisions again.
+                let reexportURL = workspace.appendingPathComponent("Reexport.clipbookarchive", isDirectory: true)
+                try Self.exportWithRevisions(v2Dest, ids: matrix.allIDs, service: Self.makeService(v2Support), to: reexportURL, passphrase: nil, containerFormat: .directoryBundle)
+                let reexported = try String(contentsOf: reexportURL.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(!reexported.contains("\"isSensitive\""))
+                let reexportedRevisions = try Self.revisionJSON(inHistoryAt: reexportURL.appendingPathComponent("history.json"))
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(!reexportedRevisions.contains(canary), "\(canary) leaked into the re-export")
+                }
+                #expect(reexportedRevisions.contains("<b>one<\\/b>") || reexportedRevisions.contains("<b>one</b>"))
+            }
+        }
+
+        @Test
+        func droppingSensitiveRevisionsOnImportLeavesNoRowsAndNoBytesInTheDatabase() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let secret = Self.secretToken
+                let item = ClipboardItem.fixture(text: secret)
+                try source.upsert(item)
+                try Revisions.mutate(source, item.id) { $0.text = "scrubbed" }
+                _ = try source.setSensitivity(.notSensitive, for: item.id)
+                let sourceBundle = try #require(try source.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(sourceBundle.revisions.count == 1)
+                #expect(sourceBundle.revisions[0].summary.isSensitive)
+
+                let passphrase = "drop-sensitive-passphrase"
+                let archiveURL = workspace.appendingPathComponent("Sensitive.clipbookarchive")
+                try Self.exportWithRevisions(source, ids: [item.id], service: Self.makeService(sourceSupport), to: archiveURL, passphrase: passphrase)
+
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(
+                    from: archiveURL,
+                    into: dest,
+                    passphrase: passphrase,
+                    dropsSensitiveRevisions: true
+                )
+                #expect(result.itemCount == 1)
+                let imported = try #require(try dest.fetchAll().first)
+                #expect(try dest.loadingContent(of: imported, scope: .full).text == "scrubbed")
+                #expect(imported.holdsSensitiveRevisionContent == false)
+                let dbURL = destSupport.appendingPathComponent("History.sqlite")
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Revisions.count(at: dbURL, "clip_revision_blobs") == 0)
+                dest.flushPendingFreePageRelease()
+                Self.expectNoPlaintext([secret], inDatabaseAt: destSupport)
+
+                // Without the flag the same archive keeps the sealed revision.
+                let keepSupport = workspace.appendingPathComponent("Keep", isDirectory: true)
+                try fileManager.createDirectory(at: keepSupport, withIntermediateDirectories: true)
+                let keep = Self.makeStore(keepSupport)
+                defer { keep.close() }
+                _ = try Self.makeService(keepSupport).import(from: archiveURL, into: keep, passphrase: passphrase)
+                #expect(try Revisions.count(at: keepSupport.appendingPathComponent("History.sqlite"), "clip_revisions") == 1)
+            }
+        }
+
+        // MARK: Malicious and damaged archives
+
+        @Test
+        func emptyAndNonArchiveFilesAreCorruptedNotMissing() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
+                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                let service = Self.makeService(supportDirectory)
+
+                let payloads: [(String, Data)] = [
+                    ("empty", Data()),
+                    ("gzip", Data([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x4B, 0x4C])),
+                    ("xz", Data([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x04, 0xE6, 0xD6, 0xB4, 0x46])),
+                    ("garbage", Data((0..<256).map { UInt8(($0 * 37 + 11) & 0xFF) })),
+                    ("text", Data("not an archive at all".utf8)),
+                ]
+                for (name, bytes) in payloads {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive")
+                    try bytes.write(to: url)
+                    #expect(throws: ClipBookArchiveError.corruptedArchive, "\(name) import") {
+                        try service.import(from: url, into: store)
+                    }
+                    #expect(throws: ClipBookArchiveError.corruptedArchive, "\(name) inspect") {
+                        try service.inspect(at: url)
+                    }
+                }
+                #expect(try store.fetchAll().isEmpty)
+
+                // A truncated real archive is damaged, not absent.
+                let realURL = workspace.appendingPathComponent("Real.clipbookarchive")
+                try store.upsert(ClipboardItem.fixture(text: "truncate me " + String(repeating: "x", count: 4_000)))
+                try service.export(items: try store.fetchAll(), tags: [], to: realURL)
+                let realBytes = try Data(contentsOf: realURL)
+                let truncatedURL = workspace.appendingPathComponent("Truncated.clipbookarchive")
+                try realBytes.prefix(realBytes.count / 2).write(to: truncatedURL)
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                var thrown: Error?
+                do { _ = try Self.makeService(destSupport).import(from: truncatedURL, into: dest) } catch { thrown = error }
+                #expect(thrown != nil)
+                #expect(try dest.fetchAll().isEmpty)
+
+                // A path that does not exist is the missing-file case.
+                let missing = workspace.appendingPathComponent("Nope.clipbookarchive")
+                #expect(throws: ClipBookArchiveError.missingFile("Nope.clipbookarchive")) {
+                    try service.import(from: missing, into: store)
+                }
+            }
+        }
+
+        @Test
+        func archivesWithMoreThanTheHeaderCapAreRefused() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outcome = try Self.importCrafted(in: workspace, name: "ManyHeaders") { stream in
+                    for _ in 0..<(ClipBookArchiveService.maxArchiveHeaderCount + 1) {
+                        let header = ArchiveHeader()
+                        header.append(.string(key: ArchiveHeader.FieldKey("PAT"), value: "."))
+                        header.append(.uint(key: ArchiveHeader.FieldKey("TYP"), value: UInt64(ArchiveHeader.EntryType.directory.rawValue)))
+                        try stream.writeHeader(header)
+                    }
+                }
+                #expect(outcome.error as? ClipBookArchiveError == .archiveLimitExceeded)
+                #expect(outcome.itemCount == 0)
+            }
+        }
+
+        @Test
+        func caseCollisionsSymlinksLinksAndPipesAreRejectedAsInvalidAssetPaths() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let cases: [(String, [CraftedEntry])] = [
+                    ("caseCollision", [
+                        CraftedEntry(path: "assets/images/Photo.png", data: Data("a".utf8)),
+                        CraftedEntry(path: "assets/images/photo.png", data: Data("b".utf8)),
+                    ]),
+                    ("symlinkEntry", [
+                        CraftedEntry(path: "assets/images/link.png", type: .link, linkTarget: "/etc/hosts"),
+                    ]),
+                    ("regularFileWithLinkField", [
+                        CraftedEntry(path: "assets/images/sneaky.png", data: Data("x".utf8), linkTarget: "/etc/hosts"),
+                    ]),
+                    ("fifo", [
+                        CraftedEntry(path: "assets/images/pipe.png", type: .fifo),
+                    ]),
+                    ("dotPath", [
+                        CraftedEntry(path: ".", data: Data("x".utf8)),
+                    ]),
+                ]
+                for (name, entries) in cases {
+                    let outcome = try Self.importCrafted(in: workspace, name: name) { stream in
+                        for entry in entries { try Self.writeCrafted(entry, to: stream) }
+                    }
+                    let error = outcome.error as? ClipBookArchiveError
+                    if case .invalidAssetPath = error {
+                        // expected
+                    } else {
+                        Issue.record("\(name) threw \(String(describing: outcome.error))")
+                    }
+                    #expect(outcome.itemCount == 0, "\(name) imported items")
+                }
+            }
+        }
+
+        @Test(arguments: ["../escape.txt", "/absolute.txt", "a//b.txt", "assets/../../escape.txt"])
+        func pathsThatEscapeOrAreMalformedAreRejectedByTheDecoder(path: String) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outcome = try Self.importCrafted(in: workspace, name: "path") { stream in
+                    try Self.writeCrafted(CraftedEntry(path: path, data: Data("escape".utf8)), to: stream)
+                }
+                #expect(outcome.error as? ClipBookArchiveError == .corruptedArchive, "\(path)")
+                #expect(outcome.itemCount == 0)
+                let escaped = workspace.appendingPathComponent("escape.txt")
+                #expect(!fileManager.fileExists(atPath: escaped.path))
+                #expect(!fileManager.fileExists(atPath: "/absolute.txt"))
+            }
+        }
+
+        // MARK: Staging sweep
+
+        @Test
+        func launchSweepRemovesLeftoverStagingFoldersButNotLinksOrFiles() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
+                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let outside = workspace.appendingPathComponent("Outside", isDirectory: true)
+                try fileManager.createDirectory(at: outside, withIntermediateDirectories: true)
+                let sentinel = outside.appendingPathComponent("sentinel.txt")
+                try Data("keep me".utf8).write(to: sentinel)
+
+                func plantFolders() throws -> [String] {
+                    var names: [String] = []
+                    for prefix in [".export-staging-", ".import-extract-", ".import-rollback-"] {
+                        let folder = supportDirectory.appendingPathComponent("\(prefix)\(UUID().uuidString)", isDirectory: true)
+                        try fileManager.createDirectory(at: folder.appendingPathComponent("nested", isDirectory: true), withIntermediateDirectories: true)
+                        try Data("leftover".utf8).write(to: folder.appendingPathComponent("nested/history.json"))
+                        names.append(folder.lastPathComponent)
+                    }
+                    return names
+                }
+
+                let linkName = ".export-staging-link"
+                try fileManager.createSymbolicLink(at: supportDirectory.appendingPathComponent(linkName), withDestinationURL: outside)
+                let fileName = ".import-extract-file"
+                try Data("plain file".utf8).write(to: supportDirectory.appendingPathComponent(fileName))
+                let bystander = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+                try fileManager.createDirectory(at: bystander, withIntermediateDirectories: true)
+                let unrelated = supportDirectory.appendingPathComponent(".other-staging-keep", isDirectory: true)
+                try fileManager.createDirectory(at: unrelated, withIntermediateDirectories: true)
+
+                // Called directly.
+                let planted = try plantFolders()
+                ClipBookArchiveService.sweepLeftoverStagingDirectories(in: supportDirectory)
+                for name in planted {
+                    #expect(!fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(name).path), "\(name) survived the sweep")
+                }
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: supportDirectory.appendingPathComponent(linkName).path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: sentinel.path))
+                #expect(fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(fileName).path))
+                #expect(fileManager.fileExists(atPath: bystander.path))
+                #expect(fileManager.fileExists(atPath: unrelated.path))
+
+                // Opening the store runs the same sweep.
+                let plantedAtOpen = try plantFolders()
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                _ = try store.fetchAll()
+                for name in plantedAtOpen {
+                    #expect(!fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(name).path), "\(name) survived the store opening")
+                }
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: supportDirectory.appendingPathComponent(linkName).path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: sentinel.path))
+                #expect(fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(fileName).path))
+                #expect(fileManager.fileExists(atPath: unrelated.path))
             }
         }
     }

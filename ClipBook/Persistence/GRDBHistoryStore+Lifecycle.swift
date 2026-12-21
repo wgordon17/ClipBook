@@ -1152,6 +1152,7 @@ nonisolated extension GRDBHistoryStore {
         keys: ClipBookDerivedKeys
     ) {
         sweepScrubbingDatabaseSidecars()
+        ClipBookArchiveService.sweepLeftoverStagingDirectories(in: directory)
         sweepOrphanedRevisionBlobsAndRecomputeRevisionHeaders(in: writer)
 
         // Inspect managed asset directories on disk first, scrubbing any leftover .scrubbing files

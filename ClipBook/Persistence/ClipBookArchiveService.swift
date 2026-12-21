@@ -1,7 +1,9 @@
+import AppleArchive
 import CryptoKit
 import Darwin
 import Foundation
 import Security
+import System
 
 nonisolated struct ClipBookArchiveImportResult: Equatable, Sendable {
     var itemIDs: Set<ClipboardItem.ID>
@@ -16,6 +18,13 @@ nonisolated struct ClipBookArchiveExportResult: Equatable, Sendable {
     var url: URL
     var itemCount: Int
     var tagCount: Int
+}
+
+/// How an archive is laid out on disk: one compressed file, or the folder of
+/// files an older ClipBook wrote.
+nonisolated enum ClipBookArchiveContainerFormat: Sendable {
+    case compressedSingleFile
+    case directoryBundle
 }
 
 nonisolated struct ClipBookArchiveProgress: Equatable, Sendable {
@@ -37,6 +46,8 @@ nonisolated enum ClipBookArchiveError: LocalizedError, Equatable, Sendable {
     case incorrectPassphrase
     case corruptedEncryptedArchive(String)
     case invalidKeyParameters
+    case corruptedArchive
+    case archiveLimitExceeded
 
     var errorDescription: String? {
         switch self {
@@ -56,6 +67,10 @@ nonisolated enum ClipBookArchiveError: LocalizedError, Equatable, Sendable {
             "The encrypted ClipBook archive is damaged or was modified (\(detail))."
         case .invalidKeyParameters:
             "The archive encryption parameters are invalid or unsupported."
+        case .corruptedArchive:
+            "The archive is damaged or cannot be read."
+        case .archiveLimitExceeded:
+            "The archive exceeds the maximum supported size."
         }
     }
 }
@@ -115,6 +130,31 @@ nonisolated struct ClipBookArchiveItem: Codable, Equatable, Sendable {
     var tagOrders: [String: Int]?
     // Absent from archives written before items could be marked as sensitive.
     var sensitivity: String?
+    // The four fields below are absent from every archive that does not carry
+    // modification history, so such an archive stays readable by an older
+    // ClipBook.
+    var modifiedAt: Date?
+    var lastAction: String?
+    var lastTransformRawValue: String?
+    var revisions: [ClipBookArchiveRevision]?
+}
+
+/// A revision of an item as an archive holds it. The store's own revision
+/// types are not written to a file, so nothing they carry beyond this reaches
+/// one.
+nonisolated struct ClipBookArchiveRevision: Codable, Equatable, Sendable {
+    var sequence: Int
+    var action: String?
+    var transformRawValue: String?
+    var createdAt: Date
+    var kind: String
+    var title: String?
+    var text: String?
+    var rtfBase64: String?
+    var html: String?
+    var sensitivity: String?
+    // Present, and true, only for a revision that holds sensitive content.
+    var isSensitive: Bool? = nil
 }
 
 nonisolated struct ClipBookArchiveLinkPreviewDetails: Codable, Equatable, Sendable {
@@ -137,6 +177,25 @@ nonisolated final class ClipBookArchiveService: Sendable {
     static let plainFormatVersion = 1
     static let encryptedFormatVersion = 2
 
+    // The most an archive may ask of memory and disk when it is read.
+    static let maxArchiveEntryBytes: UInt64 = 256 * 1024 * 1024
+    static let maxTotalExtractedBytes: UInt64 = 1024 * 1024 * 1024
+    static let maxArchiveHeaderCount = 100_000
+    static let maxManifestBytes: UInt64 = 1024 * 1024
+    static let maxRevisionsPerItem = 500
+    static let maxTotalRevisions = 50_000
+    static let maxRevisionPayloadBytes = 16 * 1024 * 1024
+    static let maxTotalRevisionBytes = 512 * 1024 * 1024
+
+    /// An item as an export reads it from the store, with its revisions and
+    /// the action that made its current state.
+    typealias ExportBundle = (
+        item: ClipboardItem,
+        revisions: [ClipboardRevisionSnapshot],
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    )
+
     let supportDirectory: URL
     let kdfIterations: Int
     let allowTestIterations: Bool
@@ -156,6 +215,27 @@ nonisolated final class ClipBookArchiveService: Sendable {
     nonisolated struct ImportedAssetPayload: Sendable {
         let bytes: Data
         let preferredExtension: String?
+    }
+
+    /// Counts the bytes an import reads from an archive, so that the files read
+    /// together stay under the cap on what one archive may ask of memory.
+    nonisolated final class ArchiveReadBudget {
+        private var consumedBytes: UInt64 = 0
+
+        func consume(_ byteCount: UInt64) throws {
+            let (total, overflow) = consumedBytes.addingReportingOverflow(byteCount)
+            guard !overflow, total <= ClipBookArchiveService.maxTotalExtractedBytes else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
+            consumedBytes = total
+        }
+    }
+
+    private nonisolated struct ValidatedRevisions {
+        var snapshots: [ClipboardRevisionSnapshot] = []
+        var modifiedAt: Date?
+        var lastAction: ClipboardModificationAction?
+        var lastTransformRawValue: String?
     }
 
     private nonisolated struct ExportedAssetReference: Sendable {
@@ -202,25 +282,46 @@ nonisolated final class ClipBookArchiveService: Sendable {
         _ = try validateAndDeriveArchiveKeys(encryption: encryption, passphrase: passphrase)
     }
 
+    /// Exports the items, read one at a time so a large history is never held in
+    /// memory whole. `loadBundle` returns an item with its revisions, or nil for
+    /// an item that is no longer there. With `skipsSensitiveItems`, an item that
+    /// holds sensitive content is left out. The result counts what was written.
+    @discardableResult
     func export(
-        items: [ClipboardItem],
+        itemIDs: [UUID],
         tags: [Tag],
         to archiveURL: URL,
         passphrase: String? = nil,
-        loadItem: (ClipboardItem) throws -> ClipboardItem = { $0 },
+        includesRevisionHistory: Bool = false,
+        skipsSensitiveItems: Bool = false,
+        containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile,
+        loadBundle: (UUID) throws -> ExportBundle?,
         progress: ((ClipBookArchiveProgress) -> Void)? = nil
-    ) throws {
-        let manifestEncoder = Self.makeEncoder(prettyPrinted: true)
-        let compactEncoder = Self.makeEncoder(prettyPrinted: false)
+    ) throws -> ClipBookArchiveExportResult {
+        let encoder = Self.makeEncoder()
         let pendingEncryption = try deriveExportEncryptionKeys(for: passphrase)
 
         let destinationParent = archiveURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: destinationParent, withIntermediateDirectories: true)
 
-        let stagingRoot = try Self.makeStagingRoot(
-            appropriateFor: destinationParent,
-            archiveName: archiveURL.lastPathComponent
-        )
+        // A packed archive is staged inside the support directory, so what it
+        // holds is never written to the volume the user chose. A folder is
+        // renamed into place, which needs it on that volume.
+        let stagingRoot: URL
+        switch containerFormat {
+        case .compressedSingleFile:
+            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            stagingRoot = supportDirectory.appendingPathComponent(
+                ".export-staging-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            try Self.createPrivateDirectory(at: stagingRoot)
+        case .directoryBundle:
+            stagingRoot = try Self.makeStagingRoot(
+                appropriateFor: destinationParent,
+                archiveName: archiveURL.lastPathComponent
+            )
+        }
         defer {
             Self.secureRemoveDirectoryTree(at: stagingRoot)
         }
@@ -241,7 +342,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             appVersion: appVersion,
             exportedAt: exportedAt,
             to: stagedArchiveURL,
-            encoder: manifestEncoder
+            encoder: encoder
         )
 
         let archiveTags = tags.map { tag in
@@ -252,11 +353,14 @@ nonisolated final class ClipBookArchiveService: Sendable {
             tagNamesByID: Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0.name) }),
             imagesDirectory: imagesDirectory,
             linkPreviewsDirectory: linkPreviewsDirectory,
-            encryptionContext: encryptionContext
+            encryptionContext: encryptionContext,
+            includesRevisionHistory: includesRevisionHistory,
+            skipsSensitiveItems: skipsSensitiveItems
         )
 
-        progress?(ClipBookArchiveProgress(completedItemCount: 0, totalItemCount: items.count))
+        progress?(ClipBookArchiveProgress(completedItemCount: 0, totalItemCount: itemIDs.count))
 
+        let exportedItemCount: Int
         if let encryptionContext {
             var historyPlaintext = Data("{\"items\":[".utf8)
             defer {
@@ -264,17 +368,17 @@ nonisolated final class ClipBookArchiveService: Sendable {
                     historyPlaintext.resetBytes(in: 0..<historyPlaintext.count)
                 }
             }
-            try Self.streamEncodedHistoryItems(
-                items: items,
-                encoder: compactEncoder,
-                loadItem: loadItem,
+            exportedItemCount = try Self.streamEncodedHistoryItems(
+                itemIDs: itemIDs,
+                encoder: encoder,
+                loadBundle: loadBundle,
                 exportSession: &exportSession,
                 progress: progress
             ) { chunk in
                 historyPlaintext.append(chunk)
             }
             historyPlaintext.append(contentsOf: "],\"expectedAssets\":".utf8)
-            historyPlaintext.append(try compactEncoder.encode(exportSession.expectedAssets))
+            historyPlaintext.append(try encoder.encode(exportSession.expectedAssets))
             historyPlaintext.append(0x7D) // '}'
 
             try Self.writeEncryptedArchiveMetadataFiles(
@@ -282,15 +386,15 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 historyPlaintext: &historyPlaintext,
                 encryptionContext: encryptionContext,
                 to: stagedArchiveURL,
-                compactEncoder: compactEncoder
+                encoder: encoder
             )
         } else {
             let historyFileURL = stagedArchiveURL.appendingPathComponent("history.json", isDirectory: false)
-            try Self.streamPlainHistoryJSON(
-                items: items,
+            exportedItemCount = try Self.streamPlainHistoryJSON(
+                itemIDs: itemIDs,
                 to: historyFileURL,
-                encoder: compactEncoder,
-                loadItem: loadItem,
+                encoder: encoder,
+                loadBundle: loadBundle,
                 exportSession: &exportSession,
                 progress: progress
             )
@@ -299,24 +403,133 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 appVersion: appVersion,
                 exportedAt: exportedAt,
                 to: stagedArchiveURL,
-                encoder: manifestEncoder
+                encoder: encoder
             )
         }
 
-        try Self.swapStagedArchive(at: stagedArchiveURL, into: archiveURL)
+        switch containerFormat {
+        case .compressedSingleFile:
+            try Self.packArchive(from: stagedArchiveURL, to: archiveURL)
+        case .directoryBundle:
+            try Self.replaceArchiveTarget(at: archiveURL, with: stagedArchiveURL)
+        }
+
+        return ClipBookArchiveExportResult(url: archiveURL, itemCount: exportedItemCount, tagCount: tags.count)
     }
 
+    /// Exports items the caller already holds. `loadItem` reads the content of
+    /// an item that is not loaded. The items carry no modification history.
+    @discardableResult
+    func export(
+        items: [ClipboardItem],
+        tags: [Tag],
+        to archiveURL: URL,
+        passphrase: String? = nil,
+        containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile,
+        loadItem: (ClipboardItem) throws -> ClipboardItem = { $0 },
+        progress: ((ClipBookArchiveProgress) -> Void)? = nil
+    ) throws -> ClipBookArchiveExportResult {
+        let itemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return try export(
+            itemIDs: items.map(\.id),
+            tags: tags,
+            to: archiveURL,
+            passphrase: passphrase,
+            containerFormat: containerFormat,
+            loadBundle: { id in
+                guard let rawItem = itemsByID[id] else {
+                    return nil
+                }
+                let hydrated = (!rawItem.isContentLoaded || (rawItem.hasFormatting && !rawItem.isFormattingLoaded))
+                    ? try loadItem(rawItem)
+                    : rawItem
+                return (hydrated, [], nil, nil)
+            },
+            progress: progress
+        )
+    }
+
+    /// Imports the archive, a single file or a folder, in one transaction.
+    /// `dropsSensitiveRevisions` leaves the sensitive revisions out, so they
+    /// never reach the database.
     func `import`(
         from archiveURL: URL,
         into historyStore: any HistoryStore,
         passphrase: String? = nil,
+        dropsSensitiveRevisions: Bool = false,
         progress: ((ClipBookArchiveProgress) -> Void)? = nil
     ) throws -> ClipBookArchiveImportResult {
-        let fileManager = FileManager.default
-        let (archiveTags, archiveItems, encryptionContext) = try loadArchiveContents(
-            from: archiveURL,
+        let container = try Self.containerKind(of: archiveURL)
+        let (manifest, rawManifestBytes) = try readValidatedManifest(at: archiveURL, container: container)
+        let encryptionContext = try makeEncryptionContext(
+            manifest: manifest,
+            rawManifestBytes: rawManifestBytes,
             passphrase: passphrase
         )
+
+        switch container {
+        case .directory:
+            return try importArchiveContents(
+                at: archiveURL,
+                encryptionContext: encryptionContext,
+                into: historyStore,
+                dropsSensitiveRevisions: dropsSensitiveRevisions,
+                progress: progress
+            )
+        case .singleFile:
+            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let extractionRoot = supportDirectory.appendingPathComponent(
+                ".import-extract-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            try Self.createPrivateDirectory(at: extractionRoot)
+            defer {
+                Self.secureRemoveDirectoryTree(at: extractionRoot)
+            }
+            try Self.extractSingleFileArchive(at: archiveURL, into: extractionRoot)
+            return try importArchiveContents(
+                at: extractionRoot,
+                encryptionContext: encryptionContext,
+                into: historyStore,
+                dropsSensitiveRevisions: dropsSensitiveRevisions,
+                progress: progress
+            )
+        }
+    }
+
+    private func importArchiveContents(
+        at archiveURL: URL,
+        encryptionContext: ArchiveEncryptionContext?,
+        into historyStore: any HistoryStore,
+        dropsSensitiveRevisions: Bool,
+        progress: ((ClipBookArchiveProgress) -> Void)?
+    ) throws -> ClipBookArchiveImportResult {
+        let fileManager = FileManager.default
+        let readBudget = ArchiveReadBudget()
+        let (archiveTags, loadedItems) = try loadArchiveContents(
+            from: archiveURL,
+            encryptionContext: encryptionContext,
+            readBudget: readBudget
+        )
+
+        // Checked before anything is written, so a malformed archive leaves
+        // nothing behind. Sensitive revisions are dropped here when asked, and
+        // the archive's copy of each revision is released as it is converted.
+        var archiveItems = loadedItems
+        var validatedRevisionsByItemID: [UUID: ValidatedRevisions] = [:]
+        var totalRevisionCount = 0
+        var totalRevisionBytes = 0
+        for index in archiveItems.indices {
+            let archiveItem = archiveItems[index]
+            let validated = try Self.validatedRevisions(
+                for: archiveItem,
+                dropsSensitiveRevisions: dropsSensitiveRevisions,
+                totalRevisionCount: &totalRevisionCount,
+                totalRevisionBytes: &totalRevisionBytes
+            )
+            validatedRevisionsByItemID[archiveItem.id] = validated
+            archiveItems[index].revisions = nil
+        }
 
         progress?(ClipBookArchiveProgress(completedItemCount: 0, totalItemCount: archiveItems.count))
 
@@ -335,6 +548,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             archiveURL: archiveURL,
             historyStore: historyStore,
             encryptionContext: encryptionContext,
+            readBudget: readBudget,
             rollbackDirectory: rollbackDirectory,
             existingImagesByStem: Self.indexExistingFilesByLowercaseStem(
                 in: supportDirectory.appendingPathComponent("Images", isDirectory: true)
@@ -360,6 +574,16 @@ nonisolated final class ClipBookArchiveService: Sendable {
                         try importSession.makeClipboardItem(from: archiveItem)
                     }
                     try historyStore.upsert(item)
+                    // Whatever revisions the stored item had described the
+                    // content the import replaced.
+                    let validated = validatedRevisionsByItemID[item.id] ?? ValidatedRevisions()
+                    _ = try historyStore.replaceRevisions(
+                        validated.snapshots,
+                        for: item.id,
+                        modifiedAt: validated.modifiedAt,
+                        lastAction: validated.lastAction,
+                        lastTransformRawValue: validated.lastTransformRawValue
+                    )
                     importedItemIDs.insert(item.id)
                     importedItemCount += 1
                     progress?(ClipBookArchiveProgress(completedItemCount: importedItemCount, totalItemCount: archiveItems.count))
@@ -447,41 +671,48 @@ nonisolated final class ClipBookArchiveService: Sendable {
         )
     }
 
+    /// Encodes the items one at a time and returns how many were written. An
+    /// item that is gone or left out still counts as handled for the progress.
     private static func streamEncodedHistoryItems(
-        items: [ClipboardItem],
+        itemIDs: [UUID],
         encoder: JSONEncoder,
-        loadItem: (ClipboardItem) throws -> ClipboardItem,
+        loadBundle: (UUID) throws -> ExportBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?,
         emit: (Data) throws -> Void
-    ) throws {
+    ) throws -> Int {
         let comma = Data([0x2C]) // ','
-        var completedCount = 0
-        for rawItem in items {
-            let encodedItem = try autoreleasepool { () throws -> Data in
-                let hydrated = (!rawItem.isContentLoaded || (rawItem.hasFormatting && !rawItem.isFormattingLoaded))
-                    ? try loadItem(rawItem)
-                    : rawItem
-                let exportedItem = try exportSession.makeArchiveItem(from: hydrated)
+        var handledCount = 0
+        var exportedCount = 0
+        for itemID in itemIDs {
+            let encodedItem = try autoreleasepool { () throws -> Data? in
+                guard let bundle = try loadBundle(itemID),
+                      let exportedItem = try exportSession.makeArchiveItem(from: bundle) else {
+                    return nil
+                }
                 return try encoder.encode(exportedItem)
             }
-            if completedCount > 0 {
-                try emit(comma)
+            if let encodedItem {
+                if exportedCount > 0 {
+                    try emit(comma)
+                }
+                try emit(encodedItem)
+                exportedCount += 1
             }
-            try emit(encodedItem)
-            completedCount += 1
-            progress?(ClipBookArchiveProgress(completedItemCount: completedCount, totalItemCount: items.count))
+            handledCount += 1
+            progress?(ClipBookArchiveProgress(completedItemCount: handledCount, totalItemCount: itemIDs.count))
         }
+        return exportedCount
     }
 
     private static func streamPlainHistoryJSON(
-        items: [ClipboardItem],
+        itemIDs: [UUID],
         to destinationURL: URL,
         encoder: JSONEncoder,
-        loadItem: (ClipboardItem) throws -> ClipboardItem,
+        loadBundle: (UUID) throws -> ExportBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?
-    ) throws {
+    ) throws -> Int {
         let fd = Darwin.open(destinationURL.path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, mode_t(0o600))
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -497,10 +728,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
         }
 
         try writeAllBytes(Data([0x5B]), to: fd) // '['
-        try streamEncodedHistoryItems(
-            items: items,
+        let exportedCount = try streamEncodedHistoryItems(
+            itemIDs: itemIDs,
             encoder: encoder,
-            loadItem: loadItem,
+            loadBundle: loadBundle,
             exportSession: &exportSession,
             progress: progress
         ) { chunk in
@@ -512,6 +743,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             _ = Darwin.fsync(fd)
         }
         succeeded = true
+        return exportedCount
     }
 
     private static func writeAllBytes(_ data: Data, to fd: Int32) throws {
@@ -536,10 +768,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
         historyPlaintext: inout Data,
         encryptionContext: ArchiveEncryptionContext,
         to stagedArchiveURL: URL,
-        compactEncoder: JSONEncoder
+        encoder: JSONEncoder
     ) throws {
         let sealedTags = try HistoryCrypto.sealArchiveEntry(
-            try compactEncoder.encode(tags),
+            try encoder.encode(tags),
             key: encryptionContext.keys.aeadKey,
             archiveID: encryptionContext.archiveID,
             manifestDigest: encryptionContext.manifestDigest,
@@ -593,45 +825,57 @@ nonisolated final class ClipBookArchiveService: Sendable {
         )
     }
 
+    /// The keys of an encrypted archive, derived from its manifest and the
+    /// passphrase, or nil for a plain archive.
+    private func makeEncryptionContext(
+        manifest: ClipBookArchiveManifest,
+        rawManifestBytes: Data,
+        passphrase: String?
+    ) throws -> ArchiveEncryptionContext? {
+        guard manifest.formatVersion == Self.encryptedFormatVersion else {
+            return nil
+        }
+        guard let encryption = manifest.encryption else {
+            throw ClipBookArchiveError.corruptedEncryptedArchive("manifest.json")
+        }
+        let archiveKeys = try validateAndDeriveArchiveKeys(encryption: encryption, passphrase: passphrase)
+        return ArchiveEncryptionContext(
+            archiveID: encryption.archiveID,
+            keys: archiveKeys,
+            manifestDigest: Data(SHA256.hash(data: rawManifestBytes))
+        )
+    }
+
     private func loadArchiveContents(
         from archiveURL: URL,
-        passphrase: String?
-    ) throws -> (tags: [ClipBookArchiveTag], items: [ClipBookArchiveItem], encryptionContext: ArchiveEncryptionContext?) {
+        encryptionContext: ArchiveEncryptionContext?,
+        readBudget: ArchiveReadBudget
+    ) throws -> (tags: [ClipBookArchiveTag], items: [ClipBookArchiveItem]) {
         let decoder = Self.makeDecoder()
-        let (manifest, rawManifestBytes) = try readValidatedManifest(at: archiveURL)
 
-        if manifest.formatVersion == Self.encryptedFormatVersion {
-            guard let encryption = manifest.encryption else {
-                throw ClipBookArchiveError.corruptedEncryptedArchive("manifest.json")
-            }
-
-            let archiveKeys = try validateAndDeriveArchiveKeys(encryption: encryption, passphrase: passphrase)
-            let context = ArchiveEncryptionContext(
-                archiveID: encryption.archiveID,
-                keys: archiveKeys,
-                manifestDigest: Data(SHA256.hash(data: rawManifestBytes))
-            )
-
+        if let context = encryptionContext {
             let archiveTags = try readAndOpenEncryptedJSON(
                 [ClipBookArchiveTag].self,
                 in: archiveURL,
                 relativePath: "tags.json.enc",
                 context: context,
-                decoder: decoder
+                decoder: decoder,
+                readBudget: readBudget
             )
             let encryptedHistory = try readAndOpenEncryptedJSON(
                 ClipBookEncryptedHistoryPayload.self,
                 in: archiveURL,
                 relativePath: "history.json.enc",
                 context: context,
-                decoder: decoder
+                decoder: decoder,
+                readBudget: readBudget
             )
             try verifyExpectedAssetsInventory(
                 expectedAssets: encryptedHistory.expectedAssets,
                 items: encryptedHistory.items,
                 in: archiveURL
             )
-            return (archiveTags, encryptedHistory.items, context)
+            return (archiveTags, encryptedHistory.items)
         }
 
         guard let tagsURL = try validateContainedRegularFile(
@@ -651,13 +895,13 @@ nonisolated final class ClipBookArchiveService: Sendable {
 
         let archiveTags = try decoder.decode(
             [ClipBookArchiveTag].self,
-            from: Self.readRegularFileNoFollow(at: tagsURL, relativePath: "tags.json")
+            from: Self.readRegularFileNoFollow(at: tagsURL, relativePath: "tags.json", readBudget: readBudget)
         )
         let archiveItems = try decoder.decode(
             [ClipBookArchiveItem].self,
-            from: Self.readRegularFileNoFollow(at: historyURL, relativePath: "history.json")
+            from: Self.readRegularFileNoFollow(at: historyURL, relativePath: "history.json", readBudget: readBudget)
         )
-        return (archiveTags, archiveItems, nil)
+        return (archiveTags, archiveItems)
     }
 
     // MARK: - Export Session
@@ -668,10 +912,24 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let imagesDirectory: URL
         let linkPreviewsDirectory: URL
         let encryptionContext: ArchiveEncryptionContext?
+        let includesRevisionHistory: Bool
+        let skipsSensitiveItems: Bool
         var expectedAssets: [String: String] = [:]
         var usedPlainFileNames: Set<String> = []
+        var plainAssetsByDirectoryAndDigest: [String: [String: ExportedAssetReference]] = [:]
 
-        mutating func makeArchiveItem(from item: ClipboardItem) throws -> ClipBookArchiveItem {
+        /// The item as the archive holds it, or nil when it is left out.
+        mutating func makeArchiveItem(from bundle: ExportBundle) throws -> ClipBookArchiveItem? {
+            let item = bundle.item
+            if skipsSensitiveItems,
+               SensitiveContent.shouldEncryptAtRest(item) || item.hasUnverifiedEncryptedImageAsset {
+                return nil
+            }
+
+            let exportedRevisions = includesRevisionHistory
+                ? ClipBookArchiveService.exportedRevisions(of: bundle, isEncrypted: encryptionContext != nil)
+                : nil
+
             let exportedImage = try exportSourceAsset(
                 at: item.assetPath,
                 role: .image,
@@ -737,7 +995,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 tagOrders: item.tagOrders.isEmpty
                     ? nil
                     : Dictionary(uniqueKeysWithValues: item.tagOrders.map { (String($0.key), $0.value) }),
-                sensitivity: item.sensitivity?.rawValue
+                sensitivity: item.sensitivity?.rawValue,
+                modifiedAt: exportedRevisions == nil ? nil : item.modifiedAt,
+                lastAction: exportedRevisions == nil ? nil : bundle.lastAction?.rawValue,
+                lastTransformRawValue: exportedRevisions == nil ? nil : bundle.lastTransformRawValue,
+                revisions: exportedRevisions
             )
         }
 
@@ -825,6 +1087,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
             destinationDirectory: URL,
             archiveSubdirectory: String
         ) throws -> ExportedAssetReference {
+            // A picture shared by several items is written once.
+            let digest = ContentDigest.sha256(rawBytes)
+            if let existing = plainAssetsByDirectoryAndDigest[archiveSubdirectory]?[digest] {
+                return existing
+            }
             let baseStem = sourceURL.deletingPathExtension().lastPathComponent.nilIfEmpty ?? defaultStem
             var fileName = "\(baseStem).\(sanitizedExtension)"
             var disambiguator = 1
@@ -836,7 +1103,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
             let relativePath = "assets/\(archiveSubdirectory)/\(fileName)"
             let destinationURL = destinationDirectory.appendingPathComponent(fileName, isDirectory: false)
             try ClipBookArchiveService.writePrivateFile(rawBytes, to: destinationURL)
-            return ExportedAssetReference(relativePath: relativePath, plainExtension: nil)
+            let reference = ExportedAssetReference(relativePath: relativePath, plainExtension: nil)
+            plainAssetsByDirectoryAndDigest[archiveSubdirectory, default: [:]][digest] = reference
+            return reference
         }
     }
 
@@ -847,6 +1116,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let archiveURL: URL
         let historyStore: any HistoryStore
         let encryptionContext: ArchiveEncryptionContext?
+        let readBudget: ArchiveReadBudget
         var tagIDsByArchiveID: [String: Tag.ID] = [:]
         var tagNamesByID: [Tag.ID: String] = [:]
         let rollbackDirectory: URL
@@ -974,7 +1244,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 relativePath: archiveItem.assetPath,
                 preferredExtension: archiveItem.assetExtension,
                 in: archiveURL,
-                encryptionContext: encryptionContext
+                encryptionContext: encryptionContext,
+                readBudget: readBudget
             )
             guard let details = archiveItem.linkPreviewDetails else {
                 return (imagePayload, nil, nil)
@@ -983,13 +1254,15 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 relativePath: details.imagePath,
                 preferredExtension: details.imageExtension,
                 in: archiveURL,
-                encryptionContext: encryptionContext
+                encryptionContext: encryptionContext,
+                readBudget: readBudget
             )
             let faviconPayload = try service.readArchiveAssetPayload(
                 relativePath: details.faviconPath,
                 preferredExtension: details.faviconExtension,
                 in: archiveURL,
-                encryptionContext: encryptionContext
+                encryptionContext: encryptionContext,
+                readBudget: readBudget
             )
             return (imagePayload, previewImagePayload, faviconPayload)
         }
@@ -1070,15 +1343,32 @@ nonisolated final class ClipBookArchiveService: Sendable {
     func readValidatedManifest(
         at archiveURL: URL
     ) throws -> (manifest: ClipBookArchiveManifest, rawBytes: Data) {
-        guard let manifestURL = try validateContainedRegularFile(
-            in: archiveURL,
-            relativePath: "manifest.json",
-            missingBehavior: .throwMissingFile
-        ) else {
-            throw ClipBookArchiveError.missingFile("manifest.json")
+        try readValidatedManifest(at: archiveURL, container: try Self.containerKind(of: archiveURL))
+    }
+
+    func readValidatedManifest(
+        at archiveURL: URL,
+        container: ArchiveContainerKind
+    ) throws -> (manifest: ClipBookArchiveManifest, rawBytes: Data) {
+        let rawBytes: Data
+        switch container {
+        case .directory:
+            guard let manifestURL = try validateContainedRegularFile(
+                in: archiveURL,
+                relativePath: "manifest.json",
+                missingBehavior: .throwMissingFile
+            ) else {
+                throw ClipBookArchiveError.missingFile("manifest.json")
+            }
+            rawBytes = try Self.readRegularFileNoFollow(
+                at: manifestURL,
+                relativePath: "manifest.json",
+                maxBytes: Self.maxManifestBytes
+            )
+        case .singleFile:
+            rawBytes = try Self.readManifestFromSingleFile(at: archiveURL)
         }
 
-        let rawBytes = try Self.readRegularFileNoFollow(at: manifestURL, relativePath: "manifest.json")
         let manifest = try Self.makeDecoder().decode(ClipBookArchiveManifest.self, from: rawBytes)
         guard (Self.plainFormatVersion...Self.encryptedFormatVersion).contains(manifest.formatVersion) else {
             throw ClipBookArchiveError.unsupportedVersion(manifest.formatVersion)
@@ -1154,7 +1444,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
         in archiveURL: URL,
         relativePath: String,
         context: ArchiveEncryptionContext,
-        decoder: JSONDecoder
+        decoder: JSONDecoder,
+        readBudget: ArchiveReadBudget
     ) throws -> T {
         guard let fileURL = try validateContainedRegularFile(
             in: archiveURL,
@@ -1164,7 +1455,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
             throw ClipBookArchiveError.missingFile(relativePath)
         }
         let decryptedBytes: Data = try {
-            let sealedBytes = try Self.readRegularFileNoFollow(at: fileURL, relativePath: relativePath)
+            let sealedBytes = try Self.readRegularFileNoFollow(
+                at: fileURL,
+                relativePath: relativePath,
+                readBudget: readBudget
+            )
             do {
                 return try HistoryCrypto.openArchiveEntry(
                     sealedBytes,
@@ -1188,7 +1483,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
         relativePath: String?,
         preferredExtension: String?,
         in archiveURL: URL,
-        encryptionContext: ArchiveEncryptionContext?
+        encryptionContext: ArchiveEncryptionContext?,
+        readBudget: ArchiveReadBudget
     ) throws -> ImportedAssetPayload? {
         guard let relativePath, !relativePath.isEmpty else {
             return nil
@@ -1202,7 +1498,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
             ) else {
                 throw ClipBookArchiveError.corruptedEncryptedArchive(relativePath)
             }
-            let sealedBytes = try Self.readRegularFileNoFollow(at: sourceURL, relativePath: relativePath)
+            let sealedBytes = try Self.readRegularFileNoFollow(
+                at: sourceURL,
+                relativePath: relativePath,
+                readBudget: readBudget
+            )
             let decryptedBytes: Data
             do {
                 decryptedBytes = try HistoryCrypto.openArchiveEntry(
@@ -1224,7 +1524,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
             ) else {
                 return nil
             }
-            let rawBytes = try Self.readRegularFileNoFollow(at: sourceURL, relativePath: relativePath)
+            let rawBytes = try Self.readRegularFileNoFollow(
+                at: sourceURL,
+                relativePath: relativePath,
+                readBudget: readBudget
+            )
             let ext = URL(fileURLWithPath: relativePath).pathExtension
             return ImportedAssetPayload(bytes: rawBytes, preferredExtension: ext)
         }
@@ -1416,12 +1720,797 @@ nonisolated final class ClipBookArchiveService: Sendable {
         return rawComponents
     }
 
+    // MARK: - Archive Containers
+
+    nonisolated enum ArchiveContainerKind: Sendable {
+        case directory
+        case singleFile
+    }
+
+    /// Whether the archive is a folder or a single file. A symbolic link, or
+    /// anything but a file or a folder, is refused.
+    static func containerKind(of archiveURL: URL) throws -> ArchiveContainerKind {
+        var archiveStat = stat()
+        guard Darwin.lstat(archiveURL.path, &archiveStat) == 0 else {
+            let lstatErrno = errno
+            if lstatErrno == ENOENT || lstatErrno == ENOTDIR {
+                throw ClipBookArchiveError.missingFile(archiveURL.lastPathComponent)
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: lstatErrno) ?? .EIO)
+        }
+        switch archiveStat.st_mode & S_IFMT {
+        case S_IFDIR:
+            return .directory
+        case S_IFREG:
+            return .singleFile
+        default:
+            throw ClipBookArchiveError.invalidAssetPath(archiveURL.lastPathComponent)
+        }
+    }
+
+    // MARK: - Single-File Archives
+
+    // The first bytes of an LZFSE stream written by AppleArchive: "pbze".
+    private static let compressedStreamMagic: [UInt8] = [0x70, 0x62, 0x7A, 0x65]
+
+    private static var pathKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("PAT") }
+    private static var typeKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("TYP") }
+    private static var modeKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("MOD") }
+    private static var dataKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("DAT") }
+
+    /// Counts the entries of an archive being read and adds up the data they
+    /// declare, before any of it is read, so that an archive cannot ask for
+    /// more than the caps allow.
+    private nonisolated struct ArchiveHeaderLimits {
+        private(set) var headerCount = 0
+        private var totalBytes: UInt64 = 0
+
+        mutating func admit(_ header: ArchiveHeader) throws {
+            headerCount += 1
+            guard headerCount <= ClipBookArchiveService.maxArchiveHeaderCount else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
+
+            // Every blob counts, whether it is read or skipped.
+            var headerBytes: UInt64 = 0
+            for field in header {
+                guard case .blob(_, let size, _) = field else {
+                    continue
+                }
+                let (sum, overflow) = headerBytes.addingReportingOverflow(size)
+                guard !overflow, sum <= ClipBookArchiveService.maxArchiveEntryBytes else {
+                    throw ClipBookArchiveError.archiveLimitExceeded
+                }
+                headerBytes = sum
+            }
+            let (total, overflow) = totalBytes.addingReportingOverflow(headerBytes)
+            guard !overflow, total <= ClipBookArchiveService.maxTotalExtractedBytes else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
+            totalBytes = total
+        }
+    }
+
+    private nonisolated struct SingleFileEntry {
+        enum Kind {
+            case file
+            case directory
+            case metadata
+        }
+
+        let kind: Kind
+        let path: String
+        let blobs: [(key: ArchiveHeader.FieldKey, size: UInt64)]
+    }
+
+    private static func posixError(_ error: Errno) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: error.rawValue) ?? .EIO)
+    }
+
+    /// Opens the archive without following a link, checks that it starts with
+    /// the compressed stream's magic, and runs `body` over its entries. The
+    /// decoding runs on one thread, so a damaged stream cannot start a pool of
+    /// workers. Only headers and blobs are read: nothing is extracted by the
+    /// framework, which would follow the archive's own idea of where files go.
+    private static func withDecodedArchiveStream<T>(
+        at archiveURL: URL,
+        _ body: (ArchiveStream) throws -> T
+    ) throws -> T {
+        let archiveName = archiveURL.lastPathComponent
+        let fileDescriptor: FileDescriptor
+        do {
+            fileDescriptor = try FileDescriptor.open(
+                FilePath(archiveURL.path),
+                .readOnly,
+                options: [.noFollow]
+            )
+        } catch let error as Errno {
+            switch error.rawValue {
+            case ELOOP:
+                throw ClipBookArchiveError.invalidAssetPath(archiveName)
+            case ENOENT:
+                throw ClipBookArchiveError.missingFile(archiveName)
+            default:
+                throw posixError(error)
+            }
+        }
+        defer {
+            try? fileDescriptor.close()
+        }
+
+        var archiveStat = stat()
+        guard Darwin.fstat(fileDescriptor.rawValue, &archiveStat) == 0,
+              (archiveStat.st_mode & S_IFMT) == S_IFREG else {
+            throw ClipBookArchiveError.invalidAssetPath(archiveName)
+        }
+
+        var magic = [UInt8](repeating: 0, count: compressedStreamMagic.count)
+        let magicCount: Int
+        do {
+            magicCount = try magic.withUnsafeMutableBytes { rawBuffer in
+                try fileDescriptor.read(fromAbsoluteOffset: 0, into: rawBuffer)
+            }
+        } catch let error as Errno {
+            throw posixError(error)
+        }
+        guard magicCount == compressedStreamMagic.count, magic == compressedStreamMagic else {
+            throw ClipBookArchiveError.corruptedArchive
+        }
+
+        do {
+            return try ArchiveByteStream.withFileStream(fd: fileDescriptor, automaticClose: false) { fileStream in
+                try ArchiveByteStream.withDecompressionStream(readingFrom: fileStream, threadCount: 1) { decompressed in
+                    try ArchiveStream.withDecodeStream(readingFrom: decompressed, threadCount: 1) { decoded in
+                        try body(decoded)
+                    }
+                }
+            }
+        } catch is ArchiveError {
+            throw ClipBookArchiveError.corruptedArchive
+        }
+    }
+
+    /// What an entry is, as far as a single-file archive may hold. A folder, a
+    /// file and the metadata an archiver adds are accepted; a link of any kind,
+    /// a device, a pipe or a socket is not. A header with no fields is ignored.
+    private static func parseEntry(_ header: ArchiveHeader) throws -> SingleFileEntry? {
+        if header.isEmpty {
+            return nil
+        }
+
+        var path: String?
+        var blobs: [(key: ArchiveHeader.FieldKey, size: UInt64)] = []
+        var hasSharedDataCluster = false
+        for field in header {
+            let key = field.key
+            switch field {
+            case .string(_, let value) where key == pathKey:
+                path = value
+            case .blob(_, let size, _):
+                blobs.append((key, size))
+            default:
+                break
+            }
+            switch key.description {
+            case "LNK":
+                throw ClipBookArchiveError.invalidAssetPath(path ?? "")
+            case "HLC", "CLC", "SLC":
+                hasSharedDataCluster = true
+            default:
+                break
+            }
+        }
+
+        guard let type = header.entryType else {
+            throw ClipBookArchiveError.invalidAssetPath(path ?? "")
+        }
+        if type == .metadata {
+            return SingleFileEntry(kind: .metadata, path: path ?? "", blobs: blobs)
+        }
+        guard type == .regularFile || type == .directory,
+              let path,
+              !path.utf8.contains(0) else {
+            throw ClipBookArchiveError.invalidAssetPath(path ?? "")
+        }
+        if type == .directory {
+            return SingleFileEntry(kind: .directory, path: path, blobs: blobs)
+        }
+        // A hard link or a clone is a file that holds no data of its own, and
+        // the data it names is not part of what this reads.
+        if hasSharedDataCluster, !blobs.contains(where: { $0.key == dataKey }) {
+            throw ClipBookArchiveError.invalidAssetPath(path)
+        }
+        return SingleFileEntry(kind: .file, path: path, blobs: blobs)
+    }
+
+    /// Reads one blob a chunk at a time, so no more is held than a chunk, and
+    /// hands each chunk to `consume`.
+    private static func readBlob(
+        key: ArchiveHeader.FieldKey,
+        size: UInt64,
+        from stream: ArchiveStream,
+        consume: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        let chunkSize = 1024 * 1024
+        var buffer = [UInt8](repeating: 0, count: Int(min(size, UInt64(chunkSize))))
+        var remaining = size
+        while remaining > 0 {
+            let count = Int(min(remaining, UInt64(buffer.count)))
+            try buffer.withUnsafeMutableBytes { rawBuffer in
+                try stream.readBlob(key: key, into: UnsafeMutableRawBufferPointer(rebasing: rawBuffer[..<count]))
+            }
+            try buffer.withUnsafeBytes { rawBuffer in
+                try consume(UnsafeRawBufferPointer(rebasing: rawBuffer[..<count]))
+            }
+            remaining -= UInt64(count)
+        }
+    }
+
+    /// Reads the blobs of an entry up to and including its data, handing the
+    /// data to `consume`. Blobs after the data are left for the next header to
+    /// skip, and an entry with no data hands nothing over.
+    private static func readEntryData(
+        of entry: SingleFileEntry,
+        from stream: ArchiveStream,
+        consume: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        guard entry.blobs.contains(where: { $0.key == dataKey }) else {
+            return
+        }
+        for blob in entry.blobs {
+            if blob.key == dataKey {
+                try readBlob(key: blob.key, size: blob.size, from: stream, consume: consume)
+                return
+            }
+            // A blob ahead of the data, such as extended attributes, has to be
+            // read past before the data can be.
+            try readBlob(key: blob.key, size: blob.size, from: stream) { _ in }
+        }
+    }
+
+    /// The bytes of manifest.json, read from the start of a single-file
+    /// archive without extracting anything.
+    private static func readManifestFromSingleFile(at archiveURL: URL) throws -> Data {
+        try withDecodedArchiveStream(at: archiveURL) { stream in
+            var limits = ArchiveHeaderLimits()
+            while let header = try stream.readHeader() {
+                try limits.admit(header)
+                guard let entry = try parseEntry(header),
+                      entry.kind == .file,
+                      entry.path == "manifest.json" else {
+                    continue
+                }
+                guard let dataBlob = entry.blobs.first(where: { $0.key == dataKey }) else {
+                    throw ClipBookArchiveError.corruptedArchive
+                }
+                guard dataBlob.size <= maxManifestBytes else {
+                    throw ClipBookArchiveError.archiveLimitExceeded
+                }
+                var manifestBytes = Data()
+                try readEntryData(of: entry, from: stream) { chunk in
+                    manifestBytes.append(contentsOf: chunk)
+                }
+                return manifestBytes
+            }
+            throw ClipBookArchiveError.missingFile("manifest.json")
+        }
+    }
+
+    /// Writes the files of a single-file archive into the empty folder
+    /// `rootURL`. Each file is created new, without following a link, so an
+    /// entry cannot land on one another entry made, or outside the folder.
+    private static func extractSingleFileArchive(at archiveURL: URL, into rootURL: URL) throws {
+        try withDecodedArchiveStream(at: archiveURL) { stream in
+            var limits = ArchiveHeaderLimits()
+            while let header = try stream.readHeader() {
+                try limits.admit(header)
+                guard let entry = try parseEntry(header) else {
+                    continue
+                }
+                switch entry.kind {
+                case .metadata:
+                    continue
+                case .directory:
+                    // The folder the archive was made from is not part of it.
+                    if entry.path.isEmpty || entry.path == "." {
+                        continue
+                    }
+                    for directoryPath in try extractedDirectoryPaths(
+                        forRelativePath: entry.path,
+                        under: rootURL.path,
+                        includingLeaf: true
+                    ) {
+                        try ensureExtractedDirectory(atPath: directoryPath, relativePath: entry.path)
+                    }
+                case .file:
+                    try extractFileEntry(entry, from: stream, under: rootURL.path)
+                }
+            }
+            guard limits.headerCount > 0 else {
+                throw ClipBookArchiveError.corruptedArchive
+            }
+        }
+    }
+
+    private static func extractedDirectoryPaths(
+        forRelativePath relativePath: String,
+        under rootPath: String,
+        includingLeaf: Bool
+    ) throws -> [String] {
+        let components = try splitValidatedRelativeComponents(relativePath)
+        var paths: [String] = []
+        var currentPath = rootPath
+        for component in includingLeaf ? components[...] : components.dropLast() {
+            currentPath += "/\(component)"
+            paths.append(currentPath)
+        }
+        return paths
+    }
+
+    private static func ensureExtractedDirectory(atPath path: String, relativePath: String) throws {
+        if Darwin.mkdir(path, mode_t(0o700)) == 0 {
+            return
+        }
+        let mkdirErrno = errno
+        guard mkdirErrno == EEXIST else {
+            throw POSIXError(POSIXErrorCode(rawValue: mkdirErrno) ?? .EIO)
+        }
+        var existingStat = stat()
+        guard Darwin.lstat(path, &existingStat) == 0,
+              (existingStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw ClipBookArchiveError.invalidAssetPath(relativePath)
+        }
+    }
+
+    private static func extractFileEntry(
+        _ entry: SingleFileEntry,
+        from stream: ArchiveStream,
+        under rootPath: String
+    ) throws {
+        for directoryPath in try extractedDirectoryPaths(
+            forRelativePath: entry.path,
+            under: rootPath,
+            includingLeaf: false
+        ) {
+            try ensureExtractedDirectory(atPath: directoryPath, relativePath: entry.path)
+        }
+
+        let filePath = rootPath + "/" + entry.path
+        let fileDescriptor: FileDescriptor
+        do {
+            fileDescriptor = try FileDescriptor.open(
+                FilePath(filePath),
+                .writeOnly,
+                options: [.create, .exclusiveCreate, .noFollow],
+                permissions: FilePermissions(rawValue: 0o600)
+            )
+        } catch let error as Errno {
+            // A second entry for a path, including one that differs only in case
+            // or in how an accent is written, finds the first one there.
+            switch error.rawValue {
+            case EEXIST, ELOOP, EISDIR, ENOTDIR:
+                throw ClipBookArchiveError.invalidAssetPath(entry.path)
+            default:
+                throw posixError(error)
+            }
+        }
+
+        var isClosed = false
+        defer {
+            if !isClosed {
+                try? fileDescriptor.close()
+            }
+        }
+        _ = Darwin.fchmod(fileDescriptor.rawValue, mode_t(0o600))
+        do {
+            try readEntryData(of: entry, from: stream) { chunk in
+                _ = try fileDescriptor.writeAll(chunk)
+            }
+            isClosed = true
+            try fileDescriptor.close()
+        } catch let error as Errno {
+            throw posixError(error)
+        }
+    }
+
+    /// Packs the staged archive folder into one compressed file next to
+    /// `archiveURL` and puts it in place. manifest.json comes first, so the
+    /// kind of archive is known from the start of the file.
+    static func packArchive(from stagedArchiveURL: URL, to archiveURL: URL) throws {
+        let siblingURL = archiveURL.deletingLastPathComponent().appendingPathComponent(
+            ".\(archiveURL.lastPathComponent).tmp-\(UUID().uuidString)",
+            isDirectory: false
+        )
+        // Left in place of the old archive when it is swapped out, so this
+        // removes that too.
+        defer {
+            secureRemoveDirectoryTree(at: siblingURL)
+        }
+
+        do {
+            let fileDescriptor = try FileDescriptor.open(
+                FilePath(siblingURL.path),
+                .readWrite,
+                options: [.create, .exclusiveCreate, .noFollow],
+                permissions: FilePermissions(rawValue: 0o600)
+            )
+            var isClosed = false
+            defer {
+                if !isClosed {
+                    try? fileDescriptor.close()
+                }
+            }
+            guard Darwin.fchmod(fileDescriptor.rawValue, mode_t(0o600)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+
+            try ArchiveByteStream.withFileStream(fd: fileDescriptor, automaticClose: false) { fileStream in
+                try ArchiveByteStream.withCompressionStream(
+                    using: .lzfse,
+                    writingTo: fileStream,
+                    blockSize: 65_536,
+                    threadCount: 1
+                ) { compressed in
+                    try ArchiveStream.withEncodeStream(writingTo: compressed, threadCount: 1) { encoded in
+                        try writeStagedEntries(of: stagedArchiveURL, to: encoded)
+                    }
+                }
+            }
+
+            var magic = [UInt8](repeating: 0, count: compressedStreamMagic.count)
+            let magicCount = try magic.withUnsafeMutableBytes { rawBuffer in
+                try fileDescriptor.read(fromAbsoluteOffset: 0, into: rawBuffer)
+            }
+            guard magicCount == compressedStreamMagic.count, magic == compressedStreamMagic else {
+                throw ClipBookArchiveError.corruptedArchive
+            }
+
+            if Darwin.fcntl(fileDescriptor.rawValue, F_FULLFSYNC) != 0 {
+                _ = Darwin.fsync(fileDescriptor.rawValue)
+            }
+            isClosed = true
+            try fileDescriptor.close()
+        } catch let error as Errno {
+            throw posixError(error)
+        } catch is ArchiveError {
+            throw POSIXError(.EIO)
+        }
+
+        try replaceArchiveTarget(at: archiveURL, with: siblingURL)
+    }
+
+    /// Writes the staged files in a fixed order: manifest.json, the tags, the
+    /// history, the folders for assets, then the assets sorted by path.
+    private static func writeStagedEntries(of stagedArchiveURL: URL, to stream: ArchiveStream) throws {
+        let fileManager = FileManager.default
+        for name in [
+            "manifest.json",
+            "tags.json", "tags.json.enc",
+            "history.json", "history.json.enc",
+        ] where fileManager.fileExists(atPath: stagedArchiveURL.appendingPathComponent(name).path) {
+            try writeFileEntry(
+                path: name,
+                from: stagedArchiveURL.appendingPathComponent(name, isDirectory: false),
+                to: stream
+            )
+        }
+
+        for directoryPath in ["assets", "assets/images", "assets/link-previews"] {
+            let header = ArchiveHeader()
+            header.append(.string(key: pathKey, value: directoryPath))
+            header.append(.uint(key: typeKey, value: UInt64(ArchiveHeader.EntryType.directory.rawValue)))
+            header.append(.uint(key: modeKey, value: 0o700))
+            try stream.writeHeader(header)
+        }
+
+        var assetPaths: [String] = []
+        for subdirectory in ["images", "link-previews"] {
+            let directoryURL = stagedArchiveURL.appendingPathComponent("assets/\(subdirectory)", isDirectory: true)
+            for name in try fileManager.contentsOfDirectory(atPath: directoryURL.path) {
+                assetPaths.append("assets/\(subdirectory)/\(name)")
+            }
+        }
+        for assetPath in assetPaths.sorted() {
+            try writeFileEntry(
+                path: assetPath,
+                from: stagedArchiveURL.appendingPathComponent(assetPath, isDirectory: false),
+                to: stream
+            )
+        }
+    }
+
+    private static func writeFileEntry(path: String, from fileURL: URL, to stream: ArchiveStream) throws {
+        let fileDescriptor = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fileDescriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer {
+            _ = Darwin.close(fileDescriptor)
+        }
+
+        var fileStat = stat()
+        guard Darwin.fstat(fileDescriptor, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG else {
+            throw ClipBookArchiveError.invalidAssetPath(path)
+        }
+        let size = UInt64(max(0, fileStat.st_size))
+        guard size <= maxArchiveEntryBytes else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+
+        let header = ArchiveHeader()
+        header.append(.string(key: pathKey, value: path))
+        header.append(.uint(key: typeKey, value: UInt64(ArchiveHeader.EntryType.regularFile.rawValue)))
+        header.append(.uint(key: modeKey, value: 0o600))
+        header.append(.blob(key: dataKey, size: size))
+        try stream.writeHeader(header)
+
+        // The blob has to be exactly as long as the header says, so a file
+        // that changed size while it was read cannot be written.
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var remaining = size
+        while remaining > 0 {
+            let wanted = Int(min(remaining, UInt64(buffer.count)))
+            let bytesRead = buffer.withUnsafeMutableBytes { Darwin.read(fileDescriptor, $0.baseAddress, wanted) }
+            if bytesRead < 0, errno == EINTR {
+                continue
+            }
+            guard bytesRead > 0 else {
+                throw bytesRead < 0
+                    ? POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    : ClipBookArchiveError.corruptedArchive
+            }
+            try buffer.withUnsafeBytes { rawBuffer in
+                try stream.writeBlob(key: dataKey, from: UnsafeRawBufferPointer(rebasing: rawBuffer[..<bytesRead]))
+            }
+            remaining -= UInt64(bytesRead)
+        }
+    }
+
+    // MARK: - Revision History
+
+    /// What a revision of an item is, for deciding whether it holds sensitive
+    /// content. A picture or a file holds no body of its own, so the item
+    /// stands in for it.
+    private nonisolated struct RevisionOwner {
+        let kind: ClipboardKind
+        let text: String?
+        let qrCodeText: String?
+        let filePaths: [String]
+    }
+
+    private static func holdsSecret(_ text: String) -> Bool {
+        text.utf16.count > SensitiveContent.maxEncryptionScanUTF16Length
+            || !SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: false).isEmpty
+    }
+
+    /// Whether a revision holds sensitive content: the revision says so, or the
+    /// user said so, or it looks like it does and the user did not say it does
+    /// not. Applied alike to what an export leaves out and what an import seals.
+    private static func revisionIsSensitive(
+        kind: ClipboardKind,
+        title: String?,
+        text: String?,
+        html: String?,
+        rtfData: Data?,
+        sensitivity: ItemSensitivity?,
+        declaredSensitive: Bool,
+        owner: RevisionOwner
+    ) -> Bool {
+        if sensitivity == .sensitive || declaredSensitive {
+            return true
+        }
+        if sensitivity == .notSensitive {
+            return false
+        }
+        if SensitiveContent.detectsBodySecretAtRest(
+            kind: kind,
+            text: text,
+            qrCodeText: nil,
+            html: html,
+            rtfData: rtfData
+        ) {
+            return true
+        }
+        if let title, holdsSecret(title) {
+            return true
+        }
+        if kind == .image || kind == .file {
+            return SensitiveContent.detectsBodySecretAtRest(
+                kind: owner.kind,
+                text: owner.text,
+                qrCodeText: owner.qrCodeText,
+                html: nil,
+                rtfData: nil
+            ) || owner.filePaths.contains(where: holdsSecret)
+        }
+        return false
+    }
+
+    /// The revisions an export carries, numbered again from the original with
+    /// none missing, or nil when none are left. A revision that expires is
+    /// never exported. An archive without a passphrase also leaves out one that
+    /// holds sensitive content, however the store marked it.
+    static func exportedRevisions(of bundle: ExportBundle, isEncrypted: Bool) -> [ClipBookArchiveRevision]? {
+        let owner = RevisionOwner(
+            kind: bundle.item.kind,
+            text: bundle.item.text,
+            qrCodeText: bundle.item.qrCodeText,
+            filePaths: bundle.item.filePaths
+        )
+        let surviving = bundle.revisions.filter { snapshot in
+            let summary = snapshot.summary
+            guard summary.expiresAt == nil else {
+                return false
+            }
+            return isEncrypted || !revisionIsSensitive(
+                kind: summary.kind,
+                title: summary.title,
+                text: snapshot.text,
+                html: snapshot.html,
+                rtfData: snapshot.rtfData,
+                sensitivity: summary.sensitivity,
+                declaredSensitive: summary.isSensitive,
+                owner: owner
+            )
+        }
+        guard !surviving.isEmpty else {
+            return nil
+        }
+        return surviving.enumerated().map { index, snapshot in
+            let summary = snapshot.summary
+            return ClipBookArchiveRevision(
+                sequence: index,
+                action: index == 0 ? nil : summary.action?.rawValue,
+                transformRawValue: index == 0 ? nil : summary.transformRawValue,
+                createdAt: summary.createdAt,
+                kind: summary.kind.rawValue,
+                title: summary.title,
+                text: snapshot.text,
+                rtfBase64: snapshot.rtfData?.base64EncodedString(),
+                html: snapshot.html,
+                sensitivity: summary.sensitivity?.rawValue,
+                isSensitive: summary.isSensitive ? true : nil
+            )
+        }
+    }
+
+    /// Checks the revisions of an archived item against the caps and against
+    /// what an item can hold, and turns them into what the store takes. Run
+    /// before anything is written. With `dropsSensitiveRevisions`, a revision
+    /// that holds sensitive content is left out here, so it never reaches the
+    /// database.
+    private static func validatedRevisions(
+        for archiveItem: ClipBookArchiveItem,
+        dropsSensitiveRevisions: Bool,
+        totalRevisionCount: inout Int,
+        totalRevisionBytes: inout Int
+    ) throws -> ValidatedRevisions {
+        guard let archiveRevisions = archiveItem.revisions, !archiveRevisions.isEmpty else {
+            return ValidatedRevisions()
+        }
+        guard archiveRevisions.count <= maxRevisionsPerItem else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+        totalRevisionCount += archiveRevisions.count
+        guard totalRevisionCount <= maxTotalRevisions else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+
+        let archiveKind = ClipboardKind(rawValue: archiveItem.kind) ?? .text
+        let owner = RevisionOwner(
+            kind: archiveKind,
+            text: archiveItem.text,
+            qrCodeText: archiveItem.qrCodeText,
+            filePaths: archiveItem.filePaths
+        )
+
+        var snapshots: [ClipboardRevisionSnapshot] = []
+        for (index, revision) in archiveRevisions.enumerated() {
+            guard revision.sequence == index,
+                  let revisionKind = ClipboardKind(rawValue: revision.kind) else {
+                throw ClipBookArchiveError.corruptedArchive
+            }
+            // A picture or a file keeps no body in a revision, and a revision
+            // of one is of the same kind.
+            let holdsNoBody = archiveKind == .image || archiveKind == .file
+                || revisionKind == .image || revisionKind == .file
+            if holdsNoBody {
+                guard revisionKind == archiveKind,
+                      revision.text == nil, revision.html == nil, revision.rtfBase64 == nil else {
+                    throw ClipBookArchiveError.corruptedArchive
+                }
+            }
+            var rtfData: Data?
+            if let rtfBase64 = revision.rtfBase64 {
+                guard let decoded = Data(base64Encoded: rtfBase64) else {
+                    throw ClipBookArchiveError.corruptedArchive
+                }
+                rtfData = decoded
+            }
+
+            let payloadBytes = (revision.title?.utf8.count ?? 0)
+                + (revision.text?.utf8.count ?? 0)
+                + (revision.html?.utf8.count ?? 0)
+                + (rtfData?.count ?? 0)
+            guard payloadBytes <= maxRevisionPayloadBytes else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
+            totalRevisionBytes += payloadBytes
+            guard totalRevisionBytes <= maxTotalRevisionBytes else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
+
+            let sensitivity = revision.sensitivity.flatMap(ItemSensitivity.init(rawValue:))
+            let isSensitive = revisionIsSensitive(
+                kind: revisionKind,
+                title: revision.title,
+                text: revision.text,
+                html: revision.html,
+                rtfData: rtfData,
+                sensitivity: sensitivity,
+                declaredSensitive: revision.isSensitive == true,
+                owner: owner
+            )
+            if dropsSensitiveRevisions && isSensitive {
+                continue
+            }
+
+            let action = index == 0 ? nil : revision.action.flatMap(ClipboardModificationAction.init(rawValue:))
+            let byteSize = holdsNoBody
+                ? archiveItem.byteSize
+                : (revisionKind == .richText ? (rtfData?.count ?? 0) + (revision.html?.utf8.count ?? 0) : 0)
+                    + (revision.text?.utf8.count ?? 0)
+            snapshots.append(ClipboardRevisionSnapshot(
+                summary: ClipboardRevisionSummary(
+                    sequence: snapshots.count,
+                    action: action,
+                    transformRawValue: boundedTransformRawValue(revision.transformRawValue, for: action),
+                    createdAt: revision.createdAt,
+                    kind: revisionKind,
+                    title: revision.title,
+                    byteSize: byteSize,
+                    preview: holdsNoBody ? nil : GRDBHistoryStore.revisionPreview(of: revision.text),
+                    isSensitive: isSensitive,
+                    sensitivity: sensitivity,
+                    expiresAt: nil
+                ),
+                text: revision.text,
+                html: revision.html,
+                rtfData: rtfData
+            ))
+        }
+
+        guard let newest = snapshots.last else {
+            return ValidatedRevisions()
+        }
+        let lastAction = archiveItem.lastAction.flatMap(ClipboardModificationAction.init(rawValue:))
+        return ValidatedRevisions(
+            snapshots: snapshots,
+            modifiedAt: archiveItem.modifiedAt ?? newest.summary.createdAt,
+            lastAction: lastAction,
+            lastTransformRawValue: boundedTransformRawValue(archiveItem.lastTransformRawValue, for: lastAction)
+        )
+    }
+
+    // The name of a text transform is a short identifier, and only a transform
+    // has one.
+    private static func boundedTransformRawValue(
+        _ rawValue: String?,
+        for action: ClipboardModificationAction?
+    ) -> String? {
+        guard action == .transform, let rawValue, rawValue.utf8.count <= 128 else {
+            return nil
+        }
+        return rawValue
+    }
+
     // MARK: - Low-Level Filesystem & Formatting Utilities
 
-    static func makeEncoder(prettyPrinted: Bool = true) -> JSONEncoder {
+    static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = prettyPrinted ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         return encoder
     }
 
@@ -1464,31 +2553,134 @@ nonisolated final class ClipBookArchiveService: Sendable {
         try ImageAssetStore.writeExclusivePrivateFile(data, to: destinationURL, sync: sync)
     }
 
-    static func swapStagedArchive(at stagedArchiveURL: URL, into archiveURL: URL) throws {
-        var existingStat = stat()
-        let targetExists = Darwin.lstat(archiveURL.path, &existingStat) == 0
-        if targetExists && (existingStat.st_mode & S_IFMT) == S_IFLNK {
-            throw ClipBookArchiveError.invalidAssetPath(archiveURL.path)
+    /// Puts the staged file or folder in place of whatever is at the destination,
+    /// keeping its permissions. `FileManager.replaceItemAt` does neither, and it
+    /// cannot replace a file with a folder or a folder with a file, which is
+    /// what an archive written in the other layout is. A symbolic link at the
+    /// destination is refused. The displaced item is removed securely.
+    static func replaceArchiveTarget(
+        at destinationURL: URL,
+        with stagedURL: URL,
+        allowsRenameSwap: Bool = true
+    ) throws {
+        let destinationPath = destinationURL.path
+        let stagedPath = stagedURL.path
+        let fallbackErrnos: Set<Int32> = [ENOTSUP, EINVAL, ENOSYS]
+
+        var destinationStat = stat()
+        if Darwin.lstat(destinationPath, &destinationStat) != 0 {
+            guard errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if Darwin.renamex_np(stagedPath, destinationPath, UInt32(RENAME_EXCL)) == 0 {
+                return
+            }
+            let renameErrno = errno
+            if fallbackErrnos.contains(renameErrno) {
+                if Darwin.rename(stagedPath, destinationPath) == 0 {
+                    return
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard renameErrno == EEXIST else {
+                throw POSIXError(POSIXErrorCode(rawValue: renameErrno) ?? .EIO)
+            }
+            // Something took the place in the meantime, so replace that.
+            guard Darwin.lstat(destinationPath, &destinationStat) == 0 else {
+                if Darwin.rename(stagedPath, destinationPath) == 0 {
+                    return
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        if (destinationStat.st_mode & S_IFMT) == S_IFLNK {
+            throw ClipBookArchiveError.invalidAssetPath(destinationURL.lastPathComponent)
         }
 
-        let fileManager = FileManager.default
-        if targetExists || fileManager.fileExists(atPath: archiveURL.path) {
-            _ = try fileManager.replaceItemAt(archiveURL, withItemAt: stagedArchiveURL)
-        } else {
-            try fileManager.moveItem(at: stagedArchiveURL, to: archiveURL)
+        if allowsRenameSwap {
+            if Darwin.renamex_np(stagedPath, destinationPath, UInt32(RENAME_SWAP)) == 0 {
+                // The staged path now holds what was there before.
+                secureRemoveDirectoryTree(at: stagedURL)
+                return
+            }
+            let swapErrno = errno
+            // A file for a folder or the reverse is the usual case when an
+            // archive changes layout, and a volume that cannot swap says so
+            // in one of these ways. Anything else leaves the destination as it was.
+            let moveInsteadErrnos = fallbackErrnos.union([EISDIR, ENOTDIR, ENOTEMPTY])
+            guard moveInsteadErrnos.contains(swapErrno) else {
+                throw POSIXError(POSIXErrorCode(rawValue: swapErrno) ?? .EIO)
+            }
         }
-        _ = Darwin.chmod(archiveURL.path, mode_t(0o700))
+
+        var stagedStat = stat()
+        guard Darwin.lstat(stagedPath, &stagedStat) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let neitherIsDirectory = (stagedStat.st_mode & S_IFMT) != S_IFDIR
+            && (destinationStat.st_mode & S_IFMT) != S_IFDIR
+        if neitherIsDirectory {
+            if Darwin.rename(stagedPath, destinationPath) == 0 {
+                return
+            }
+            let renameErrno = errno
+            guard renameErrno == EISDIR || renameErrno == ENOTDIR || renameErrno == ENOTEMPTY else {
+                throw POSIXError(POSIXErrorCode(rawValue: renameErrno) ?? .EIO)
+            }
+        }
+
+        let backupURL = destinationURL.deletingLastPathComponent().appendingPathComponent(
+            ".\(destinationURL.lastPathComponent).backup-\(UUID().uuidString)",
+            isDirectory: false
+        )
+        guard Darwin.rename(destinationPath, backupURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if Darwin.rename(stagedPath, destinationPath) != 0 {
+            let moveErrno = errno
+            _ = Darwin.rename(backupURL.path, destinationPath)
+            throw POSIXError(POSIXErrorCode(rawValue: moveErrno) ?? .EIO)
+        }
+        secureRemoveDirectoryTree(at: backupURL)
     }
 
     static func secureRemoveDirectoryTree(at rootURL: URL) {
         ImageAssetStore.secureRemoveItem(at: rootURL)
     }
 
-    static func readRegularFileNoFollow(at url: URL, relativePath: String) throws -> Data {
+    private static let stagingDirectoryPrefixes = [".export-staging-", ".import-extract-", ".import-rollback-"]
+
+    /// Removes the folders an export or import left in `supportDirectory` when
+    /// it did not finish. It must run only while no archive operation does,
+    /// which is when the store opens. Only direct children that are folders
+    /// with one of the staging prefixes are removed; a link is never followed.
+    static func sweepLeftoverStagingDirectories(in supportDirectory: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: supportDirectory.path) else {
+            return
+        }
+        for name in names where stagingDirectoryPrefixes.contains(where: { name.hasPrefix($0) }) {
+            let url = supportDirectory.appendingPathComponent(name, isDirectory: true)
+            var entryStat = stat()
+            guard Darwin.lstat(url.path, &entryStat) == 0,
+                  (entryStat.st_mode & S_IFMT) == S_IFDIR else {
+                continue
+            }
+            secureRemoveDirectoryTree(at: url)
+        }
+    }
+
+    static func readRegularFileNoFollow(
+        at url: URL,
+        relativePath: String,
+        maxBytes: UInt64 = maxArchiveEntryBytes,
+        readBudget: ArchiveReadBudget? = nil
+    ) throws -> Data {
         var data = Data()
         try streamRegularFileNoFollow(
             at: url,
             relativePath: relativePath,
+            maxBytes: maxBytes,
+            readBudget: readBudget,
             makeOpenOrReadError: { err in POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO) },
             reserveCapacity: { data.reserveCapacity($0) },
             onChunk: { chunk in
@@ -1505,6 +2697,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
         try streamRegularFileNoFollow(
             at: url,
             relativePath: relativePath,
+            maxBytes: maxArchiveEntryBytes,
+            readBudget: nil,
             makeOpenOrReadError: { _ in ClipBookArchiveError.corruptedEncryptedArchive(relativePath) },
             onChunk: { chunk in
                 hasher.update(bufferPointer: chunk)
@@ -1517,6 +2711,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
     private static func streamRegularFileNoFollow(
         at url: URL,
         relativePath: String,
+        maxBytes: UInt64,
+        readBudget: ArchiveReadBudget?,
         makeOpenOrReadError: (_ errnoValue: Int32) -> Error,
         reserveCapacity: (_ byteSize: Int) -> Void = { _ in },
         onChunk: (UnsafeRawBufferPointer) -> Void
@@ -1539,15 +2735,31 @@ nonisolated final class ClipBookArchiveService: Sendable {
             throw ClipBookArchiveError.invalidAssetPath(relativePath)
         }
 
-        reserveCapacity(max(0, Int(clamping: fileStat.st_size)))
+        // The size is checked before anything is reserved for it, and the bytes
+        // actually read are counted too, since a file can grow while it is read.
+        let declaredSize = UInt64(max(0, fileStat.st_size))
+        guard declaredSize <= maxBytes else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+        try readBudget?.consume(declaredSize)
+        reserveCapacity(Int(declaredSize))
 
         let chunkSize = 64 * 1024
         var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var totalRead: UInt64 = 0
         try buffer.withUnsafeMutableBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress else { return }
             while true {
                 let bytesRead = Darwin.read(fd, baseAddress, chunkSize)
                 if bytesRead > 0 {
+                    let previousTotal = totalRead
+                    totalRead += UInt64(bytesRead)
+                    guard totalRead <= maxBytes else {
+                        throw ClipBookArchiveError.archiveLimitExceeded
+                    }
+                    if totalRead > declaredSize {
+                        try readBudget?.consume(totalRead - max(previousTotal, declaredSize))
+                    }
                     onChunk(UnsafeRawBufferPointer(start: baseAddress, count: bytesRead))
                 } else if bytesRead == 0 {
                     break
