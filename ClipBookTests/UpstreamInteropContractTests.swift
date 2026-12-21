@@ -41,6 +41,7 @@ enum UpstreamInteropStubs {
         "copyToClipboardAfterMerge",
         "copyAndMergeSeparator",
         "multiPasteKey",
+        "multiPasteSequences",
         "showPreviewForLinks",
         "highlightCodeSyntax",
         "showCommandNumberShortcut",
@@ -151,6 +152,17 @@ enum UpstreamInteropStubs {
         case dark
     }
 
+    struct UpstreamPasteInterItemStepStub: Codable, Equatable {
+        var key: String?
+        var text: String?
+    }
+
+    struct UpstreamPasteInterItemSequenceStub: Codable, Equatable {
+        var id: String
+        var name: String
+        var steps: [UpstreamPasteInterItemStepStub]
+    }
+
     struct UpstreamAppPreferencesStub: Codable, Equatable {
         var appearance: UpstreamAppAppearanceStub
         var language: String
@@ -186,6 +198,7 @@ enum UpstreamInteropStubs {
         var copyToClipboardAfterMerge: Bool
         var copyAndMergeSeparator: String
         var multiPasteKey: String
+        var multiPasteSequences: [UpstreamPasteInterItemSequenceStub]
         var showPreviewForLinks: Bool
         var highlightCodeSyntax: Bool
         var showCommandNumberShortcut: Bool
@@ -454,7 +467,7 @@ struct UpstreamInteropContractTests {
                 == ["newLine", "space", "comma", "empty"]
         )
         #expect(
-            Set(PasteInterItemAction.allCases.map(\.rawValue))
+            PasteInterItemSequence.presets.map(\.id)
                 == ["none", "returnKey", "shiftReturn", "keyUp", "keyDown", "tab", "space", "commaSpace"]
         )
         #expect(
@@ -469,6 +482,8 @@ struct UpstreamInteropContractTests {
         #expect(upstreamStub.singleClickAction == "select")
         #expect(upstreamStub.copyAndMergeSeparator == "newLine")
         #expect(upstreamStub.multiPasteKey == "shiftReturn")
+        #expect(upstreamStub.multiPasteSequences.map(\.id) == PasteInterItemSequence.presets.map(\.id))
+        #expect(upstreamStub.multiPasteSequences.last?.steps == [UpstreamInteropStubs.UpstreamPasteInterItemStepStub(key: nil, text: ", ")])
         #expect(upstreamStub.doubleClickAction == "paste")
         #expect(upstreamStub.numberKeyAction == "paste")
         #expect(upstreamStub.hasClearedLegacyPauseShortcut)

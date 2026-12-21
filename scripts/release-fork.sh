@@ -505,6 +505,10 @@ xcodebuild -resolvePackageDependencies \
 GENERATE_APPCAST="$(resolve_sparkle_tool generate_appcast)"
 SIGN_UPDATE="$(resolve_sparkle_tool sign_update)"
 
+# Explicit module builds cache the system modules per compiler command line,
+# which includes the width of the terminal (-fmessage-length). After the
+# terminal is resized, the cache holds two variants of a module and the
+# dependency scanner fails with "unexpected variant during dependency scanning".
 xcodebuild archive \
   -project "$PROJECT_PATH" \
   -scheme "$SCHEME" \
@@ -517,6 +521,8 @@ xcodebuild archive \
   ONLY_ACTIVE_ARCH=NO \
   MARKETING_VERSION="$MARKETING_VERSION" \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+  SWIFT_ENABLE_EXPLICIT_MODULES=NO \
+  CLANG_ENABLE_EXPLICIT_MODULES=NO \
   CODE_SIGN_STYLE=Manual \
   DEVELOPMENT_TEAM="" \
   CODE_SIGN_IDENTITY="-"
