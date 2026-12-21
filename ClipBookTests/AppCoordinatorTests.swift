@@ -369,7 +369,11 @@ extension SharedProcessStateTests {
             #expect(merged.kind == .link)
             #expect(!merged.isContentLoaded)
             #expect(merged.storedContentKey != nil)
-            #expect(harness.model.items.filter { $0.kind == .link && $0.hasSameContent(as: merged) }.count == 1)
+            // The list holds what the store holds, so the older link item with the same
+            // content, which the merge did not delete, stays in it.
+            let storedIDs = Set(try harness.historyStore.fetchAll().map(\.id))
+            #expect(Set(harness.model.items.map(\.id)) == storedIDs)
+            #expect(harness.model.items.filter { $0.kind == .link && $0.hasSameContent(as: merged) }.count == 2)
         }
 
         @Test

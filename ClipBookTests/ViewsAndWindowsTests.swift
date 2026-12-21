@@ -3463,9 +3463,11 @@ extension SharedProcessStateTests {
             let rowCount = window.list.tableRows.count
 
             // Copying an older item again lists the new copy first, where the selected item was, and
-            // selects it. The rows stay the same, and so does the selected row.
+            // selects it. The rows stay the same, and so does the selected row. The store
+            // gives a copy of content it holds the ID of the item it already has.
             let older = window.nonFavorites[49]
             let recopy = ClipboardItem.fixture(
+                id: older.id,
                 text: older.text,
                 copiedAt: ViewportWindow.base.addingTimeInterval(200)
             )

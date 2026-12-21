@@ -2984,7 +2984,23 @@ final class AppCoordinator: ObservableObject {
       // change without knowing it.
       purgeSessionUndoEntries(for: [item.id])
       finishTrackedChange(from: previousItem, to: updatedItem)
-    case .updated(
+    case .updated(let previousItem, let updatedItem, _, _, _, _, _, _, _):
+      finishTrackedChange(from: previousItem, to: updatedItem)
+      let entry = Self.sessionUndoEntry(for: outcome, action: action, transformRawValue: transformRawValue)
+      if let entry {
+        registerSessionRevisionUndo(entry)
+      }
+      deleteExpiredItemsIfNeeded(after: updatedItem, entry: entry)
+    }
+  }
+
+  /// The undo step of a change the store recorded, or nil for any other outcome.
+  private static func sessionUndoEntry(
+    for outcome: ClipMutationOutcome,
+    action: ClipboardModificationAction,
+    transformRawValue: String?
+  ) -> SessionRevisionUndoEntry? {
+    guard case .updated(
       let previousItem,
       let updatedItem,
       let previousAction,
@@ -2994,24 +3010,23 @@ final class AppCoordinator: ObservableObject {
       let postConfidentialContentKey,
       let recordedSequence,
       let evictedRevisions
-    ):
-      finishTrackedChange(from: previousItem, to: updatedItem)
-      let entry = SessionRevisionUndoEntry.change(
-        action: action,
-        transformRawValue: transformRawValue,
-        previousItem: previousItem,
-        item: updatedItem,
-        previousAction: previousAction,
-        previousTransformRawValue: previousTransformRawValue,
-        previousSnapshot: previousSnapshot,
-        postPayload: postPayload,
-        postConfidentialContentKey: postConfidentialContentKey,
-        recordedSequence: recordedSequence,
-        evictedRevisions: evictedRevisions
-      )
-      registerSessionRevisionUndo(entry)
-      deleteExpiredItemsIfNeeded(after: updatedItem, entry: entry)
+    ) = outcome else {
+      return nil
     }
+
+    return SessionRevisionUndoEntry.change(
+      action: action,
+      transformRawValue: transformRawValue,
+      previousItem: previousItem,
+      item: updatedItem,
+      previousAction: previousAction,
+      previousTransformRawValue: previousTransformRawValue,
+      previousSnapshot: previousSnapshot,
+      postPayload: postPayload,
+      postConfidentialContentKey: postConfidentialContentKey,
+      recordedSequence: recordedSequence,
+      evictedRevisions: evictedRevisions
+    )
   }
 
   /// What follows the store changing an item the user changed, restored or
@@ -4737,6 +4752,25 @@ extension AppCoordinator: PasteboardMonitorDelegate {
     didCapture item: ClipboardItem,
     updatedItems: [ClipboardItem]
   ) {
+    pasteboardMonitor(monitor, didCapture: item, updatedItems: updatedItems, mutationOutcome: nil)
+  }
+
+  func pasteboardMonitor(
+    _ monitor: PasteboardMonitor,
+    didCapture item: ClipboardItem,
+    updatedItems: [ClipboardItem],
+    mutationOutcome: ClipMutationOutcome?
+  ) {
+    if let mutationOutcome {
+      didMergeCopy(into: item, outcome: mutationOutcome)
+      return
+    }
+
+    // A copy that brought an item back from the Trash starts it over, so the
+    // steps it had before it was deleted no longer apply.
+    if !item.isModified && !item.hasRevisions {
+      purgeSessionUndoEntries(for: [item.id])
+    }
     let previous = model.items.first(where: { $0.id == item.id })
       ?? model.trashedItems.first(where: { $0.id == item.id })
     if let previous {
@@ -4769,6 +4803,91 @@ extension AppCoordinator: PasteboardMonitorDelegate {
     resetPasteNextPointer()
     alertIfSuspiciousUnicode(in: item)
     capturedClipboardItems.send(item)
+  }
+
+  /// A copy merged into an item that is already in the history. The store
+  /// changed that item before this ran, and the item may have changed, moved to
+  /// the Trash or been deleted since, so the live header is read again.
+  private func didMergeCopy(into item: ClipboardItem, outcome: ClipMutationOutcome) {
+    applyPendingLinkPreviewModelUpdates()
+    let liveHeader: ClipboardItem
+    do {
+      guard let header = try historyStore.fetchActiveItemHeader(id: item.id) else {
+        // The item was deleted or trashed before the merge arrived. The merge
+        // is not an undo step, so older steps of the item no longer apply, and
+        // the preview files the merge left without an owner go.
+        purgeSessionUndoEntries(for: [item.id])
+        switch outcome {
+        case .updated(let previousItem, _, _, _, _, _, _, _, _), .updatedWithoutRecord(let previousItem, _):
+          if previousItem.linkPreviewDetails != nil {
+            cancelLinkPreviewTask(for: item.id)
+            removeLinkPreviewFiles(for: previousItem)
+          }
+        case .unchanged:
+          break
+        }
+        return
+      }
+
+      liveHeader = header
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+      return
+    }
+
+    var undoEntry: SessionRevisionUndoEntry?
+    switch outcome {
+    case .unchanged:
+      break
+    case .updatedWithoutRecord(let previousItem, _):
+      // Nothing was kept to go back to, so older steps no longer apply.
+      purgeSessionUndoEntries(for: [item.id])
+      finishTrackedChange(from: previousItem, to: liveHeader)
+    case .updated(let previousItem, _, _, _, _, _, _, _, _):
+      finishTrackedChange(from: previousItem, to: liveHeader)
+      undoEntry = Self.sessionUndoEntry(for: outcome, action: .copyAndMerge, transformRawValue: nil)
+    }
+    model.insert(liveHeader)
+    applyRetention()
+
+    // Another change may have come in between, and a step registered now would
+    // sit after it on the undo stack and undo the two in the wrong order. The
+    // merge then has no step, so older steps would undo over it unknowingly
+    // and are dropped.
+    if let entry = undoEntry {
+      if Self.header(liveHeader, matchesStateOf: entry.postItem) {
+        registerSessionRevisionUndo(entry)
+      } else {
+        purgeSessionUndoEntries(for: [item.id])
+        undoEntry = nil
+      }
+    }
+    deleteExpiredItemsIfNeeded(after: liveHeader, entry: undoEntry)
+    resetPasteNextPointer()
+    alertIfSuspiciousUnicode(in: itemToScanForSuspiciousUnicode(liveHeader))
+    capturedClipboardItems.send(liveHeader)
+  }
+
+  private static func header(_ header: ClipboardItem, matchesStateOf item: ClipboardItem) -> Bool {
+    header.modifiedAt == item.modifiedAt
+      && header.revisionCount == item.revisionCount
+      && header.sensitivity == item.sensitivity
+      && header.storedContentKey == item.storedContentKey
+      && header.kind == item.kind
+      && header.title == item.title
+  }
+
+  /// A merged body can run past what a row keeps of it, and a hidden character
+  /// may sit past that, so its body is read when the check needs it.
+  private func itemToScanForSuspiciousUnicode(_ item: ClipboardItem) -> ClipboardItem {
+    guard model.forkPreferences.warnsAboutSuspiciousUnicode,
+          !item.isContentLoaded,
+          !item.hasCompleteTextPreview,
+          let loaded = try? loadingContent(of: item, scope: .body) else {
+      return item
+    }
+
+    return loaded
   }
 
   // A copy holding suspicious hidden characters plays the alert sound instead of

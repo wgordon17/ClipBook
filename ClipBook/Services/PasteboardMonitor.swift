@@ -506,7 +506,39 @@ final class PasteboardMonitor {
 
     private func mergeCopiedItem(_ item: ClipboardItem) throws {
         guard let targetItem = try copyAndMergeTargetItem(),
-              let mergedItem = try copyAndMergedItem(sourceItem: item, targetItem: targetItem) else {
+              copyAndMergeText(for: targetItem) != nil,
+              copyAndMergeText(for: item) != nil else {
+            try capture(item)
+            return
+        }
+
+        // Read before the store opens its transaction, which the change runs in.
+        let tagNamesByID = Dictionary(
+            try historyStore.fetchTags().map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let separator = copyAndMergeSeparator()
+        let treatsDigitNumbersAsColor = preferences.treatDigitNumbersAsColor
+        var mergedTextForClipboard: String?
+        guard let outcome = try historyStore.applyTrackedMutation(
+            to: targetItem.id,
+            action: .copyAndMerge,
+            transformRawValue: nil,
+            limit: RevisionHistoryLimit(rawValue: forkPreferences.revisionHistoryLimit),
+            modifiedAt: item.copiedAt,
+            convertingExternalAssets: false,
+            marksConfidentialContent: item.sensitivity == .sensitive,
+            mutating: { updated in
+                mergedTextForClipboard = Self.merge(
+                    sourceItem: item,
+                    into: &updated,
+                    separator: separator,
+                    tagNamesByID: tagNamesByID,
+                    treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+                )
+            }
+        ) else {
+            // The target left the history in the meantime.
             try capture(item)
             return
         }
@@ -514,7 +546,23 @@ final class PasteboardMonitor {
         defer {
             discardPendingCaptureResources(for: item.id)
         }
-        try saveMergedItem(mergedItem)
+        let mergedItem: ClipboardItem
+        switch outcome {
+        case .unchanged(let unchangedItem):
+            mergedItem = unchangedItem
+        case .updatedWithoutRecord(_, let updatedItem):
+            mergedItem = updatedItem
+        case .updated(_, let updatedItem, _, _, _, _, _, _, _):
+            mergedItem = updatedItem
+        }
+        // The item the store returns holds no body, so the text to copy is the
+        // one the merge made.
+        if preferences.copyToClipboardAfterMerge,
+           let text = mergedTextForClipboard {
+            copyMergedTextToClipboard(text, isConcealed: SensitiveContent.shouldEncryptAtRest(mergedItem))
+            lastChangeCount = pasteboard.changeCount
+        }
+        notifyCapture(mergedItem, updatedItems: [], mutationOutcome: outcome)
     }
 
     @discardableResult
@@ -676,22 +724,21 @@ final class PasteboardMonitor {
         }
     }
 
-    private func saveMergedItem(_ mergedItem: ClipboardItem) throws {
-        let saved = try historyStore.saveAndReconcileItem(mergedItem, convertingExternalAssets: true)
-        if preferences.copyToClipboardAfterMerge,
-           let text = saved.text {
-            copyMergedTextToClipboard(text, isConcealed: SensitiveContent.shouldEncryptAtRest(saved))
-            lastChangeCount = pasteboard.changeCount
-        }
-        notifyCapture(saved, updatedItems: [])
-    }
-
-    private func notifyCapture(_ item: ClipboardItem, updatedItems: [ClipboardItem]) {
+    private func notifyCapture(
+        _ item: ClipboardItem,
+        updatedItems: [ClipboardItem],
+        mutationOutcome: ClipMutationOutcome? = nil
+    ) {
         Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
-            delegate?.pasteboardMonitor(self, didCapture: item, updatedItems: updatedItems)
+            delegate?.pasteboardMonitor(
+                self,
+                didCapture: item,
+                updatedItems: updatedItems,
+                mutationOutcome: mutationOutcome
+            )
         }
     }
 
@@ -699,22 +746,29 @@ final class PasteboardMonitor {
         try historyStore.fetchMostRecentItem { !$0.isFavorite && !$0.isCorruptPlaceholder }
     }
 
-    private func copyAndMergedItem(sourceItem: ClipboardItem, targetItem: ClipboardItem) throws -> ClipboardItem? {
-        var targetItem = targetItem
-        guard let targetText = copyAndMergeText(for: targetItem),
-              let copiedText = copyAndMergeText(for: sourceItem) else {
+    /// Appends the copied text to the item the copy is merged into, and returns
+    /// the merged text, or nil when either side has no text to merge. It reads
+    /// nothing outside the two items, as the store runs it inside a transaction.
+    private static func merge(
+        sourceItem: ClipboardItem,
+        into targetItem: inout ClipboardItem,
+        separator: String,
+        tagNamesByID: [Int: String],
+        treatsDigitNumbersAsColor: Bool
+    ) -> String? {
+        guard let targetText = mergeableText(of: targetItem),
+              let copiedText = mergeableText(of: sourceItem) else {
             return nil
         }
 
-        let mergedText = targetText + copyAndMergeSeparator() + copiedText
-        let tagNamesByID = Dictionary(uniqueKeysWithValues: try historyStore.fetchTags().map { ($0.id, $0.name) })
+        let mergedText = targetText + separator + copiedText
         targetItem.text = mergedText
         targetItem.removeFormatting()
         targetItem.assetPath = nil
         targetItem.filePaths = []
         targetItem.kind = ClipboardKind.classifyText(
             mergedText,
-            treatDigitNumbersAsColor: preferences.treatDigitNumbersAsColor
+            treatDigitNumbersAsColor: treatsDigitNumbersAsColor
         )
         targetItem.copiedAt = sourceItem.copiedAt
         targetItem.byteSize = mergedText.utf8.count
@@ -731,10 +785,14 @@ final class PasteboardMonitor {
             targetItem.expiresAt = min(targetItem.expiresAt ?? sourceExpiry, sourceExpiry)
         }
         targetItem = targetItem.rebuildingSearchText(tagNames: targetItem.tags.compactMap { tagNamesByID[$0] })
-        return targetItem
+        return mergedText
     }
 
     private func copyAndMergeText(for item: ClipboardItem) -> String? {
+        Self.mergeableText(of: item)
+    }
+
+    private static func mergeableText(of item: ClipboardItem) -> String? {
         switch item.kind {
         case .text, .richText, .link, .email, .color:
             return item.text
