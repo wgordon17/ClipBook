@@ -41,13 +41,12 @@ enum AppCoordinatorTests {
 
         @Test
         @MainActor
-        func systemBootTimeIsBeforeNowAndNotAfterTheUptimeEstimate() {
+        func systemBootTimeIsAfterTheEpochAndBeforeNow() {
+            // Not compared with `now - systemUptime`: the wall clock drifts from the
+            // uptime clock while the Mac is awake, so the gap depends on the host.
             let boot = AppCoordinator.systemBootTime()
-            let now = Date()
             #expect(boot.timeIntervalSince1970 > 0)
-            #expect(boot < now)
-            // Uptime pauses during sleep, so `now - uptime` is never earlier than the real boot time.
-            #expect(boot.timeIntervalSince1970 <= now.timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime + 1)
+            #expect(boot < Date())
         }
 
         @Test
@@ -158,7 +157,7 @@ enum AppCoordinatorTests {
         }
 
         /// The legacy estimate runs ahead of the real boot time by the time spent
-        /// asleep, so without a restart it never looks like a reboot.
+        /// asleep, so sleep without a restart does not look like a reboot.
         @Test
         @MainActor
         func firstLaunchAfterUpdateIgnoresSleepInTheLegacyBootTime() throws {
@@ -177,6 +176,53 @@ enum AppCoordinatorTests {
 
             #expect(harness.model.items.map(\.id) == [item.id])
             #expect(harness.preferencesStore.lastKnownKernelBootTime() == 1_700_000_000)
+        }
+
+        /// While the Mac is awake the wall clock drifts from the uptime clock, so the
+        /// legacy estimate can fall more than the reboot threshold before
+        /// `kern.boottime`. The current estimate carries the drift accumulated since
+        /// boot, which changes slowly, so without a restart it is still not a reboot.
+        @Test
+        @MainActor
+        func firstLaunchAfterUpdateIgnoresDriftInTheLegacyBootTime() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.preferences.clearHistoryOnReboot = true
+            let item = ClipboardItem.fixture(text: "Survives the update")
+            try harness.seedHistory([item])
+            // Written by the earlier build after its clock drifted 120 s from uptime.
+            harness.preferencesStore.userDefaults.set(1_699_999_880.0, forKey: PreferencesStore.legacyUptimeBootTimeKey)
+
+            harness.coordinator.clearHistoryAfterRebootIfNeeded(
+                kernelBootTime: 1_700_000_000,
+                uptimeRelativeBootTime: 1_699_999_885
+            )
+
+            #expect(harness.model.items.map(\.id) == [item.id])
+            #expect(harness.preferencesStore.lastKnownKernelBootTime() == 1_700_000_000)
+        }
+
+        /// A legacy estimate that drifted before a restart is still a reboot: the new
+        /// boot is later than it on both clocks.
+        @Test
+        @MainActor
+        func firstLaunchAfterUpdateDetectsARebootFromADriftedLegacyBootTime() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            harness.model.preferences.clearHistoryOnReboot = true
+            let item = ClipboardItem.fixture(text: "From before the restart")
+            try harness.seedHistory([item])
+            harness.preferencesStore.userDefaults.set(1_699_999_880.0, forKey: PreferencesStore.legacyUptimeBootTimeKey)
+
+            harness.coordinator.clearHistoryAfterRebootIfNeeded(
+                kernelBootTime: 1_700_100_000,
+                uptimeRelativeBootTime: 1_700_100_000
+            )
+
+            #expect(harness.model.items.isEmpty)
+            #expect(harness.preferencesStore.lastKnownKernelBootTime() == 1_700_100_000)
         }
     }
 
