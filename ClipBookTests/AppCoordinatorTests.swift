@@ -265,6 +265,47 @@ enum AppCoordinatorTests {
             #expect(harness.coordinator.historyItemsForPasteNext(in: favorites).map(\.id) == favorites.map(\.id))
             #expect(harness.coordinator.historyItemsForPasteNext(in: []).isEmpty)
         }
+
+        @Test
+        @MainActor
+        func followsTheSelectedItemOnlyWhenTheHistorySelectionIsLastSelected() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+            let favorite = ClipboardItem.fixture(text: "Fav1", copiedAt: baseDate.addingTimeInterval(300), isFavorite: true)
+            let newer = ClipboardItem.fixture(text: "NonFav1", copiedAt: baseDate.addingTimeInterval(200))
+            let older = ClipboardItem.fixture(text: "NonFav2", copiedAt: baseDate.addingTimeInterval(100))
+            try harness.seedHistory([favorite, newer, older])
+            harness.model.preferences.pinFavoritesToTop = true
+            harness.coordinator.resetPasteNextPointer()
+
+            func nextPasteItem() -> ClipboardItem? {
+                let candidates = harness.coordinator.historyItemsForPasteNext(in: harness.model.filteredHistoryItems)
+                return harness.coordinator.historyItemForPasteNext(in: candidates)
+            }
+
+            #expect(
+                harness.coordinator.historyItemsForPasteNext(in: harness.model.filteredHistoryItems).map(\.id)
+                    == [newer.id, older.id]
+            )
+
+            for selection in [HistorySelectionPreference.firstItem, .latestNonFavorite] {
+                harness.model.forkPreferences.historySelection = selection.rawValue
+                harness.model.selectedItemID = older.id
+                #expect(nextPasteItem()?.id == newer.id, "selection=\(selection.rawValue)")
+            }
+
+            harness.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            harness.model.selectedItemID = older.id
+            #expect(nextPasteItem()?.id == older.id)
+
+            harness.model.selectedItemID = favorite.id
+            #expect(nextPasteItem()?.id == newer.id)
+
+            harness.model.selectedItemID = nil
+            #expect(nextPasteItem()?.id == newer.id)
+        }
     }
 
     @Suite

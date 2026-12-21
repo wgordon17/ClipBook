@@ -298,7 +298,7 @@ final class HistoryContentViewController: NSViewController {
       listPaneView.pauseHoverSelectionUntilPointerMoves()
     }
 
-    guard model.preferences.rememberHistorySelection,
+    guard model.forkPreferences.historySelectionPreference == .lastSelected,
           let selectedItemID = model.selectedItemID,
           model.filteredItems.contains(where: { $0.id == selectedItemID }) else {
       selectFirstHistoryItem()
@@ -394,7 +394,7 @@ final class HistoryContentViewController: NSViewController {
     }
 
     cancelPendingSearchAndRefresh()
-    applySearchQuery("", shouldResetSelection: !model.preferences.rememberHistorySelection)
+    applySearchQuery("", shouldResetSelection: model.forkPreferences.historySelectionPreference != .lastSelected)
   }
 
   override func viewDidLoad() {
