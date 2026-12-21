@@ -39,7 +39,7 @@ protocol HistoryToolbarDelegate: AnyObject {
 
 @MainActor
 final class HistoryToolbar: NSObject, NSToolbarDelegate, SearchTokenFieldDelegate {
-  private static let toolbarIdentifier = NSToolbar.Identifier("HistoryWindowToolbar")
+  private static let toolbarIdentifierPrefix = "HistoryWindowToolbar"
   private static let searchIdentifier = NSToolbarItem.Identifier("HistoryToolbarSearch")
   private static let sortIdentifier = NSToolbarItem.Identifier("HistoryToolbarSort")
   private static let pasteIdentifier = NSToolbarItem.Identifier("HistoryToolbarPaste")
@@ -163,7 +163,11 @@ final class HistoryToolbar: NSObject, NSToolbarDelegate, SearchTokenFieldDelegat
   }
 
   func makeToolbar() -> NSToolbar {
-    let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+    // AppKit repeats an item added to or removed from a toolbar, by index, on
+    // every other toolbar with the same identifier, which throws when that
+    // toolbar has fewer items. The items of this one follow the state of its
+    // own window, so it shares its identifier with no other toolbar.
+    let toolbar = NSToolbar(identifier: NSToolbar.Identifier("\(Self.toolbarIdentifierPrefix).\(UUID().uuidString)"))
     toolbar.delegate = self
     toolbar.allowsUserCustomization = false
     if #available(macOS 15.0, *) {
