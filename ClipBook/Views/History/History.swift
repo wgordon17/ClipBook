@@ -121,7 +121,17 @@ final class History: NSView {
   var rowsView: HistoryRowsView {
     showsTiles ? tileGrid : tableView
   }
-  private let scrollView = OverlayScrollView()
+  let scrollView = OverlayScrollView()
+  /// The local monitor of scroll wheel events, installed while the view is in a window.
+  nonisolated(unsafe) private var scrollWheelMonitor: Any?
+  // Every scroll scheduled for a later turn of the run loop carries the value
+  // this had when it was scheduled, and runs only if it is still the same, so
+  // a newer selection or scroll is never overwritten by an older one.
+  private var scheduledScrollGeneration = 0
+  /// Whether the scroll to the default selection may still need to run again
+  /// once the window has settled. A scroll by the user, and any later scroll,
+  /// ends it.
+  private(set) var hasPendingDefaultScrollAfterLayout = false
   private static let scrollBottomPadding: CGFloat = 4
   private static let firstRowPaddingBelowNotice: CGFloat = 8
   /// Removing many rows in place updates the table's row spans across every
@@ -196,6 +206,13 @@ final class History: NSView {
     fatalError("init(coder:) has not been implemented")
   }
 
+  deinit {
+    // A view released while still in its window never moves out of it.
+    if let scrollWheelMonitor {
+      NSEvent.removeMonitor(scrollWheelMonitor)
+    }
+  }
+
   func focusTableView() {
     window?.makeFirstResponder(rowsView)
   }
@@ -214,40 +231,106 @@ final class History: NSView {
   /// scroll that a selection change schedules, which would otherwise only
   /// bring the row to an edge of the list.
   func scrollItemToCenter(_ itemID: UUID) {
-    DispatchQueue.main.async { [weak self] in
-      DispatchQueue.main.async { [weak self] in
-        DispatchQueue.main.async { [weak self] in
-          guard let self, let row = self.tableRowIndex(forItemID: itemID) else {
-            return
-          }
-
-          self.scrollRowToCenter(row)
-        }
+    let generation = supersedeScheduledScrolls()
+    performAfterMainQueueHops(3, generation: generation) { history in
+      guard let row = history.tableRowIndex(forItemID: itemID) else {
+        return
       }
+
+      history.scrollRowToCenter(row)
     }
   }
 
   /// Scrolls once the list has caught up with the selection and the window
   /// has been laid out.
   func scrollSelectionIntoView() {
-    DispatchQueue.main.async { [weak self] in
-      DispatchQueue.main.async { [weak self] in
-        guard let self else {
-          return
-        }
+    let generation = supersedeScheduledScrolls()
+    performAfterMainQueueHops(2, generation: generation) { history in
+      history.scrollToRevealSelectedRow(history.currentSelectionFocusRow())
+    }
+  }
 
-        self.scrollToRevealSelectedRow(self.currentSelectionFocusRow())
+  /// Scrolls the selected row to where the history starts out showing it, now
+  /// and again once the window has been laid out.
+  func scrollDefaultSelectionIntoView() {
+    let row = currentSelectionFocusRow()
+    guard row >= 0 else {
+      return
+    }
+
+    applyAndScheduleDefaultSelectionScroll(row)
+  }
+
+  /// Scrolls the selected row to where the history starts out showing it again,
+  /// if nothing scrolled the list since, for when the room around the list
+  /// changes after the scroll.
+  func reapplyDefaultSelectionScrollIfPending() {
+    guard hasPendingDefaultScrollAfterLayout else {
+      return
+    }
+
+    let row = currentSelectionFocusRow()
+    guard row >= 0 else {
+      return
+    }
+
+    applyDefaultSelectionScroll(toRow: row)
+  }
+
+  func clearPendingDefaultScrollAfterLayout() {
+    hasPendingDefaultScrollAfterLayout = false
+  }
+
+  /// Cancels every scroll scheduled for a later turn and returns the
+  /// generation that the next one to be scheduled carries.
+  @discardableResult
+  private func supersedeScheduledScrolls() -> Int {
+    scheduledScrollGeneration &+= 1
+    hasPendingDefaultScrollAfterLayout = false
+    return scheduledScrollGeneration
+  }
+
+  /// Runs `action` once the main queue has turned `hops` times, unless a scroll
+  /// has been scheduled since the generation was read.
+  private func performAfterMainQueueHops(
+    _ hops: Int,
+    generation: Int,
+    _ action: @escaping (History) -> Void
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else {
+        return
+      }
+
+      if hops > 1 {
+        self.performAfterMainQueueHops(hops - 1, generation: generation, action)
+      } else if self.scheduledScrollGeneration == generation {
+        action(self)
       }
     }
   }
 
-  func scrollInitialSelectionIntoViewIfNeeded() {
-    let row = currentSelectionFocusRow()
-    guard row >= 0, row == firstSelectableRow() else {
+  /// Runs `action` with the row of the item that `row` holds now, once the
+  /// main queue has turned `hops` times. Rows inserted above the item in the
+  /// meantime do not move the scroll to another item, and an item that left
+  /// the list is not scrolled to.
+  private func performAfterMainQueueHops(
+    _ hops: Int,
+    generation: Int,
+    forItemAt row: Int,
+    _ action: @escaping (History, Int) -> Void
+  ) {
+    guard let itemID = tableRows.itemID(at: row) else {
       return
     }
 
-    scrollToRevealSelectedRow(row)
+    performAfterMainQueueHops(hops, generation: generation) { history in
+      guard let row = history.tableRowIndex(forItemID: itemID) else {
+        return
+      }
+
+      action(history, row)
+    }
   }
 
   func reload(
@@ -268,9 +351,11 @@ final class History: NSView {
     showsTiles: Bool = false,
     showsCompactRows: Bool = false,
     storeLockState: StoreLockState = .unlocked,
-    onSelectFirstItem: @escaping (ClipboardItem) -> Void
+    resetsDefaultScroll: Bool = false,
+    onSelectDefaultItem: @escaping () -> Void
   ) {
     let previousItems = self.items
+    let selectedRowsBeforeReload = rowsView.selectedRowIndexes
     let previousRows = tableRows
     let previousIdentities = tableRowIdentities
     let previousSearchQuery = self.searchQuery
@@ -356,13 +441,29 @@ final class History: NSView {
       emptyTrashView.isHidden = !items.isEmpty || isSearchActive || !isShowingTrash
       emptySearchResultsView.isHidden = !items.isEmpty || !isSearchActive
     }
+    // Taking rows in and out shifts the selected rows along with the rows. A
+    // reload of every row clears them, and the tiles always do, so the rows the
+    // selection had before say whether the selected items moved. The rows of
+    // the list and of the tiles have nothing in common.
+    let reloadsEveryRow = showsTiles || (removedRowIndexes == nil && insertedRowIndexes == nil)
+    let rowsSelectedBefore: IndexSet?
+    if changesLayout {
+      rowsSelectedBefore = []
+    } else if reloadsEveryRow {
+      rowsSelectedBefore = selectedRowsBeforeReload
+    } else {
+      rowsSelectedBefore = nil
+    }
     syncSelection(
       selectedItemID: selectedItemID,
       selectedItemIDs: selectedItemIDs,
-      onSelectFirstItem: onSelectFirstItem
+      previousSelectedRows: rowsSelectedBefore,
+      resetsDefaultScroll: resetsDefaultScroll,
+      onSelectDefaultItem: onSelectDefaultItem
     )
-    // The rows above the selection change their height, which moves it.
-    if changesRowStyle {
+    // The rows above the selection change their height, which moves it. A
+    // scroll to the default selection places it by itself.
+    if changesRowStyle, !resetsDefaultScroll {
       scrollSelectionIntoView()
     }
     if previousRows.count > 2_000 || previousItems.count > 2_000 {
@@ -542,7 +643,22 @@ final class History: NSView {
     }
   }
 
-  func syncSelection(selectedItemID: UUID?, selectedItemIDs: Set<UUID>, onSelectFirstItem: (ClipboardItem) -> Void) {
+  /// Selects the rows of the selected items, and scrolls to them when the
+  /// selection is new or its items moved to other rows. Selected items that
+  /// stay in their rows scroll only when `resetsDefaultScroll` asks for the
+  /// scroll the history starts out with, so the list holds still while it is
+  /// browsed and an item changes in the background.
+  ///
+  /// `previousSelectedRows` are the rows the selection had before the rows were
+  /// reloaded, for a reload that cleared them. Without them, the selected rows
+  /// of the list are the ones to compare with.
+  func syncSelection(
+    selectedItemID: UUID?,
+    selectedItemIDs: Set<UUID>,
+    previousSelectedRows: IndexSet? = nil,
+    resetsDefaultScroll: Bool = false,
+    onSelectDefaultItem: () -> Void
+  ) {
     guard !isSyncingSelection else {
       return
     }
@@ -554,7 +670,21 @@ final class History: NSView {
 
     if !selectedRows.isEmpty {
       let focusedRow = selectedItemID.flatMap(tableRowIndex(forItemID:)) ?? selectedRows.first
-      if rowsView.selectedRowIndexes != selectedRows {
+      // An item copied again takes the row of the selected one, so the rows can
+      // stay the same while the selection moves to another item, and the items
+      // can stay the same while a change of the favorites or of the sort moves
+      // them to other rows.
+      let listedIDs = Set(selectedRows.compactMap { tableRows.itemID(at: $0) })
+      let selectionChanged = Set(selectionOrderIDs) != listedIDs
+        || (previousSelectedRows ?? rowsView.selectedRowIndexes) != selectedRows
+      // A reload that cleared the rows of a selection that stayed put gets them
+      // back without a scroll.
+      if !selectionChanged, rowsView.selectedRowIndexes != selectedRows {
+        isSyncingSelection = true
+        rowsView.selectRowIndexes(selectedRows, byExtendingSelection: false)
+        isSyncingSelection = false
+      }
+      if selectionChanged {
         // The model sets a selection of its own once the selected items are
         // gone, deleted or put back for instance, which ends the multiple
         // selection they were picked with. Rows that only moved, under an item
@@ -569,19 +699,24 @@ final class History: NSView {
         selectionLeadRow = focusedRow
         selectionOrderIDs = selectionOrderIDs(for: selectedRows, focusedRow: focusedRow)
         if let focusedRow {
-          scheduleScrollToRevealSelectedRow(focusedRow)
+          if resetsDefaultScroll {
+            applyAndScheduleDefaultSelectionScroll(focusedRow)
+          } else {
+            scheduleScrollToRevealSelectedRow(focusedRow)
+          }
         }
-      } else if focusedRow == firstSelectableRow(), let focusedRow {
+      } else if resetsDefaultScroll, let focusedRow {
         selectionAnchorRow = focusedRow
         selectionLeadRow = focusedRow
-        scheduleScrollToRevealSelectedRow(focusedRow)
+        applyAndScheduleDefaultSelectionScroll(focusedRow)
       } else if focusedRow != selectionLeadRow {
         selectionAnchorRow = focusedRow
         selectionLeadRow = focusedRow
       }
-    } else if let firstItem = items.first {
-      onSelectFirstItem(firstItem)
+    } else if !items.isEmpty {
+      onSelectDefaultItem()
     } else {
+      hasPendingDefaultScrollAfterLayout = false
       isKeyboardMultipleSelectionMode = false
       isSyncingSelection = true
       defer { isSyncingSelection = false }
@@ -773,6 +908,51 @@ final class History: NSView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     updateScrollContentInsets()
+    if window == nil {
+      removeScrollWheelMonitor()
+    } else {
+      installScrollWheelMonitor()
+    }
+  }
+
+  /// Watches the scroll wheel events of the window without overriding
+  /// `scrollWheel(with:)` on the scroll view, which would opt it out of
+  /// responsive scrolling.
+  private func installScrollWheelMonitor() {
+    guard scrollWheelMonitor == nil else {
+      return
+    }
+
+    scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+      self?.scrollWheelEventWillScroll(event)
+      return event
+    }
+  }
+
+  private func removeScrollWheelMonitor() {
+    guard let scrollWheelMonitor else {
+      return
+    }
+
+    NSEvent.removeMonitor(scrollWheelMonitor)
+    self.scrollWheelMonitor = nil
+  }
+
+  /// Ends the scrolls scheduled for a later turn when a scroll wheel event, from
+  /// a mouse wheel as well as a trackpad, lands on the list.
+  private func scrollWheelEventWillScroll(_ event: NSEvent) {
+    guard let window, event.window === window else {
+      return
+    }
+
+    // The list runs under the toolbar, so the view the event lands on decides,
+    // not the bounds of the list.
+    let hitView = window.contentView?.superview?.hitTest(event.locationInWindow)
+    guard hitView?.isDescendant(of: scrollView) == true else {
+      return
+    }
+
+    supersedeScheduledScrolls()
   }
 
   private func updateScrollContentInsets() {
@@ -941,6 +1121,9 @@ final class History: NSView {
   }
 
   private func notifySelectionChanged(focusedRow: Int?) {
+    // The selection moved by the user's own doing, so a scroll scheduled for an
+    // earlier selection must not run over the one that follows.
+    supersedeScheduledScrolls()
     updateVisibleRowDividers()
 
     let selectedItemsByID = Dictionary(uniqueKeysWithValues: selectedItemsInRowOrder().map { ($0.id, $0) })
@@ -1121,107 +1304,168 @@ final class History: NSView {
       return
     }
 
-    // In the tiles every tile of the first line is the first of a column.
-    let isInFirstLine = showsTiles ? tileGrid.line(ofRow: row) == 0 : row == firstSelectableRow()
-    if isInFirstLine, let headerRow = firstSectionHeaderRow() {
+    if isInFirstLine(row), let headerRow = firstSectionHeaderRow() {
       scrollRowFullyIntoView(headerRow, alignToTop: true)
       return
     }
 
-    // The tiles scroll the way the last row of the list does, so the content
-    // insets keep them clear of the toolbar and the bottom of the window.
-    if showsTiles || row == lastSelectableRow() {
-      scrollRowFullyIntoView(row, alignToTop: false)
-      return
-    }
+    // Scrolling the row fully into view keeps it clear of the content insets,
+    // the toolbar above the list and the fade over the bottom of the list.
+    scrollRowFullyIntoView(row, alignToTop: false)
+  }
 
-    tableView.scrollRowToVisible(row)
+  /// Whether the row is in the first line of the rows: the first item of the
+  /// list, or a tile of the first line of the tiles, where every tile is the
+  /// first of a column.
+  private func isInFirstLine(_ row: Int) -> Bool {
+    showsTiles ? tileGrid.line(ofRow: row) == 0 : row == firstSelectableRow()
   }
 
   private func scheduleScrollToRevealSelectedRow(_ row: Int) {
-    DispatchQueue.main.async { [weak self] in
-      DispatchQueue.main.async { [weak self] in
-        guard let self, self.tableRows.indices.contains(row) else {
-          return
-        }
+    let generation = supersedeScheduledScrolls()
+    performAfterMainQueueHops(2, generation: generation, forItemAt: row) { history, row in
+      history.scrollToRevealSelectedRow(row)
+    }
+  }
 
-        self.scrollToRevealSelectedRow(row)
+  /// Lays out the window around the list, whose insets and height the room
+  /// around it decides, before a scroll reads them.
+  private func layOutForScrolling() {
+    (window?.contentView ?? superview ?? self).layoutSubtreeIfNeeded()
+  }
+
+  private func applyAndScheduleDefaultSelectionScroll(_ row: Int) {
+    let generation = supersedeScheduledScrolls()
+    hasPendingDefaultScrollAfterLayout = true
+    if window != nil {
+      applyDefaultSelectionScroll(toRow: row)
+    }
+    // The window may still change its size after this turn, which the scroll
+    // above then has to follow.
+    performAfterMainQueueHops(2, generation: generation, forItemAt: row) { history, row in
+      history.applyDefaultSelectionScroll(toRow: row)
+    }
+  }
+
+  /// What the scroll arithmetic reads from the scroll view: the room the list
+  /// shows rows in, and the range its scroll position can take.
+  private struct ScrollMetrics {
+    let clipView: NSClipView
+    let insets: NSEdgeInsets
+    let visibleHeight: CGFloat
+    let minScrollY: CGFloat
+    let maxScrollY: CGFloat
+  }
+
+  private func scrollMetrics() -> ScrollMetrics {
+    let clipView = scrollView.contentView
+    let insets = scrollView.contentInsets
+    let minScrollY = -insets.top
+    return ScrollMetrics(
+      clipView: clipView,
+      insets: insets,
+      visibleHeight: max(0, clipView.bounds.height - insets.top - insets.bottom),
+      minScrollY: minScrollY,
+      maxScrollY: max(minScrollY, rowsView.frame.height - clipView.bounds.height + insets.bottom)
+    )
+  }
+
+  private func scroll(toY targetY: CGFloat, metrics: ScrollMetrics) {
+    metrics.clipView.scroll(to: NSPoint(x: metrics.clipView.bounds.origin.x, y: targetY))
+    scrollView.reflectScrolledClipView(metrics.clipView)
+  }
+
+  /// Scrolls to where the history starts out showing the row: the top of the
+  /// list while the rows down to this one fit, so the favorites above stay in
+  /// view, and otherwise just far enough to show the row above the bottom inset.
+  private func applyDefaultSelectionScroll(toRow row: Int) {
+    guard row >= 0, tableRows.indices.contains(row) else {
+      return
+    }
+
+    layOutForScrolling()
+    let metrics = scrollMetrics()
+    let targetY: CGFloat
+    if isInFirstLine(row) {
+      targetY = metrics.minScrollY
+    } else {
+      let rowRect = rowsView.rect(ofRow: row)
+      guard !rowRect.isEmpty else {
+        rowsView.scrollRowToVisible(row)
+        return
+      }
+
+      if rowRect.maxY <= metrics.visibleHeight {
+        targetY = metrics.minScrollY
+      } else {
+        // The top of a tall tile stays in view when the room is short.
+        let bottomAlignedY = rowRect.maxY - metrics.visibleHeight - metrics.insets.top
+        let topAlignedY = rowRect.minY - metrics.insets.top
+        targetY = min(max(min(bottomAlignedY, topAlignedY), metrics.minScrollY), metrics.maxScrollY)
       }
     }
+
+    guard abs(metrics.clipView.bounds.origin.y - targetY) > 0.5 else {
+      return
+    }
+
+    scroll(toY: targetY, metrics: metrics)
   }
 
   private func scrollRowToCenter(_ row: Int) {
-    rowsView.layoutSubtreeIfNeeded()
+    layOutForScrolling()
     let rowRect = rowsView.rect(ofRow: row)
     guard !rowRect.isEmpty else {
       rowsView.scrollRowToVisible(row)
       return
     }
 
-    let clipView = scrollView.contentView
-    let insets = scrollView.contentInsets
-    let visibleHeight = max(0, clipView.bounds.height - insets.top - insets.bottom)
-    let minScrollY = -insets.top
-    let maxScrollY = max(minScrollY, rowsView.frame.height - clipView.bounds.height + insets.bottom)
-
-    var origin = clipView.bounds.origin
-    origin.y = min(max(rowRect.midY - visibleHeight / 2 - insets.top, minScrollY), maxScrollY)
-    clipView.scroll(to: origin)
-    scrollView.reflectScrolledClipView(clipView)
+    let metrics = scrollMetrics()
+    let centeredY = rowRect.midY - metrics.visibleHeight / 2 - metrics.insets.top
+    scroll(toY: min(max(centeredY, metrics.minScrollY), metrics.maxScrollY), metrics: metrics)
   }
 
   private func scrollRowFullyIntoView(_ row: Int, alignToTop: Bool) {
+    layOutForScrolling()
+    let metrics = scrollMetrics()
     if alignToTop, row == 0, !showsTiles {
-      let clipView = scrollView.contentView
-      let insets = scrollView.contentInsets
-      if abs(clipView.bounds.origin.y + insets.top) > 0.5 {
-        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: -insets.top))
-        scrollView.reflectScrolledClipView(clipView)
+      if abs(metrics.clipView.bounds.origin.y - metrics.minScrollY) > 0.5 {
+        scroll(toY: metrics.minScrollY, metrics: metrics)
       }
       return
     }
-    rowsView.layoutSubtreeIfNeeded()
     let rowRect = rowsView.rect(ofRow: row)
     guard !rowRect.isEmpty else {
       rowsView.scrollRowToVisible(row)
       return
     }
 
-    let clipView = scrollView.contentView
-    let insets = scrollView.contentInsets
-    let visibleHeight = max(0, clipView.bounds.height - insets.top - insets.bottom)
     let visibleRect = NSRect(
-      x: clipView.documentVisibleRect.minX,
-      y: clipView.bounds.origin.y + insets.top,
-      width: clipView.documentVisibleRect.width,
-      height: visibleHeight
+      x: metrics.clipView.documentVisibleRect.minX,
+      y: metrics.clipView.bounds.origin.y + metrics.insets.top,
+      width: metrics.clipView.documentVisibleRect.width,
+      height: metrics.visibleHeight
     )
-    let minScrollY = -insets.top
-    let maxScrollY = max(minScrollY, rowsView.frame.height - clipView.bounds.height + insets.bottom)
+    let clampedY = { (y: CGFloat) in min(max(y, metrics.minScrollY), metrics.maxScrollY) }
+    let topAlignedY = clampedY(rowRect.minY - metrics.insets.top)
 
     if alignToTop {
       guard rowRect.minY < visibleRect.minY || rowRect.maxY > visibleRect.maxY else {
         return
       }
 
-      var origin = clipView.bounds.origin
-      origin.y = min(max(rowRect.minY - insets.top, minScrollY), maxScrollY)
-      clipView.scroll(to: origin)
+      scroll(toY: topAlignedY, metrics: metrics)
       return
     }
 
     guard rowRect.maxY > visibleRect.maxY else {
       if rowRect.minY < visibleRect.minY {
-        var origin = clipView.bounds.origin
-        origin.y = min(max(rowRect.minY - insets.top, minScrollY), maxScrollY)
-        clipView.scroll(to: origin)
+        scroll(toY: topAlignedY, metrics: metrics)
       }
       return
     }
 
-    var origin = clipView.bounds.origin
-    origin.y = min(max(rowRect.maxY - visibleHeight - insets.top, minScrollY), maxScrollY)
-    clipView.scroll(to: origin)
+    scroll(toY: clampedY(rowRect.maxY - metrics.visibleHeight - metrics.insets.top), metrics: metrics)
   }
 
   private func configure() {
@@ -1232,6 +1476,16 @@ final class History: NSView {
     scrollView.drawsBackground = true
     scrollView.backgroundColor = HistoryAppearance.backgroundColor
     scrollView.documentView = tableView
+    // Whoever scrolls the list, with a wheel, a trackpad or the scroller, has
+    // seen it where it is, so no scroll scheduled for a later turn may move it
+    // again. A live scroll posts this notification; a mouse wheel notch does
+    // not, and is seen by the scroll wheel monitor instead.
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(scrollViewWillStartLiveScroll(_:)),
+      name: NSScrollView.willStartLiveScrollNotification,
+      object: scrollView
+    )
 
     tableView.headerView = nil
     tableView.style = .fullWidth
@@ -1325,6 +1579,10 @@ final class History: NSView {
       lockedHistoryView.topAnchor.constraint(equalTo: topAnchor),
       lockedHistoryView.bottomAnchor.constraint(equalTo: bottomAnchor)
     ])
+  }
+
+  @objc private func scrollViewWillStartLiveScroll(_ notification: Notification) {
+    supersedeScheduledScrolls()
   }
 
   private func configureTileGrid(menu: NSMenu) {

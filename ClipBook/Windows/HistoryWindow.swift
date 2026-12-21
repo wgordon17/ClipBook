@@ -139,8 +139,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
   private let model: AppModel
   private let coordinator: AppCoordinator
   private(set) var window: HistoryContentWindow
-  private let contentViewController: HistoryContentViewController
-  private let historyToolbar = HistoryToolbar()
+  let contentViewController: HistoryContentViewController
+  let historyToolbar = HistoryToolbar()
   private var didRestoreWindowFrame = false
   private var shouldIgnoreNextResignKey = false
   private var clearSearchAfterHideWorkItem: DispatchWorkItem?
@@ -354,6 +354,11 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
     }
     window.applyMacOS26CornerRadiusIfNeeded()
     coordinator.rememberPasteTarget()
+    // The selection, the preview pane and the scroll are in place before the
+    // window appears, so it never lays out the selection it was closed with.
+    if !wasVisible {
+      contentViewController.selectHistoryItemOnOpen()
+    }
     window.makeKeyAndOrderFront(nil)
     window.orderFrontRegardless()
     contentViewController.refreshVisibleFilePreviews()
@@ -366,8 +371,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
     guard !wasVisible else {
       return
     }
-
-    contentViewController.selectHistoryItemOnOpen()
 
     DispatchQueue.main.async { [weak self] in
       guard let self else {

@@ -27,7 +27,7 @@ protocol ItemPreviewToolbarDelegate: AnyObject {
 final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
   static let height: CGFloat = 52
 
-  private static let toolbarIdentifier = NSToolbar.Identifier("ItemPreviewToolbar")
+  private static let toolbarIdentifierPrefix = "ItemPreviewToolbar"
   private static let favoriteIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarFavorite")
   private static let sensitiveContentIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarSensitiveContent")
   private static let tagsIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarTags")
@@ -131,7 +131,11 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
   }
 
   func makeToolbar() -> NSToolbar {
-    let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+    // AppKit repeats an item added to or removed from a toolbar, by index, on
+    // every other toolbar with the same identifier, which throws when that
+    // toolbar has fewer items. The items of this one follow its own preview,
+    // so it shares its identifier with no other toolbar.
+    let toolbar = NSToolbar(identifier: NSToolbar.Identifier("\(Self.toolbarIdentifierPrefix).\(UUID().uuidString)"))
     toolbar.delegate = self
     toolbar.allowsUserCustomization = false
     if #available(macOS 15.0, *) {

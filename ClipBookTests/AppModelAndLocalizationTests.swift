@@ -503,6 +503,350 @@ enum AppModelAndLocalizationTests {
                 #expect(tamperCorpus.texts == [""])
             }
         }
+
+        // MARK: - Default selection
+
+        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        /// Two favorites above two other items, newest first: Fav1, Fav2, NonFav1, NonFav2.
+        private struct Items {
+            let fav1 = ClipboardItem.fixture(text: "Fav1", copiedAt: AppModelSearchAndSelectionTests.baseDate.addingTimeInterval(400), isFavorite: true)
+            let fav2 = ClipboardItem.fixture(text: "Fav2", copiedAt: AppModelSearchAndSelectionTests.baseDate.addingTimeInterval(300), isFavorite: true)
+            let nonFav1 = ClipboardItem.fixture(text: "NonFav1", copiedAt: AppModelSearchAndSelectionTests.baseDate.addingTimeInterval(200))
+            let nonFav2 = ClipboardItem.fixture(text: "NonFav2", copiedAt: AppModelSearchAndSelectionTests.baseDate.addingTimeInterval(100))
+
+            var all: [ClipboardItem] { [fav1, fav2, nonFav1, nonFav2] }
+        }
+
+        @MainActor
+        private static func makeModel(
+            _ items: [ClipboardItem],
+            selection: HistorySelectionPreference
+        ) -> AppModel {
+            let model = AppModel()
+            model.preferences.showPreviewForLinks = false
+            model.forkPreferences.historySelection = selection.rawValue
+            model.items = items
+            return model
+        }
+
+        @Test
+        @MainActor
+        func defaultItemFollowsTheHistorySelectionPreference() {
+            let items = Items()
+            let expectations: [(HistorySelectionPreference, ClipboardItem)] = [
+                (.firstItem, items.fav1),
+                (.latestNonFavorite, items.nonFav1),
+                (.lastSelected, items.fav1)
+            ]
+
+            for (selection, expected) in expectations {
+                let model = Self.makeModel(items.all, selection: selection)
+                #expect(model.pinsFavoritesInCurrentView, "selection=\(selection.rawValue)")
+                #expect(model.filteredItems.map(\.id) == items.all.map(\.id), "selection=\(selection.rawValue)")
+                #expect(model.defaultSelectedItem?.id == expected.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItemID == nil)
+                #expect(model.selectedItem?.id == expected.id, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func selectedItemKeepsAnExplicitSelectionOverTheDefault() {
+            let items = Items()
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel(items.all, selection: selection)
+
+                model.selectedItemID = items.nonFav2.id
+                #expect(model.selectedItem?.id == items.nonFav2.id, "selection=\(selection.rawValue)")
+
+                model.selectedItemID = items.fav2.id
+                #expect(model.selectedItem?.id == items.fav2.id, "selection=\(selection.rawValue)")
+
+                model.selectedItemID = UUID()
+                #expect(model.selectedItem == nil, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func allFavoritesHistorySelectsTheFirstFavorite() {
+            let items = Items()
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel([items.fav1, items.fav2], selection: selection)
+
+                #expect(model.pinsFavoritesInCurrentView)
+                #expect(model.defaultSelectedItem?.id == items.fav1.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItem?.id == items.fav1.id, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func favoritesFilterSelectsTheFirstFavorite() {
+            let items = Items()
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel(items.all, selection: selection)
+                model.selectedHistoryFilterContentTypes = [.favorites]
+
+                #expect(model.pinsFavoritesInCurrentView)
+                #expect(model.filteredItems.map(\.id) == [items.fav1.id, items.fav2.id])
+                #expect(model.defaultSelectedItem?.id == items.fav1.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItem?.id == items.fav1.id, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func singleTagFollowsItsManualOrderWhileTwoTagsPinFavoritesAgain() {
+            var fav1 = Items().fav1
+            var fav2 = Items().fav2
+            var nonFav1 = Items().nonFav1
+            var nonFav2 = Items().nonFav2
+            fav2.tags = [1]
+            fav2.tagOrders = [1: 0]
+            fav1.tags = [1]
+            fav1.tagOrders = [1: 1]
+            nonFav1.tags = [1]
+            nonFav1.tagOrders = [1: 2]
+            nonFav2.tags = [2]
+            let model = Self.makeModel([fav1, fav2, nonFav1, nonFav2], selection: .latestNonFavorite)
+            model.tags = [Tag(id: 1, name: "One", color: "#FF0000"), Tag(id: 2, name: "Two", color: "#00FF00")]
+
+            model.selectedHistoryFilterTagIDs = [1]
+            #expect(model.orderingTagID == 1)
+            #expect(!model.pinsFavoritesInCurrentView)
+            #expect(model.filteredItems.map(\.id) == [fav2.id, fav1.id, nonFav1.id])
+            #expect(model.defaultSelectedItem?.id == fav2.id)
+            #expect(model.selectedItem?.id == fav2.id)
+
+            model.selectedHistoryFilterTagIDs = [1, 2]
+            #expect(model.orderingTagID == nil)
+            #expect(model.pinsFavoritesInCurrentView)
+            #expect(model.filteredItems.map(\.id) == [fav1.id, fav2.id, nonFav1.id, nonFav2.id])
+            #expect(model.defaultSelectedItem?.id == nonFav1.id)
+            #expect(model.selectedItem?.id == nonFav1.id)
+
+            model.selectedHistoryFilterTagIDs = [2]
+            #expect(model.orderingTagID == 2)
+            #expect(!model.pinsFavoritesInCurrentView)
+            #expect(model.defaultSelectedItem?.id == nonFav2.id)
+        }
+
+        @Test
+        @MainActor
+        func trashSelectsTheMostRecentlyDeletedItemEvenWhenFavorite() {
+            let trashedFavDeletedLater = ClipboardItem.fixture(
+                text: "Trashed favorite",
+                copiedAt: Self.baseDate,
+                isFavorite: true,
+                deletedAt: Self.baseDate.addingTimeInterval(900)
+            )
+            let trashedNonFavDeletedEarlier = ClipboardItem.fixture(
+                text: "Trashed other",
+                copiedAt: Self.baseDate.addingTimeInterval(50),
+                deletedAt: Self.baseDate.addingTimeInterval(800)
+            )
+            let items = Items()
+
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel(items.all, selection: selection)
+                model.trashedItems = [trashedNonFavDeletedEarlier, trashedFavDeletedLater]
+                model.selectedHistoryFilterContentTypes = [.trash]
+
+                #expect(model.isShowingTrash)
+                #expect(!model.pinsFavoritesInCurrentView)
+                #expect(model.filteredItems.map(\.id) == [trashedFavDeletedLater.id, trashedNonFavDeletedEarlier.id])
+                #expect(model.defaultSelectedItem?.id == trashedFavDeletedLater.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItem?.id == trashedFavDeletedLater.id, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func withoutPinnedFavoritesTheNewestItemIsSelectedEvenWhenFavorite() {
+            let newestFavorite = ClipboardItem.fixture(
+                text: "Newest favorite",
+                copiedAt: Self.baseDate.addingTimeInterval(500),
+                isFavorite: true
+            )
+            let items = Items()
+            let all = [items.fav1, items.fav2, items.nonFav1, items.nonFav2, newestFavorite]
+
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel(all, selection: selection)
+                model.preferences.pinFavoritesToTop = false
+
+                #expect(!model.pinsFavoritesInCurrentView)
+                #expect(model.filteredItems.first?.id == newestFavorite.id)
+                #expect(model.defaultSelectedItem?.id == newestFavorite.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItem?.id == newestFavorite.id, "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func emptyHistoryHasNoDefaultItem() {
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel([], selection: selection)
+
+                #expect(model.defaultSelectedItem == nil, "selection=\(selection.rawValue)")
+                #expect(model.selectedItem == nil, "selection=\(selection.rawValue)")
+            }
+        }
+
+        /// The first item that is not a favorite is the one right below the pinned favorites in the
+        /// order the list shows, whichever way it is sorted, which is not the newest copy.
+        @Test
+        @MainActor
+        func latestNonFavoriteIsTheFirstOneInTheDisplayOrderOfEverySort() throws {
+            func item(_ text: String, copiedAt: TimeInterval, byteSize: Int, copyCount: Int, isFavorite: Bool = false) -> ClipboardItem {
+                ClipboardItem.fixture(
+                    text: text,
+                    copiedAt: Self.baseDate.addingTimeInterval(copiedAt),
+                    byteSize: byteSize,
+                    isFavorite: isFavorite,
+                    copyCount: copyCount
+                )
+            }
+            // The favorites are the biggest and the most copied items, and the newest copy is A.
+            let all = [
+                item("FavSmall", copiedAt: 900, byteSize: 900, copyCount: 90, isFavorite: true),
+                item("FavBig", copiedAt: 800, byteSize: 1_000, copyCount: 100, isFavorite: true),
+                item("A", copiedAt: 300, byteSize: 50, copyCount: 2),
+                item("B", copiedAt: 200, byteSize: 500, copyCount: 10),
+                item("C", copiedAt: 100, byteSize: 150, copyCount: 5)
+            ]
+            let cases: [(option: HistorySortOption, reversed: Bool, order: [String])] = [
+                (.lastCopyTime, false, ["A", "B", "C"]),
+                (.size, false, ["B", "C", "A"]),
+                (.size, true, ["A", "C", "B"]),
+                (.numberOfCopies, false, ["B", "C", "A"]),
+                (.numberOfCopies, true, ["A", "C", "B"])
+            ]
+
+            for testCase in cases {
+                let context = "sort=\(testCase.option.rawValue) reversed=\(testCase.reversed)"
+                let model = Self.makeModel(all, selection: .latestNonFavorite)
+                model.historySortOption = testCase.option
+                model.isHistorySortReversed = testCase.reversed
+
+                let listed = model.filteredItems
+                try #require(listed.count == all.count, "\(context)")
+                #expect(listed.prefix(2).allSatisfy { $0.isFavorite }, "\(context): the favorites stay pinned")
+                #expect(listed.dropFirst(2).compactMap(\.text) == testCase.order, "\(context)")
+                #expect(model.defaultSelectedItem?.text == testCase.order[0], "\(context)")
+                #expect(model.selectedItem?.text == testCase.order[0], "\(context)")
+
+                model.forkPreferences.historySelection = HistorySelectionPreference.firstItem.rawValue
+                #expect(model.defaultSelectedItem?.id == listed.first?.id, "\(context): the first item is still a favorite")
+            }
+        }
+
+        @Test
+        @MainActor
+        func removingTheSelectedFavoriteSelectsItsNeighbor() {
+            let items = Items()
+            for selection in HistorySelectionPreference.allCases {
+                let model = Self.makeModel(items.all, selection: selection)
+                model.selectedItemID = items.fav1.id
+                model.selectedItemIDs = [items.fav1.id]
+                model.selectedItemIDsInSelectionOrder = [items.fav1.id]
+
+                model.remove(items.fav1.id)
+
+                #expect(model.selectedItemID == items.fav2.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItemIDs == [items.fav2.id], "selection=\(selection.rawValue)")
+                #expect(model.selectedItemIDsInSelectionOrder == [items.fav2.id], "selection=\(selection.rawValue)")
+            }
+        }
+
+        /// The item each selection preference falls back to once the selected
+        /// Safari item of `makeSourceAppModel` is removed.
+        private static func defaultItemsAfterRemovingTheSafariItem(
+            _ items: Items
+        ) -> [(HistorySelectionPreference, ClipboardItem)] {
+            [
+                (.firstItem, items.fav1),
+                (.latestNonFavorite, items.nonFav1),
+                (.lastSelected, items.fav1)
+            ]
+        }
+
+        /// A model with one Safari item while every other item comes from Notes.
+        @MainActor
+        private static func makeSourceAppModel(
+            _ items: Items,
+            selection: HistorySelectionPreference
+        ) -> (model: AppModel, safariItem: ClipboardItem) {
+            var safariItem = items.nonFav2
+            safariItem.sourceAppName = "Safari"
+            safariItem.sourceBundleIdentifier = "com.apple.Safari"
+            var others = [items.fav1, items.fav2, items.nonFav1]
+            for index in others.indices {
+                others[index].sourceAppName = "Notes"
+                others[index].sourceBundleIdentifier = "com.apple.Notes"
+            }
+            return (makeModel(others + [safariItem], selection: selection), safariItem)
+        }
+
+        @MainActor
+        private static func selectOnly(_ item: ClipboardItem, in model: AppModel) {
+            model.selectedItemID = item.id
+            model.selectedItemIDs = [item.id]
+            model.selectedItemIDsInSelectionOrder = [item.id]
+        }
+
+        @Test
+        @MainActor
+        func removingTheLastItemOfASourceApplicationFilterFallsBackToTheDefaultItem() {
+            let items = Items()
+            for (selection, expected) in Self.defaultItemsAfterRemovingTheSafariItem(items) {
+                let (model, safariItem) = Self.makeSourceAppModel(items, selection: selection)
+                model.selectedHistoryFilterSourceApplicationIDs = [HistorySourceApplication.id(forName: "Safari")]
+                #expect(model.filteredItems.map(\.id) == [safariItem.id])
+                Self.selectOnly(safariItem, in: model)
+
+                model.remove(safariItem.id)
+
+                #expect(model.selectedHistoryFilterSourceApplicationIDs.isEmpty, "selection=\(selection.rawValue)")
+                #expect(model.selectedItemID == expected.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItemIDs == [expected.id], "selection=\(selection.rawValue)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func removingASelectedItemHiddenByAFilterSelectsTheDefaultItemOfTheFilteredList() {
+            let items = Items()
+            for (selection, expected) in Self.defaultItemsAfterRemovingTheSafariItem(items) {
+                let (model, safariItem) = Self.makeSourceAppModel(items, selection: selection)
+                model.selectedHistoryFilterSourceApplicationIDs = [HistorySourceApplication.id(forName: "Notes")]
+                #expect(!model.filteredItems.contains { $0.id == safariItem.id })
+                Self.selectOnly(safariItem, in: model)
+
+                model.remove(safariItem.id)
+
+                #expect(model.selectedItemID == expected.id, "selection=\(selection.rawValue)")
+                #expect(model.selectedItemIDs == [expected.id], "selection=\(selection.rawValue)")
+                #expect(model.selectedHistoryFilterSourceApplicationIDs == [HistorySourceApplication.id(forName: "Notes")])
+            }
+        }
+
+        @Test
+        @MainActor
+        func removingAnUnselectedItemLeavesTheSelectionAlone() {
+            let items = Items()
+            let model = Self.makeModel(items.all, selection: .latestNonFavorite)
+            model.selectedItemID = items.fav2.id
+            model.selectedItemIDs = [items.fav2.id]
+            model.selectedItemIDsInSelectionOrder = [items.fav2.id]
+
+            model.remove(items.nonFav1.id)
+
+            #expect(model.selectedItemID == items.fav2.id)
+            #expect(model.selectedItemIDs == [items.fav2.id])
+        }
     }
 
     @Suite
@@ -981,6 +1325,76 @@ extension SharedProcessStateTests {
             L10n.setLanguage("fr-CA")
             #expect(L10n.languageIdentifier == "en")
             #expect(L10n.currentLocale.identifier == "en")
+        }
+
+        @Test
+        @MainActor
+        func defaultSelectionStringsResolveInEveryLocale() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            let keys = [
+                "Default selection",
+                "Choose which item is selected when opening or resetting clipboard history.",
+                "First item",
+                "Latest non-favorite item",
+                "Last selected item"
+            ]
+            for key in keys {
+                L10n.setLanguage("en")
+                #expect(L10n.string(forKey: key) == key, "en source for \(key)")
+            }
+
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                #expect(L10n.languageIdentifier == language)
+                for key in keys {
+                    let localized = L10n.string(forKey: key)
+                    #expect(!localized.isEmpty, "\(language) is empty for \(key)")
+                    if !["en", "en-GB"].contains(language) {
+                        #expect(localized != key, "\(language) is not translated for \(key)")
+                    }
+                }
+            }
+
+            L10n.setLanguage("en-GB")
+            #expect(L10n.string(forKey: "Latest non-favorite item") == "Latest non-favourite item")
+        }
+
+        @Test
+        @MainActor
+        func historySelectionPreferenceTitlesAreDistinctInEveryLocale() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            L10n.setLanguage("en")
+            #expect(
+                HistorySelectionPreference.allCases.map(\.title)
+                    == ["First item", "Latest non-favorite item", "Last selected item"]
+            )
+
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                let titles = HistorySelectionPreference.allCases.map(\.title)
+                #expect(titles.allSatisfy { !$0.isEmpty }, "\(language)")
+                #expect(Set(titles).count == HistorySelectionPreference.allCases.count, "\(language) titles: \(titles)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func retiredRememberSelectionKeyFallsBackToTheKeyInOtherLocales() {
+            defer {
+                L10n.setLanguage("en")
+            }
+
+            let retiredKey = "Remember selection"
+            for language in ["en", "en-GB", "de", "es", "it", "ja", "pt-BR", "zh-Hans"] {
+                L10n.setLanguage(language)
+                #expect(L10n.string(forKey: retiredKey) == retiredKey, "\(language)")
+            }
         }
 
         @Test

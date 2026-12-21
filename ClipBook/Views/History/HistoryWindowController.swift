@@ -102,6 +102,39 @@ final class HistoryContentViewController: NSViewController {
   private var heldSearchWorkItem: DispatchWorkItem?
   private var lastTermsChangingKeystrokeTime: TimeInterval = 0
   private var previousTermsChangingKeystrokeTime: TimeInterval = 0
+  /// Set when the selection moved to the default item, which the next sync of
+  /// the list with the model scrolls to.
+  private var needsDefaultSelectionScroll = false
+  private var hasPerformedInitialAppearScroll = false
+  /// Whether the search is being typed in, which holds the update of the
+  /// preview pane back until typing pauses. Outside of typing, a list that
+  /// waits for the pane to settle before its default scroll is final has an
+  /// update of the pane pending.
+  private var isTypingSearchPauseActive: Bool {
+    typingPauseRemaining(at: ProcessInfo.processInfo.systemUptime) > 0
+  }
+
+  #if DEBUG
+  /// Replaces `typingPause` for this controller, so a test can stretch the
+  /// pause and observe the state that lasts until typing pauses.
+  var typingPauseOverride: TimeInterval?
+  #endif
+
+  /// How long until typing pauses, counted from the last keystroke that changed
+  /// the search terms, which is zero once the pause has passed and while no such
+  /// keystroke is being tracked.
+  private func typingPauseRemaining(at now: TimeInterval) -> TimeInterval {
+    guard lastTermsChangingKeystrokeTime > 0 else {
+      return 0
+    }
+
+    #if DEBUG
+    let typingPause = typingPauseOverride ?? Self.typingPause
+    #else
+    let typingPause = Self.typingPause
+    #endif
+    return max(0, typingPause - (now - lastTermsChangingKeystrokeTime))
+  }
   private var searchRefreshDebounceWorkItem: DispatchWorkItem?
   private var searchRefreshJob: HistorySearchJob?
   private var copyTextFromImageTitle: String { L10n.string("Copy Text from Image") }
@@ -110,7 +143,7 @@ final class HistoryContentViewController: NSViewController {
   private let copyTextFromQRCodeSystemImageName = "qrcode.viewfinder"
   private var isNewTagSheetPresented = false
 
-  private let listPaneView = History()
+  let listPaneView = History()
   private let previewPane = HistoryPreviewPane()
   private lazy var splitView = HistoryPreviewSplitView(listView: listPaneView, previewPane: previewPane)
   // Shows the selected item in the preview pane. It is the controller of the
@@ -284,13 +317,13 @@ final class HistoryContentViewController: NSViewController {
     )
   }
 
-  func selectFirstHistoryItem() {
-    selectFirstHistoryItem(syncsList: true)
+  func selectDefaultHistoryItem() {
+    selectDefaultHistoryItem(syncsList: true)
   }
 
-  /// Selects the item the history opens with: the first item, or the item that
-  /// was selected when the history was closed if the selection is remembered
-  /// and that item is still listed.
+  /// Selects the item the history opens with: the default item, or the item
+  /// that was selected when the history was closed if the selection is
+  /// remembered and that item is still listed.
   func selectHistoryItemOnOpen() {
     flushPendingSearch()
     if isViewLoaded {
@@ -298,13 +331,17 @@ final class HistoryContentViewController: NSViewController {
       listPaneView.pauseHoverSelectionUntilPointerMoves()
     }
 
-    guard model.preferences.rememberHistorySelection,
+    guard model.forkPreferences.historySelectionPreference == .lastSelected,
           let selectedItemID = model.selectedItemID,
           model.filteredItems.contains(where: { $0.id == selectedItemID }) else {
-      selectFirstHistoryItem()
+      selectDefaultHistoryItem()
       return
     }
 
+    needsDefaultSelectionScroll = false
+    if isViewLoaded {
+      selectionModelUpdatesOriginatingFromList += 1
+    }
     model.selectedItemIDs = [selectedItemID]
     model.selectedItemIDsInSelectionOrder = [selectedItemID]
 
@@ -312,26 +349,55 @@ final class HistoryContentViewController: NSViewController {
       return
     }
 
-    syncSelectionFromModel()
-    updateToolbarState()
+    // The pane settles first, so the list scrolls to the selection with the
+    // room around it that it keeps while it is open.
+    flushPreviewPaneUpdateNow()
+    if needsListReload {
+      reloadList()
+      flushPreviewPaneUpdateNow()
+    } else {
+      syncSelectionFromModel()
+      updateToolbarState()
+    }
     listPaneView.scrollSelectionIntoView()
   }
 
-  private func selectFirstHistoryItem(syncsList: Bool) {
+  private func selectDefaultHistoryItem(syncsList: Bool) {
     if isViewLoaded {
       selectionModelUpdatesOriginatingFromList += 2
     }
-    model.selectedItemID = model.filteredItems.first?.id
-    model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
-    model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
+    assignDefaultSelection()
 
     guard syncsList, isViewLoaded else {
       return
     }
 
-    syncSelectionFromModel()
-    updateToolbarState()
-    setNeedsPreviewPaneUpdate()
+    // Nothing is being typed once the selection is reset on purpose, so the
+    // pane doesn't wait for typing to pause.
+    lastTermsChangingKeystrokeTime = 0
+    if needsListReload {
+      reloadList()
+    } else {
+      flushPreviewPaneUpdateNow()
+      syncSelectionFromModel()
+      updateToolbarState()
+      listPaneView.clearPendingDefaultScrollAfterLayout()
+    }
+  }
+
+  private func consumeNeedsDefaultSelectionScroll() -> Bool {
+    defer { needsDefaultSelectionScroll = false }
+    return needsDefaultSelectionScroll
+  }
+
+  /// Updates the preview pane at once, in place of the update that is pending.
+  /// The list is as high as it stays once the pane is in place, so a scroll
+  /// to the default selection that follows doesn't need to run again.
+  private func flushPreviewPaneUpdateNow() {
+    previewPaneUpdateWorkItem?.cancel()
+    previewPaneUpdateWorkItem = nil
+    updatePreviewPane()
+    listPaneView.clearPendingDefaultScrollAfterLayout()
   }
 
   /// The list insets its content by the safe area, which AppKit changes without
@@ -394,18 +460,34 @@ final class HistoryContentViewController: NSViewController {
     }
 
     cancelPendingSearchAndRefresh()
-    applySearchQuery("", shouldResetSelection: !model.preferences.rememberHistorySelection)
+    applySearchQuery("", shouldResetSelection: model.forkPreferences.historySelectionPreference != .lastSelected)
   }
 
   override func viewDidLoad() {
     super.viewDidLoad()
     reloadList()
     updateToolbarState()
+    // The pane has its shape from the start, rather than once the update that
+    // the reload schedules runs.
+    flushPreviewPaneUpdateNow()
   }
 
   override func viewDidAppear() {
     super.viewDidAppear()
-    listPaneView.scrollInitialSelectionIntoViewIfNeeded()
+    // Only the first appearance scrolls. A window that hosts the history again
+    // while it is showing, as when its sharing type changes, leaves the list
+    // where it is.
+    if !hasPerformedInitialAppearScroll {
+      hasPerformedInitialAppearScroll = true
+      if model.forkPreferences.historySelectionPreference == .lastSelected {
+        listPaneView.scrollSelectionIntoView()
+      } else {
+        listPaneView.scrollDefaultSelectionIntoView()
+        if previewPaneUpdateWorkItem == nil {
+          listPaneView.clearPendingDefaultScrollAfterLayout()
+        }
+      }
+    }
     listPaneView.focusTableView()
   }
 
@@ -525,6 +607,26 @@ final class HistoryContentViewController: NSViewController {
       }
       .store(in: &cancellables)
 
+    // Changing the default selection in the Settings applies at once while the
+    // history is showing. While it is hidden the remembered selection stays
+    // until the history opens. $forkPreferences publishes before the new value
+    // is stored, so the live value is read once the change is delivered.
+    model.$forkPreferences
+      .map(\.historySelectionPreference)
+      .removeDuplicates()
+      .dropFirst()
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self,
+              self.model.forkPreferences.historySelectionPreference != .lastSelected,
+              self.isViewLoaded,
+              self.view.window?.isVisible == true else {
+          return
+        }
+        self.selectDefaultHistoryItem()
+      }
+      .store(in: &cancellables)
+
     reloadListOnChange(of: model.$searchQuery.map(HistorySearchTerms.init(query:)).removeDuplicates())
     reloadListOnChange(of: model.$historySortOption)
     reloadListOnChange(of: model.$isHistorySortReversed)
@@ -563,6 +665,36 @@ final class HistoryContentViewController: NSViewController {
     needsListReload = false
     let items = model.filteredItems
     let isArrangedByTag = model.orderingTagID != nil
+    let resetsDefaultScroll = consumeNeedsDefaultSelectionScroll()
+    settlingPreviewPane(beforeDefaultScroll: resetsDefaultScroll) {
+      reloadListPane(items: items, isArrangedByTag: isArrangedByTag, resetsDefaultScroll: resetsDefaultScroll)
+      updateToolbarFilterState()
+      updateToolbarState()
+    }
+    if schedulesSearchRefresh {
+      scheduleSearchRefreshIfNeeded()
+    }
+  }
+
+  /// Runs `body`, which syncs the list's selection. When the default selection
+  /// scrolls in the same turn, the pane settles before `body` runs, as the
+  /// room it takes from the list decides where the selection ends up, and the
+  /// pending scroll is done with unless `body` moved the selection.
+  private func settlingPreviewPane(beforeDefaultScroll resetsDefaultScroll: Bool, _ body: () -> Void) {
+    let flushesPreviewSynchronously = resetsDefaultScroll && isViewLoaded && !isTypingSearchPauseActive
+    let selectedIDBefore = model.selectedItemID
+    if flushesPreviewSynchronously {
+      flushPreviewPaneUpdateNow()
+    }
+    body()
+    if flushesPreviewSynchronously, model.selectedItemID == selectedIDBefore {
+      listPaneView.clearPendingDefaultScrollAfterLayout()
+    } else {
+      setNeedsPreviewPaneUpdate()
+    }
+  }
+
+  private func reloadListPane(items: [ClipboardItem], isArrangedByTag: Bool, resetsDefaultScroll: Bool) {
     listPaneView.reload(
       items: items,
       availableTags: model.availableTags,
@@ -577,23 +709,16 @@ final class HistoryContentViewController: NSViewController {
       preferPastingAsPlainText: model.preferences.preferPastingAsPlainText,
       // The items of a tag follow the order the user gives them, which the
       // pinned favorites and the dates of the items would only break up.
-      groupPinnedFavorites: model.preferences.pinFavoritesToTop && !model.isShowingTrash && !isArrangedByTag,
+      groupPinnedFavorites: model.pinsFavoritesInCurrentView,
       sectionDate: isArrangedByTag ? nil : historySectionDate(for: model.historySortOption),
       arrangesEveryItem: isArrangedByTag,
       isShowingTrash: model.isShowingTrash,
       showsTiles: showsImageTiles,
       showsCompactRows: model.preferences.compactHistory,
-      storeLockState: model.storeLockState
-    ) { [weak self] firstItem in
-      self?.model.selectedItemID = firstItem.id
-      self?.model.selectedItemIDs = [firstItem.id]
-      self?.model.selectedItemIDsInSelectionOrder = [firstItem.id]
-    }
-    updateToolbarFilterState()
-    updateToolbarState()
-    setNeedsPreviewPaneUpdate()
-    if schedulesSearchRefresh {
-      scheduleSearchRefreshIfNeeded()
+      storeLockState: model.storeLockState,
+      resetsDefaultScroll: resetsDefaultScroll
+    ) { [weak self] in
+      self?.applyDefaultHistorySelectionFromEmptySync()
     }
   }
 
@@ -655,11 +780,34 @@ final class HistoryContentViewController: NSViewController {
   }
 
   private func syncSelectionFromModel() {
-    listPaneView.syncSelection(selectedItemID: model.selectedItemID, selectedItemIDs: model.selectedItemIDs) { [weak self] firstItem in
-      self?.model.selectedItemID = firstItem.id
-      self?.model.selectedItemIDs = [firstItem.id]
-      self?.model.selectedItemIDsInSelectionOrder = [firstItem.id]
+    // The list rows are stale until the pending reload runs, and the selection
+    // must not be evaluated against them.
+    guard !needsListReload else {
+      return
     }
+
+    listPaneView.syncSelection(
+      selectedItemID: model.selectedItemID,
+      selectedItemIDs: model.selectedItemIDs,
+      resetsDefaultScroll: consumeNeedsDefaultSelectionScroll()
+    ) { [weak self] in
+      self?.applyDefaultHistorySelectionFromEmptySync()
+    }
+  }
+
+  /// Selects the default item when the list has none of the selected rows.
+  /// It must not touch `selectionModelUpdatesOriginatingFromList`, so that the
+  /// model observers see the change as one the list has yet to show and
+  /// schedule a sync of the list on the next run loop turn.
+  private func applyDefaultHistorySelectionFromEmptySync() {
+    assignDefaultSelection()
+  }
+
+  private func assignDefaultSelection() {
+    needsDefaultSelectionScroll = true
+    model.selectedItemID = model.defaultSelectedItem?.id
+    model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
+    model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
   }
 
   private func handleSelectionModelDidChange() {
@@ -683,9 +831,17 @@ final class HistoryContentViewController: NSViewController {
       }
 
       self.isSelectionSyncFromModelScheduled = false
-      self.syncSelectionFromModel()
-      self.updateToolbarState()
-      self.setNeedsPreviewPaneUpdate()
+      // The list is stale until its pending reload runs, which syncs the
+      // selection itself.
+      if self.needsListReload {
+        self.setNeedsPreviewPaneUpdate()
+        return
+      }
+
+      self.settlingPreviewPane(beforeDefaultScroll: self.needsDefaultSelectionScroll) {
+        self.syncSelectionFromModel()
+        self.updateToolbarState()
+      }
     }
   }
 
@@ -745,6 +901,10 @@ final class HistoryContentViewController: NSViewController {
     cancelHeldSearchUpdate()
     cancelSearchRefresh()
     pendingSearchQuery = nil
+    lastTermsChangingKeystrokeTime = 0
+    if isViewLoaded {
+      listPaneView.clearPendingDefaultScrollAfterLayout()
+    }
   }
 
   private func scheduleSearchQueryUpdate(_ query: String) {
@@ -764,7 +924,7 @@ final class HistoryContentViewController: NSViewController {
       let shouldResetSelection = isSearchActive
       cancelHeldSearchUpdate()
       let now = ProcessInfo.processInfo.systemUptime
-      let isTypingBurst = (now - lastTermsChangingKeystrokeTime) < Self.typingPause
+      let isTypingBurst = typingPauseRemaining(at: now) > 0
       let listedItemCount = model.isShowingTrash ? model.trashedItems.count : model.items.count
       if !HistorySearchTerms(query: model.searchQuery).isEmpty,
          listedItemCount > Self.largeResultRowCount || (isTypingBurst && listedItemCount > Self.largeClearRowCount) {
@@ -776,6 +936,7 @@ final class HistoryContentViewController: NSViewController {
         updateToolbarState()
         return
       }
+      lastTermsChangingKeystrokeTime = 0
       pendingSearchQuery = nil
       applySearchQuery(query, shouldResetSelection: shouldResetSelection)
       return
@@ -823,6 +984,7 @@ final class HistoryContentViewController: NSViewController {
 
     let terms = HistorySearchTerms(query: currentPendingQuery)
     guard !terms.isEmpty else {
+      lastTermsChangingKeystrokeTime = 0
       pendingSearchQuery = nil
       applySearchQuery(currentPendingQuery)
       return
@@ -832,6 +994,9 @@ final class HistoryContentViewController: NSViewController {
             || model.searchResult?.corpus.hasCompleteTexts == false else {
       pendingSearchQuery = nil
       applySearchQuery(currentPendingQuery)
+      // Typing back to the query that is shown leaves the pane update that
+      // typing put off to run once typing pauses.
+      setNeedsPreviewPaneUpdate()
       scheduleSearchRefreshIfNeeded()
       return
     }
@@ -901,7 +1066,7 @@ final class HistoryContentViewController: NSViewController {
     let isRapidTypingBurst = (lastTermsChangingKeystrokeTime - previousTermsChangingKeystrokeTime) < Self.typingPause
     if result.matchCount > Self.largeResultRowCount
         || (isRapidTypingBurst && listPaneView.items.count > Self.largeResultRowCount && result.matchCount > 15_000) {
-      let remainingDelay = Self.typingPause - (ProcessInfo.processInfo.systemUptime - lastTermsChangingKeystrokeTime)
+      let remainingDelay = typingPauseRemaining(at: ProcessInfo.processInfo.systemUptime)
       if remainingDelay > 0 {
         scheduleHeldSearchUpdate(.search(result: result, query: query), delay: remainingDelay)
         return
@@ -963,6 +1128,7 @@ final class HistoryContentViewController: NSViewController {
         return
       }
       setLastCompletedSearchResult(nil)
+      lastTermsChangingKeystrokeTime = 0
       pendingSearchQuery = nil
       applySearchQuery(query, shouldResetSelection: shouldResetSelection)
     }
@@ -1008,8 +1174,9 @@ final class HistoryContentViewController: NSViewController {
       didApplySearchUpdate = true
     }
 
+    // Whatever was typed has been applied, so nothing holds the pane back.
+    lastTermsChangingKeystrokeTime = 0
     if didApplySearchUpdate || needsListReload {
-      lastTermsChangingKeystrokeTime = 0
       reloadList()
     }
   }
@@ -1129,7 +1296,7 @@ final class HistoryContentViewController: NSViewController {
     }
     guard model.searchQuery != query else {
       if shouldResetSelection {
-        selectFirstHistoryItem(syncsList: !reloadsListSeparately)
+        selectDefaultHistoryItem(syncsList: !reloadsListSeparately)
       }
       if !reloadsListSeparately {
         updateToolbarState()
@@ -1141,7 +1308,7 @@ final class HistoryContentViewController: NSViewController {
     let syncsImmediately = !changesTerms && !reloadsListSeparately
     model.searchQuery = query
     if shouldResetSelection {
-      selectFirstHistoryItem(syncsList: syncsImmediately)
+      selectDefaultHistoryItem(syncsList: syncsImmediately)
     }
     if syncsImmediately {
       updateToolbarState()
@@ -1225,7 +1392,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterContentTypes = contentTypes
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func setHistoryFilterTagID(_ tagID: Tag.ID, isSelected: Bool) {
@@ -1240,7 +1407,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterTagIDs = tagIDs
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func setHistoryFilterSourceApplicationID(_ sourceApplicationID: HistorySourceApplication.ID, isSelected: Bool) {
@@ -1255,7 +1422,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.selectedHistoryFilterSourceApplicationIDs = sourceApplicationIDs
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func clearHistoryFilterGroup(_ group: SearchTokenGroup) {
@@ -1277,7 +1444,7 @@ final class HistoryContentViewController: NSViewController {
       }
       model.selectedHistoryFilterSourceApplicationIDs = []
     }
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   private func clearHistoryFilters() {
@@ -1286,7 +1453,7 @@ final class HistoryContentViewController: NSViewController {
       return
     }
     model.clearHistoryFilters()
-    selectFirstHistoryItem(syncsList: false)
+    selectDefaultHistoryItem(syncsList: false)
   }
 
   /// `true` when the item can be shown among its neighbors, which only makes
@@ -1306,6 +1473,7 @@ final class HistoryContentViewController: NSViewController {
     cancelPendingSearchAndRefresh()
     historyToolbar?.hideSearchSuggestions()
 
+    needsDefaultSelectionScroll = false
     model.selectedItemID = item.id
     model.selectedItemIDs = [item.id]
     model.selectedItemIDsInSelectionOrder = [item.id]
@@ -1932,7 +2100,7 @@ final class HistoryContentViewController: NSViewController {
   // search field puts it off, until typing pauses.
   private func setNeedsPreviewPaneUpdate() {
     let now = ProcessInfo.processInfo.systemUptime
-    let typingRemaining = Self.typingPause - (now - lastTermsChangingKeystrokeTime)
+    let typingRemaining = typingPauseRemaining(at: now)
     let isTyping = typingRemaining > 0
     let deadline = now + (isTyping ? typingRemaining + 0.03 : 0.03)
     if previewPaneUpdateWorkItem != nil, !isTyping || previewPaneUpdateDeadline >= deadline {
@@ -1947,7 +2115,21 @@ final class HistoryContentViewController: NSViewController {
       }
 
       self.previewPaneUpdateWorkItem = nil
+      let previousListHeight = self.listPaneView.frame.height
+      let previousBottomInset = self.listPaneView.additionalBottomContentInset
       self.updatePreviewPane()
+      // Showing the pane after typing paused changes the room the list has,
+      // which moves the default selection from where it was scrolled to. It
+      // runs only here, so toggling the pane or dragging its divider later
+      // leaves the scroll where the user put it.
+      if self.listPaneView.hasPendingDefaultScrollAfterLayout {
+        self.splitView.layoutSubtreeIfNeeded()
+        if self.listPaneView.frame.height != previousListHeight
+            || self.listPaneView.additionalBottomContentInset != previousBottomInset {
+          self.listPaneView.reapplyDefaultSelectionScrollIfPending()
+        }
+        self.listPaneView.clearPendingDefaultScrollAfterLayout()
+      }
     }
     previewPaneUpdateWorkItem = workItem
     DispatchQueue.main.asyncAfter(deadline: .now() + (deadline - now), execute: workItem)
