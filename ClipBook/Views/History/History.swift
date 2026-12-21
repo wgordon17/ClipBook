@@ -123,7 +123,7 @@ final class History: NSView {
   }
   let scrollView = OverlayScrollView()
   /// The local monitor of scroll wheel events, installed while the view is in a window.
-  private var scrollWheelMonitor: Any?
+  nonisolated(unsafe) private var scrollWheelMonitor: Any?
   // Every scroll scheduled for a later turn of the run loop carries the value
   // this had when it was scheduled, and runs only if it is still the same, so
   // a newer selection or scroll is never overwritten by an older one.
@@ -204,6 +204,13 @@ final class History: NSView {
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
+  }
+
+  deinit {
+    // A view released while still in its window never moves out of it.
+    if let scrollWheelMonitor {
+      NSEvent.removeMonitor(scrollWheelMonitor)
+    }
   }
 
   func focusTableView() {
@@ -938,8 +945,10 @@ final class History: NSView {
       return
     }
 
-    let location = scrollView.convert(event.locationInWindow, from: nil)
-    guard scrollView.bounds.contains(location) else {
+    // The list runs under the toolbar, so the view the event lands on decides,
+    // not the bounds of the list.
+    let hitView = window.contentView?.superview?.hitTest(event.locationInWindow)
+    guard hitView?.isDescendant(of: scrollView) == true else {
       return
     }
 

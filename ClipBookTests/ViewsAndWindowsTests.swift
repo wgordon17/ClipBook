@@ -2303,8 +2303,15 @@ extension SharedProcessStateTests {
             return try #require(NSEvent(cgEvent: cgEvent))
         }
 
+        /// Whether this system lets a test build a scroll wheel event that targets a window, which
+        /// takes a window number field and a function of the window server that are not public.
+        private static var canMakeWindowScrollWheelEvents: Bool {
+            CGEventField(rawValue: 51) != nil
+                && dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") != nil
+        }
+
         /// The ways the user scrolls the list, each of which a scroll scheduled for a later turn
-        /// must give way to.
+        /// must give way to. The scroll wheel is left out where its event cannot be built.
         @MainActor
         private static var userScrolls: [(String, @MainActor (ViewportWindow) throws -> Void)] {
             [
@@ -2326,7 +2333,7 @@ extension SharedProcessStateTests {
                         object: window.list.scrollView
                     )
                 })
-            ]
+            ].filter { name, _ in name != "scroll wheel" || canMakeWindowScrollWheelEvents }
         }
 
         @Test
