@@ -340,6 +340,10 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
         try base.hasAnySensitiveRevisions()
     }
 
+    func clipIDsHoldingSensitiveRevisions(among clipIDs: Set<UUID>) throws -> Set<UUID> {
+        try base.clipIDsHoldingSensitiveRevisions(among: clipIDs)
+    }
+
     func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool {
         try base.hasRevisionsExceeding(limit: limit)
     }

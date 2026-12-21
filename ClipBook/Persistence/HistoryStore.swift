@@ -185,6 +185,9 @@ nonisolated protocol HistoryStore: Sendable {
     func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem]
     /// Whether any item keeps a revision that holds sensitive content.
     func hasAnySensitiveRevisions() throws -> Bool
+    /// The items among `clipIDs` that keep a revision holding sensitive content,
+    /// read from the store rather than from an item's cached header.
+    func clipIDsHoldingSensitiveRevisions(among clipIDs: Set<UUID>) throws -> Set<UUID>
     /// Whether any item keeps more revisions after its original than `limit` allows.
     func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool
     /// The most revisions after the original any item keeps.

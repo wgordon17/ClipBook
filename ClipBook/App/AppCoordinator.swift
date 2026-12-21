@@ -1724,8 +1724,25 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    let resolvedItems = items.map(resolvingPendingLinkPreviewUpdate(for:))
-    let sensitiveItems = resolvedItems.filter(SensitiveContent.shouldEncryptAtRest)
+    let resolvedItems = items.map { item in
+      resolvingPendingLinkPreviewUpdate(for: model.items.first(where: { $0.id == item.id }) ?? item)
+    }
+    // An item that holds a secret in its content, its saved revisions or its
+    // undo steps is deleted, as a secret the user deletes is expected to be
+    // gone. The store is asked about revisions too, as the item's header may
+    // be older than its revisions.
+    let idsHoldingSensitiveRevisions = try historyStore.clipIDsHoldingSensitiveRevisions(
+      among: Set(resolvedItems.map(\.id))
+    )
+    let idsHoldingSensitiveUndoState = itemIDsHoldingSensitiveUndoState()
+    let detectsSensitiveContent = model.preferences.detectSensitiveContent
+    let sensitiveItems = resolvedItems.filter { item in
+      SensitiveContent.isMasked(item, detectsAutomatically: detectsSensitiveContent)
+        || SensitiveContent.shouldEncryptAtRest(item)
+        || item.holdsSensitiveRevisionContent
+        || idsHoldingSensitiveRevisions.contains(item.id)
+        || idsHoldingSensitiveUndoState.contains(item.id)
+    }
     try removeFromHistory(sensitiveItems)
 
     let sensitiveItemIDs = Set(sensitiveItems.map(\.id))
@@ -2298,32 +2315,150 @@ final class AppCoordinator: ObservableObject {
         !(keepsProtectedItems && shouldKeepWhenClearingHistory(item))
           && SensitiveContent.containsSensitiveContent(item)
       }
-    guard !items.isEmpty else {
+    let hasStoredSensitiveRevisions: Bool
+    do {
+      hasStoredSensitiveRevisions = try historyStore.hasAnySensitiveRevisions()
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
       return
+    }
+    guard !items.isEmpty || hasStoredSensitiveRevisions else {
+      // Secrets can sit in undo steps alone, such as with the history off, and
+      // they go without asking, as there is nothing saved to lose.
+      purgeSessionUndoEntries(for: itemIDsHoldingSensitiveUndoState())
+      rescheduleExpiryTimer()
+      return
+    }
+
+    let alert = makeSensitiveContentDontSaveAlert(items: items, hasStoredSensitiveRevisions: hasStoredSensitiveRevisions)
+    present(alert) { [weak self] response in
+      self?.applySensitiveContentDontSaveDeletion(items: items, confirmed: response == .alertFirstButtonReturn)
+    }
+  }
+
+  func makeSensitiveContentDontSaveAlert(items: [ClipboardItem], hasStoredSensitiveRevisions: Bool) -> NSAlert {
+    guard !items.isEmpty else {
+      return makeDeletionAlert(
+        message: L10n.string("Your history contains sensitive content in saved item revisions. Do you want to delete those revisions?"),
+        informativeText: L10n.string("Only the sensitive revisions will be deleted; the items themselves will be kept. This action cannot be undone.")
+      )
     }
 
     let message = items.count == 1
       ? L10n.string("Your history contains an item with sensitive content. Do you want to delete it?")
       : L10n.string("Your history contains %d items with sensitive content. Do you want to delete these items?", items.count)
-    presentDeletionAlert(message: message) { [weak self] confirmed in
-      guard let self, confirmed else {
-        return
-      }
-      do {
-        try removeFromHistory(items)
-      } catch {
-        model.lastError = PersistenceErrorLocalization.message(for: error)
-      }
+    guard hasStoredSensitiveRevisions else {
+      return makeDeletionAlert(message: message)
+    }
+
+    return makeDeletionAlert(
+      message: message,
+      informativeText: model.preferences.keepFavoritesOnClearHistory
+        ? L10n.string("Favorites and tagged items won't be deleted, except sensitive revisions saved on any item will be removed. This action cannot be undone.")
+        : L10n.string("Favorites, tagged items, and saved sensitive revisions will be deleted too. This action cannot be undone.")
+    )
+  }
+
+  /// Deletes the items and every saved sensitive revision once that is
+  /// confirmed, and drops the undo steps that hold secrets, which would bring
+  /// them back.
+  func applySensitiveContentDontSaveDeletion(items: [ClipboardItem], confirmed: Bool) {
+    guard confirmed else {
+      return
+    }
+
+    do {
+      try removeFromHistory(items, reschedulesExpiryTimer: false)
+      let updatedItems = try historyStore.purgeSensitiveRevisions(for: nil)
+      model.replace(updatedItems)
+      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(itemIDsHoldingSensitiveUndoState()))
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
+    rescheduleExpiryTimer()
+  }
+
+  // MARK: - Revision history limit
+
+  func setRevisionHistoryLimit(_ rawValue: Int) {
+    setRevisionHistoryLimit(RevisionHistoryLimit(rawValue: rawValue))
+  }
+
+  /// Applies how many revisions of an item the history keeps. When items
+  /// already keep more, the user is asked before the older ones are deleted,
+  /// and cancelling keeps the previous limit.
+  func setRevisionHistoryLimit(_ newLimit: RevisionHistoryLimit) {
+    let previousLimit = model.forkPreferences.revisionHistoryLimit
+    guard newLimit.rawValue != previousLimit else {
+      return
+    }
+
+    let exceedsNewLimit: Bool
+    do {
+      exceedsNewLimit = historyStore.isOpen ? try historyStore.hasRevisionsExceeding(limit: newLimit) : false
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+      model.objectWillChange.send()
+      return
+    }
+    guard exceedsNewLimit else {
+      applyRevisionHistoryLimit(newLimit, previousLimit: previousLimit, confirmed: true)
+      return
+    }
+
+    present(makeRevisionLimitChangeAlert(for: newLimit)) { [weak self] response in
+      self?.applyRevisionHistoryLimit(
+        newLimit,
+        previousLimit: previousLimit,
+        confirmed: response == .alertFirstButtonReturn
+      )
     }
   }
 
-  /// A Delete/Cancel alert on the settings window whose details spell out
-  /// whether favorites and tagged items are spared.
-  private func presentDeletionAlert(message: String, completion: @escaping (Bool) -> Void) {
+  func makeRevisionLimitChangeAlert(for limit: RevisionHistoryLimit) -> NSAlert {
+    if limit == .off {
+      return makeDeletionAlert(
+        message: L10n.string("Turn off modification history and delete saved changes?"),
+        informativeText: L10n.string("All saved original versions and intermediate revisions will be deleted. Current item contents won't be changed. This action cannot be undone.")
+      )
+    }
+
+    return makeDeletionAlert(
+      message: L10n.string("You have items with more saved revisions than the new limit. Do you want to delete the older revisions?"),
+      informativeText: L10n.string("Each item's original version will be kept, and only older intermediate revisions exceeding the new limit will be deleted. This action cannot be undone.")
+    )
+  }
+
+  /// Sets the limit and deletes the revisions it does not keep, or, when the
+  /// user cancelled, gives the picker its previous value back.
+  func applyRevisionHistoryLimit(_ newLimit: RevisionHistoryLimit, previousLimit: Int, confirmed: Bool) {
+    guard confirmed else {
+      model.forkPreferences.revisionHistoryLimit = previousLimit
+      model.objectWillChange.send()
+      return
+    }
+
+    model.forkPreferences.revisionHistoryLimit = newLimit.rawValue
+    do {
+      let updatedItems = historyStore.isOpen ? try historyStore.pruneRevisions(to: newLimit) : []
+      model.replace(updatedItems)
+      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(itemIDsExceedingUndoLimit(newLimit)))
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
+    rescheduleExpiryTimer()
+    saveForkPreferences()
+  }
+
+  /// A Delete/Cancel alert whose details spell out whether favorites and
+  /// tagged items are spared, unless it is given details of its own.
+  private func makeDeletionAlert(message: String, informativeText: String? = nil) -> NSAlert {
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.messageText = message
-    if model.preferences.keepFavoritesOnClearHistory {
+    if let informativeText {
+      alert.informativeText = informativeText
+    } else if model.preferences.keepFavoritesOnClearHistory {
       alert.informativeText = L10n.string("Favorites and tagged items won't be deleted. This action cannot be undone.")
     } else {
       alert.informativeText = L10n.string("Favorites and tagged items will be deleted too. This action cannot be undone.")
@@ -2331,8 +2466,13 @@ final class AppCoordinator: ObservableObject {
     let deleteButton = alert.addButton(withTitle: L10n.string("Delete"))
     deleteButton.hasDestructiveAction = true
     alert.addButton(withTitle: L10n.string("Cancel"))
+    return alert
+  }
 
-    present(alert) { response in
+  /// A Delete/Cancel alert on the settings window whose details spell out
+  /// whether favorites and tagged items are spared.
+  private func presentDeletionAlert(message: String, completion: @escaping (Bool) -> Void) {
+    present(makeDeletionAlert(message: message)) { response in
       completion(response == .alertFirstButtonReturn)
     }
   }
@@ -2624,16 +2764,27 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
+    applyPendingLinkPreviewModelUpdates()
+    let liveItem = model.items.first(where: { $0.id == item.id }) ?? item
     do {
+      // Marking the item sensitive encrypts its saved revisions in the same
+      // transaction, and the undo steps it holds follow, so undoing a change
+      // puts back encrypted revisions. Marking it not sensitive leaves them be.
       guard let updated = try historyStore.setSensitivity(
         isSensitive ? .sensitive : .notSensitive,
         for: item.id
       ) else {
         return
       }
-      reconcileSideEffectsAfterItemMutation(previous: item, updated: updated)
+      if isSensitive {
+        for token in sessionUndoEntriesByToken.keys where sessionUndoEntriesByToken[token]?.itemID == item.id {
+          sessionUndoEntriesByToken[token]?.markSensitive()
+        }
+      }
+      HiddenUnicodeCache.invalidate(itemID: updated.id)
+      reconcileSideEffectsAfterItemMutation(previous: liveItem, updated: updated)
       model.replace(updated)
-      if item.expiresAt != updated.expiresAt {
+      if liveItem.expiresAt != updated.expiresAt {
         deleteExpiredItems()
       }
     } catch {

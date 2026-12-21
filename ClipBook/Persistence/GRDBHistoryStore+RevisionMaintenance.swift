@@ -306,6 +306,23 @@ nonisolated extension GRDBHistoryStore {
         }
     }
 
+    func clipIDsHoldingSensitiveRevisions(among clipIDs: Set<UUID>) throws -> Set<UUID> {
+        guard !clipIDs.isEmpty else {
+            return []
+        }
+        return try withRead { db, _ in
+            var holding: Set<UUID> = []
+            try Self.forEachInClauseBatch(clipIDs.map(\.uuidString)) { placeholders, arguments in
+                let idStrings = try String.fetchAll(db, sql: """
+                    SELECT DISTINCT clipId FROM clip_revisions
+                    WHERE clipId IN (\(placeholders)) AND (isSensitive != 0 OR isEncrypted != 0)
+                    """, arguments: arguments)
+                holding.formUnion(idStrings.compactMap(UUID.init(uuidString:)))
+            }
+            return holding
+        }
+    }
+
     func maxStoredIntermediateRevisions() throws -> Int {
         try withRead { db, _ in
             try Int.fetchOne(db, sql: """

@@ -4525,3 +4525,445 @@ extension SharedProcessStateTests {
         }
     }
 }
+
+extension SharedProcessStateTests {
+    @Suite(.serialized)
+    struct ItemRevisionSecretTests {
+        private typealias SQL = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
+        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let secret = "private words one"
+
+        private static func expiry() -> Date {
+            Date().addingTimeInterval(86_400)
+        }
+
+        @MainActor
+        private static func dbURL(_ harness: TestCoordinatorHarness) -> URL {
+            harness.supportDirectory.appendingPathComponent("History.sqlite")
+        }
+
+        @MainActor
+        private static func current(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> ClipboardItem {
+            try #require(harness.currentItem(id))
+        }
+
+        @MainActor
+        private static func text(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> String? {
+            try harness.historyStore.loadingContent(of: try current(harness, id), scope: .body).text
+        }
+
+        /// A sensitive item that expires, as a concealed copy is saved.
+        @MainActor
+        private static func seedConfidential(_ harness: TestCoordinatorHarness, text: String = secret, at offset: TimeInterval = 100) throws -> ClipboardItem {
+            var item = ClipboardItem.fixture(kind: .text, text: text, copiedAt: baseDate.addingTimeInterval(offset), sensitivity: .sensitive)
+            item.expiresAt = expiry()
+            try harness.seedHistory([item])
+            return item
+        }
+
+        @MainActor
+        private static func edit(_ harness: TestCoordinatorHarness, _ id: UUID, _ text: String) throws {
+            harness.coordinator.editContent(try current(harness, id), text: text)
+        }
+
+        @MainActor
+        private static func setSensitive(_ harness: TestCoordinatorHarness, _ id: UUID, _ value: Bool) throws {
+            harness.coordinator.setSensitive(value, for: try current(harness, id))
+        }
+
+        private static func canaryPatterns(_ canary: String) -> [Data] {
+            [Data(canary.utf8), canary.data(using: .utf16LittleEndian), canary.data(using: .utf16BigEndian)].compactMap { $0 }
+        }
+
+        @MainActor
+        private static func filesContain(_ harness: TestCoordinatorHarness, _ canaries: [String]) -> [String] {
+            var found: [String] = []
+            for name in ["History.sqlite", "History.sqlite-wal"] {
+                guard let bytes = try? Data(contentsOf: harness.supportDirectory.appendingPathComponent(name)) else { continue }
+                for canary in canaries where canaryPatterns(canary).contains(where: { bytes.range(of: $0) != nil }) {
+                    found.append("\(canary) in \(name)")
+                }
+            }
+            return found
+        }
+
+        // MARK: Marking sensitive
+
+        @Test
+        @MainActor
+        func markingSensitiveEncryptsRevisionsAndUndoStepsAndLeavesNoPlaintext() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let first = "ZPCANARY_ONE_0123456789abcdef"
+            let second = "ZPCANARY_TWO_fedcba9876543210"
+            let item = ClipboardItem.fixture(kind: .text, text: first, copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+
+            try Self.edit(harness, item.id, second)
+            harness.coordinator.revertToOriginal(try Self.current(harness, item.id))
+            try Self.setSensitive(harness, item.id, true)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState() == [item.id])
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.text(harness, item.id) == second)
+            let db = Self.dbURL(harness)
+            #expect(try SQL.count(at: db, "clip_revisions") > 0)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "isEncrypted = 0 OR isSensitive = 0") == 0)
+            #expect(try SQL.count(at: db, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
+
+            harness.historyStore.flushPendingFreePageRelease()
+            #expect(Self.filesContain(harness, [first, second]).isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func markingSensitiveScrubsPlainRevisionsFromTheDatabaseFiles() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let first = "ZPCANARY_THREE_0123456789abcd"
+            let item = ClipboardItem.fixture(kind: .text, text: first, copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "changed away")
+
+            try Self.setSensitive(harness, item.id, true)
+            harness.historyStore.flushPendingFreePageRelease()
+
+            #expect(try SQL.count(at: Self.dbURL(harness), "clip_revisions", where: "isEncrypted = 1") == 1)
+            #expect(Self.filesContain(harness, [first]).isEmpty)
+        }
+
+        // MARK: Marking not sensitive
+
+        @Test(arguments: ["unmodified", "rename", "roundTrip"])
+        @MainActor
+        func markingNotSensitiveKeepsTheExpiryWhileTheSecretIsStillThere(scenario: String) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = try Self.seedConfidential(harness)
+            switch scenario {
+            case "rename":
+                harness.coordinator.rename(try Self.current(harness, item.id), title: "A name")
+            case "roundTrip":
+                try Self.edit(harness, item.id, "x")
+                try Self.edit(harness, item.id, Self.secret)
+            default:
+                break
+            }
+            #expect(try Self.current(harness, item.id).expiresAt != nil)
+
+            try Self.setSensitive(harness, item.id, false)
+
+            #expect(try Self.current(harness, item.id).expiresAt != nil, "\(scenario)")
+            #expect(try Self.current(harness, item.id).sensitivity == .notSensitive)
+        }
+
+        @Test(arguments: ["redacted", "redactedAndRenamed"])
+        @MainActor
+        func markingNotSensitiveClearsTheExpiryOnceTheSecretWasReplaced(scenario: String) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = try Self.seedConfidential(harness)
+            try Self.edit(harness, item.id, "REDACTED")
+            if scenario == "redactedAndRenamed" {
+                harness.coordinator.rename(try Self.current(harness, item.id), title: "A name")
+            }
+            #expect(try Self.current(harness, item.id).expiresAt != nil)
+
+            try Self.setSensitive(harness, item.id, false)
+
+            #expect(try Self.current(harness, item.id).expiresAt == nil, "\(scenario)")
+        }
+
+        @Test(arguments: [RevisionHistoryLimit.revisions(10), .off])
+        @MainActor
+        func redactingUndoingAndRedactingAgainKeepsTheExpiryRulesStraight(limit: RevisionHistoryLimit) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = limit.rawValue
+            let item = try Self.seedConfidential(harness)
+
+            try Self.edit(harness, item.id, "REDACTED")
+            try Self.setSensitive(harness, item.id, false)
+            #expect(try Self.current(harness, item.id).expiresAt == nil)
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.text(harness, item.id) == Self.secret)
+            #expect(try Self.current(harness, item.id).sensitivity == .sensitive)
+            #expect(try Self.current(harness, item.id).expiresAt != nil)
+
+            try Self.edit(harness, item.id, "SAFE")
+            try Self.setSensitive(harness, item.id, false)
+            #expect(try Self.text(harness, item.id) == "SAFE")
+            #expect(try Self.current(harness, item.id).expiresAt == nil)
+            #expect(try Self.current(harness, item.id).sensitivity == .notSensitive)
+        }
+
+        @Test
+        @MainActor
+        func revertingLastChangeAndRevertingToTheOriginalDifferOnMultiEditItems() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "version A", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "version B")
+            try Self.edit(harness, item.id, "version C")
+
+            harness.coordinator.revertLastChange(for: try Self.current(harness, item.id))
+            #expect(try Self.text(harness, item.id) == "version B")
+            harness.coordinator.revertToOriginal(try Self.current(harness, item.id))
+            #expect(try Self.text(harness, item.id) == "version A")
+            #expect(try Self.current(harness, item.id).revisionCount == nil)
+        }
+
+        // MARK: Deleting
+
+        @Test
+        @MainActor
+        func itemsHoldingSensitiveRevisionsOrUndoStateAreDeletedInsteadOfTrashed() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            // Sensitive revisions, though the item is marked not sensitive now.
+            let withRevisions = try Self.seedConfidential(harness, at: 100)
+            try Self.edit(harness, withRevisions.id, "REDACTED")
+            try Self.setSensitive(harness, withRevisions.id, false)
+            #expect(try Self.current(harness, withRevisions.id).holdsSensitiveRevisionContent)
+            harness.coordinator.delete(try Self.current(harness, withRevisions.id))
+            #expect(harness.currentItem(withRevisions.id) == nil)
+            #expect(try harness.trashedIDs().isEmpty)
+
+            // Only the undo step holds the secret, as the history keeps no revisions.
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.off.rawValue
+            let undoOnly = try Self.seedConfidential(harness, at: 200)
+            try Self.edit(harness, undoOnly.id, "x")
+            try Self.setSensitive(harness, undoOnly.id, false)
+            #expect(try SQL.count(at: Self.dbURL(harness), "clip_revisions") == 0)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState() == [undoOnly.id])
+            harness.coordinator.delete(try Self.current(harness, undoOnly.id))
+            #expect(harness.currentItem(undoOnly.id) == nil)
+            #expect(try harness.trashedIDs().isEmpty)
+
+            // An ordinary item still goes to the Trash.
+            let plain = ClipboardItem.fixture(kind: .text, text: "plain note", copiedAt: Self.baseDate.addingTimeInterval(300))
+            try harness.seedHistory([plain])
+            harness.coordinator.delete(plain)
+            #expect(try harness.trashedIDs() == [plain.id])
+        }
+
+        // MARK: Expiry
+
+        @Test
+        @MainActor
+        func theExpiryCheckPurgesAnExpiredOriginalAndKeepsTheRedactedClip() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = try Self.seedConfidential(harness)
+            let trigger: ClipboardItem = {
+                var trigger = ClipboardItem.fixture(kind: .text, text: "trigger", copiedAt: Self.baseDate.addingTimeInterval(500))
+                trigger.expiresAt = Self.expiry()
+                return trigger
+            }()
+            try harness.seedHistory([trigger])
+            try Self.edit(harness, item.id, "REDACTED")
+            try Self.setSensitive(harness, item.id, false)
+            try Self.edit(harness, item.id, "second edit")
+            let db = Self.dbURL(harness)
+            #expect(try SQL.revisionSequences(at: db, item.id) == [0, 1])
+            #expect(try Self.current(harness, item.id).hasSensitiveRevisions == true)
+
+            try SQL.exec(at: db, "UPDATE clip_revisions SET expiresAt = 100 WHERE clipId = '\(item.id.uuidString)' AND sequence = 0;")
+            harness.coordinator.setSensitive(false, for: try Self.current(harness, trigger.id))
+
+            let kept = try Self.current(harness, item.id)
+            #expect(kept.hasSensitiveRevisions == nil)
+            #expect(kept.revisionCount == 1)
+            #expect(try SQL.revisionSequences(at: db, item.id) == [0])
+            #expect(try Self.text(harness, item.id) == "second edit")
+        }
+
+        // MARK: Don't Save
+
+        @Test
+        @MainActor
+        func theDontSaveAlertsSayWhatWillBeDeleted() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let one = ClipboardItem.fixture(kind: .text, text: "a", sensitivity: .sensitive)
+            let two = ClipboardItem.fixture(kind: .text, text: "b", sensitivity: .sensitive)
+            let coordinator = harness.coordinator
+
+            let revisionsOnly = coordinator.makeSensitiveContentDontSaveAlert(items: [], hasStoredSensitiveRevisions: true)
+            #expect(revisionsOnly.messageText == L10n.string("Your history contains sensitive content in saved item revisions. Do you want to delete those revisions?"))
+            #expect(revisionsOnly.informativeText == L10n.string("Only the sensitive revisions will be deleted; the items themselves will be kept. This action cannot be undone."))
+
+            let single = coordinator.makeSensitiveContentDontSaveAlert(items: [one], hasStoredSensitiveRevisions: false)
+            #expect(single.messageText == L10n.string("Your history contains an item with sensitive content. Do you want to delete it?"))
+            let several = coordinator.makeSensitiveContentDontSaveAlert(items: [one, two], hasStoredSensitiveRevisions: false)
+            #expect(several.messageText == L10n.string("Your history contains %d items with sensitive content. Do you want to delete these items?", 2))
+
+            harness.model.preferences.keepFavoritesOnClearHistory = true
+            let keeping = coordinator.makeSensitiveContentDontSaveAlert(items: [one], hasStoredSensitiveRevisions: true)
+            #expect(keeping.informativeText == L10n.string("Favorites and tagged items won't be deleted, except sensitive revisions saved on any item will be removed. This action cannot be undone."))
+            harness.model.preferences.keepFavoritesOnClearHistory = false
+            let everything = coordinator.makeSensitiveContentDontSaveAlert(items: [one], hasStoredSensitiveRevisions: true)
+            #expect(everything.informativeText == L10n.string("Favorites, tagged items, and saved sensitive revisions will be deleted too. This action cannot be undone."))
+            for alert in [revisionsOnly, single, several, keeping, everything] {
+                #expect(alert.buttons.count == 2)
+            }
+        }
+
+        @Test
+        @MainActor
+        func theDontSaveDeletionDoesNothingUntilConfirmedAndThenPurgesItemsRevisionsAndUndoSteps() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secretItem = try Self.seedConfidential(harness, at: 100)
+            let plain = ClipboardItem.fixture(kind: .text, text: "plain words", copiedAt: Self.baseDate.addingTimeInterval(200))
+            try harness.seedHistory([plain])
+            try Self.edit(harness, plain.id, "plain words edited")
+            harness.coordinator.rename(try Self.current(harness, plain.id), title: "Plain")
+            // The plain item picks up a sensitive revision when it is marked sensitive and then not.
+            try Self.setSensitive(harness, plain.id, true)
+            try Self.setSensitive(harness, plain.id, false)
+            let db = Self.dbURL(harness)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "isSensitive = 1") > 0)
+
+            harness.coordinator.applySensitiveContentDontSaveDeletion(items: [try Self.current(harness, secretItem.id)], confirmed: false)
+            #expect(harness.currentItem(secretItem.id) != nil)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "isSensitive = 1") > 0)
+
+            harness.coordinator.applySensitiveContentDontSaveDeletion(items: [try Self.current(harness, secretItem.id)], confirmed: true)
+            #expect(harness.currentItem(secretItem.id) == nil)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "isSensitive = 1 OR isEncrypted = 1") == 0)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
+            #expect(harness.currentItem(plain.id) != nil)
+            #expect(try Self.current(harness, plain.id).hasSensitiveRevisions == nil)
+        }
+
+        @Test
+        @MainActor
+        func turningOnDontSaveDropsSecretsHeldOnlyByUndoStepsWithoutAsking() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.off.rawValue
+            let item = try Self.seedConfidential(harness)
+            try Self.edit(harness, item.id, "x")
+            try Self.setSensitive(harness, item.id, false)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState() == [item.id])
+            harness.model.preferences.sensitiveContentLifetime = 60
+
+            harness.coordinator.setSensitiveContentLifetime(ContentLifetime.dontSave)
+
+            #expect(harness.model.preferences.sensitiveContentLifetime == ContentLifetime.dontSave)
+            #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.text(harness, item.id) == "x")
+        }
+
+        // MARK: Revision limit
+
+        @Test
+        @MainActor
+        func theLimitChangeAlertsDescribeWhatIsDeleted() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let off = harness.coordinator.makeRevisionLimitChangeAlert(for: .off)
+            #expect(off.messageText == L10n.string("Turn off modification history and delete saved changes?"))
+            #expect(off.informativeText == L10n.string("All saved original versions and intermediate revisions will be deleted. Current item contents won't be changed. This action cannot be undone."))
+            for limit in [RevisionHistoryLimit.originalOnly, .revisions(5)] {
+                let alert = harness.coordinator.makeRevisionLimitChangeAlert(for: limit)
+                #expect(alert.messageText == L10n.string("You have items with more saved revisions than the new limit. Do you want to delete the older revisions?"))
+                #expect(alert.informativeText == L10n.string("Each item's original version will be kept, and only older intermediate revisions exceeding the new limit will be deleted. This action cannot be undone."))
+                #expect(alert.buttons.count == 2)
+            }
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitWhenNothingExceedsItAppliesAtOnce() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "limit text", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "limit text edited")
+
+            harness.coordinator.setRevisionHistoryLimit(5)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == 5)
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
+            harness.coordinator.setRevisionHistoryLimit(RevisionHistoryLimit.unlimited)
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == -1)
+        }
+
+        @Test
+        @MainActor
+        func cancellingALimitChangeRestoresThePreviousLimit() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.off.rawValue
+
+            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: 25, confirmed: false)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 25)
+        }
+
+        @Test(arguments: [RevisionHistoryLimit.originalOnly, .revisions(5)])
+        @MainActor
+        func aConfirmedLowerLimitPrunesButNeverTouchesTheOriginalOrTheCurrentContent(limit: RevisionHistoryLimit) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "version 0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            for step in 1...8 {
+                try Self.edit(harness, item.id, "version \(step)")
+            }
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).count == 8)
+
+            harness.coordinator.applyRevisionHistoryLimit(limit, previousLimit: -1, confirmed: true)
+
+            let expected = limit == .originalOnly ? [0] : [7, 6, 5, 4, 3, 0]
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == expected)
+            #expect(try Self.text(harness, item.id) == "version 8")
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == limit.rawValue)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == limit.rawValue)
+            let original = try #require(try harness.historyStore.fetchExportableItemBundle(id: item.id, includesRevisions: true)?.revisions.first)
+            #expect(original.text == "version 0")
+            #expect(original.summary.isOriginal)
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitDropsUndoStepsSoUndoNeverReachesBackOverIt() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "v1")
+            try Self.edit(harness, item.id, "v2")
+
+            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: 10, confirmed: true)
+            harness.coordinator.undoHistoryChange()
+
+            #expect(try Self.text(harness, item.id) == "v2")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func turningTheHistoryOffDeletesEveryRevisionAndKeepsTheContent() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "before", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "after")
+
+            harness.coordinator.applyRevisionHistoryLimit(.off, previousLimit: 10, confirmed: true)
+
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
+            #expect(try Self.text(harness, item.id) == "after")
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.off.rawValue)
+        }
+    }
+}
