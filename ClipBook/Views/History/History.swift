@@ -1373,12 +1373,10 @@ final class History: NSView {
 
   private func scrollRowFullyIntoView(_ row: Int, alignToTop: Bool) {
     layOutForScrolling()
+    let metrics = scrollMetrics()
     if alignToTop, row == 0, !showsTiles {
-      let clipView = scrollView.contentView
-      let insets = scrollView.contentInsets
-      if abs(clipView.bounds.origin.y + insets.top) > 0.5 {
-        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: -insets.top))
-        scrollView.reflectScrolledClipView(clipView)
+      if abs(metrics.clipView.bounds.origin.y - metrics.minScrollY) > 0.5 {
+        scroll(toY: metrics.minScrollY, metrics: metrics)
       }
       return
     }
@@ -1388,44 +1386,32 @@ final class History: NSView {
       return
     }
 
-    let clipView = scrollView.contentView
-    let insets = scrollView.contentInsets
-    let visibleHeight = max(0, clipView.bounds.height - insets.top - insets.bottom)
     let visibleRect = NSRect(
-      x: clipView.documentVisibleRect.minX,
-      y: clipView.bounds.origin.y + insets.top,
-      width: clipView.documentVisibleRect.width,
-      height: visibleHeight
+      x: metrics.clipView.documentVisibleRect.minX,
+      y: metrics.clipView.bounds.origin.y + metrics.insets.top,
+      width: metrics.clipView.documentVisibleRect.width,
+      height: metrics.visibleHeight
     )
-    let minScrollY = -insets.top
-    let maxScrollY = max(minScrollY, rowsView.frame.height - clipView.bounds.height + insets.bottom)
+    let clampedY = { (y: CGFloat) in min(max(y, metrics.minScrollY), metrics.maxScrollY) }
+    let topAlignedY = clampedY(rowRect.minY - metrics.insets.top)
 
     if alignToTop {
       guard rowRect.minY < visibleRect.minY || rowRect.maxY > visibleRect.maxY else {
         return
       }
 
-      var origin = clipView.bounds.origin
-      origin.y = min(max(rowRect.minY - insets.top, minScrollY), maxScrollY)
-      clipView.scroll(to: origin)
-      scrollView.reflectScrolledClipView(clipView)
+      scroll(toY: topAlignedY, metrics: metrics)
       return
     }
 
     guard rowRect.maxY > visibleRect.maxY else {
       if rowRect.minY < visibleRect.minY {
-        var origin = clipView.bounds.origin
-        origin.y = min(max(rowRect.minY - insets.top, minScrollY), maxScrollY)
-        clipView.scroll(to: origin)
-        scrollView.reflectScrolledClipView(clipView)
+        scroll(toY: topAlignedY, metrics: metrics)
       }
       return
     }
 
-    var origin = clipView.bounds.origin
-    origin.y = min(max(rowRect.maxY - visibleHeight - insets.top, minScrollY), maxScrollY)
-    clipView.scroll(to: origin)
-    scrollView.reflectScrolledClipView(clipView)
+    scroll(toY: clampedY(rowRect.maxY - metrics.visibleHeight - metrics.insets.top), metrics: metrics)
   }
 
   private func configure() {

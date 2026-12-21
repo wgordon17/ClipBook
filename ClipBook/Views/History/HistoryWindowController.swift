@@ -660,13 +660,35 @@ final class HistoryContentViewController: NSViewController {
     let items = model.filteredItems
     let isArrangedByTag = model.orderingTagID != nil
     let resetsDefaultScroll = consumeNeedsDefaultSelectionScroll()
+    settlingPreviewPane(beforeDefaultScroll: resetsDefaultScroll) {
+      reloadListPane(items: items, isArrangedByTag: isArrangedByTag, resetsDefaultScroll: resetsDefaultScroll)
+      updateToolbarFilterState()
+      updateToolbarState()
+    }
+    if schedulesSearchRefresh {
+      scheduleSearchRefreshIfNeeded()
+    }
+  }
+
+  /// Runs `body`, which syncs the list's selection. When the default selection
+  /// scrolls in the same turn, the pane settles before `body` runs, as the
+  /// room it takes from the list decides where the selection ends up, and the
+  /// pending scroll is done with unless `body` moved the selection.
+  private func settlingPreviewPane(beforeDefaultScroll resetsDefaultScroll: Bool, _ body: () -> Void) {
     let flushesPreviewSynchronously = resetsDefaultScroll && isViewLoaded && !isTypingSearchPauseActive
-    let selectedIDBeforeReload = model.selectedItemID
-    // The pane settles before the list scrolls, as the room it takes from the
-    // list decides where the default selection ends up.
+    let selectedIDBefore = model.selectedItemID
     if flushesPreviewSynchronously {
       flushPreviewPaneUpdateNow()
     }
+    body()
+    if flushesPreviewSynchronously, model.selectedItemID == selectedIDBefore {
+      listPaneView.clearPendingDefaultScrollAfterLayout()
+    } else {
+      setNeedsPreviewPaneUpdate()
+    }
+  }
+
+  private func reloadListPane(items: [ClipboardItem], isArrangedByTag: Bool, resetsDefaultScroll: Bool) {
     listPaneView.reload(
       items: items,
       availableTags: model.availableTags,
@@ -691,16 +713,6 @@ final class HistoryContentViewController: NSViewController {
       resetsDefaultScroll: resetsDefaultScroll
     ) { [weak self] in
       self?.applyDefaultHistorySelectionFromEmptySync()
-    }
-    updateToolbarFilterState()
-    updateToolbarState()
-    if flushesPreviewSynchronously, model.selectedItemID == selectedIDBeforeReload {
-      listPaneView.clearPendingDefaultScrollAfterLayout()
-    } else {
-      setNeedsPreviewPaneUpdate()
-    }
-    if schedulesSearchRefresh {
-      scheduleSearchRefreshIfNeeded()
     }
   }
 
@@ -820,19 +832,9 @@ final class HistoryContentViewController: NSViewController {
         return
       }
 
-      let flushesPreviewSynchronously = self.needsDefaultSelectionScroll
-        && self.isViewLoaded
-        && !self.isTypingSearchPauseActive
-      let selectedIDBeforeSync = self.model.selectedItemID
-      if flushesPreviewSynchronously {
-        self.flushPreviewPaneUpdateNow()
-      }
-      self.syncSelectionFromModel()
-      self.updateToolbarState()
-      if flushesPreviewSynchronously, self.model.selectedItemID == selectedIDBeforeSync {
-        self.listPaneView.clearPendingDefaultScrollAfterLayout()
-      } else {
-        self.setNeedsPreviewPaneUpdate()
+      self.settlingPreviewPane(beforeDefaultScroll: self.needsDefaultSelectionScroll) {
+        self.syncSelectionFromModel()
+        self.updateToolbarState()
       }
     }
   }
