@@ -482,6 +482,12 @@ nonisolated extension GRDBHistoryStore {
                 throw error
             }
         case .existingV5:
+            do {
+                try upgradeV5StoreToV6IfNeeded(in: writer, keys: keys)
+            } catch {
+                closeWriterCleanly(writer)
+                throw error
+            }
             let hasSVGIndex = (try? writer.unsafeReentrantRead { db in
                 try Int.fetchOne(
                     db,
@@ -667,7 +673,7 @@ nonisolated extension GRDBHistoryStore {
             journalURL: URL(fileURLWithPath: url.path + "-journal", isDirectory: false)
         ) { db in
             let version = (try Int.fetchOne(db, sql: "PRAGMA user_version")) ?? 0
-            guard version == Self.currentSchemaVersion,
+            guard Self.minimumStoreSchemaVersion...Self.currentSchemaVersion ~= version,
                   try db.tableExists("store_metadata"),
                   let verifier = try Data.fetchOne(
                       db,
@@ -707,6 +713,15 @@ nonisolated extension GRDBHistoryStore {
             let hasStoreMetadata = try db.tableExists("store_metadata")
 
             if hasStoreMetadata {
+                // A store of a newer version holds tables and sealed values this
+                // version cannot read, and one older than the first normalized
+                // layout cannot carry store_metadata. Neither is opened, and no
+                // key is touched for it.
+                guard Self.minimumStoreSchemaVersion...Self.currentSchemaVersion ~= userVersion else {
+                    throw HistoryStoreError.migrationFailed(
+                        "Unsupported history database schema version \(userVersion)"
+                    )
+                }
                 guard let verifier = try Data.fetchOne(
                     db,
                     sql: "SELECT value FROM store_metadata WHERE key = ?",
@@ -1137,6 +1152,7 @@ nonisolated extension GRDBHistoryStore {
         keys: ClipBookDerivedKeys
     ) {
         sweepScrubbingDatabaseSidecars()
+        sweepOrphanedRevisionBlobsAndRecomputeRevisionHeaders(in: writer)
 
         // Inspect managed asset directories on disk first, scrubbing any leftover .scrubbing files
         // immediately and checking whether any stem has both .enc and plain files present before

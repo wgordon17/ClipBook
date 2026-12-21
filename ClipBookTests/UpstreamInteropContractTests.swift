@@ -752,7 +752,7 @@ struct UpstreamInteropContractTests {
                     #expect(sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK)
                     defer { sqlite3_finalize(stmt) }
                     #expect(sqlite3_step(stmt) == SQLITE_ROW)
-                    #expect(sqlite3_column_int(stmt, 0) == 5)
+                    #expect(Int(sqlite3_column_int(stmt, 0)) == GRDBHistoryStore.currentSchemaVersion)
                 }
 
                 // 2. Normalized v5 tables exist (`clips`, `clip_contents`, `clip_tags`, `tags`, `store_metadata`).
@@ -767,7 +767,10 @@ struct UpstreamInteropContractTests {
                             tables.insert(String(cString: namePtr))
                         }
                     }
-                    #expect(tables == ["clips", "clip_contents", "clip_tags", "tags", "store_metadata"])
+                    #expect(tables == [
+                        "clips", "clip_contents", "clip_tags", "tags", "store_metadata",
+                        "clip_revisions", "clip_revision_blobs",
+                    ])
                 }
 
                 // 3. `clips` omits `payload`, `html`, `rtf`, and `searchText`, so legacy Upstream

@@ -1198,4 +1198,338 @@ struct HistoryCryptoAndKeychainTests {
             }
         }
     }
+
+    // MARK: - 5. Revision blob and row primitives
+
+    private static let plainBlobHash = "p:" + String(repeating: "ab12", count: 16)
+    private static let sealedBlobHash = "e:" + String(repeating: "0f9e", count: 16)
+
+    private static func hex(_ digest: some Sequence<UInt8>) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func frame(_ field: Data) -> Data {
+        var length = UInt32(field.count).bigEndian
+        return Data(bytes: &length, count: 4) + field
+    }
+
+    @Test
+    func revisionBlobHashValidationEnforcesLengthPrefixAndLowercaseHex() {
+        #expect(Self.plainBlobHash.utf8.count == HistoryCrypto.revisionBlobHashByteCount)
+        #expect(HistoryCrypto.isValidRevisionBlobHash(Self.plainBlobHash, encrypted: false))
+        #expect(HistoryCrypto.isValidRevisionBlobHash(Self.sealedBlobHash, encrypted: true))
+
+        // The prefix has to match the kind of blob.
+        #expect(!HistoryCrypto.isValidRevisionBlobHash(Self.plainBlobHash, encrypted: true))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash(Self.sealedBlobHash, encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash(String(Self.plainBlobHash.dropFirst(2)), encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("x:" + String(Self.plainBlobHash.dropFirst(2)), encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p-" + String(Self.plainBlobHash.dropFirst(2)), encrypted: false))
+
+        // Exactly 66 bytes: one short or one over fails.
+        #expect(!HistoryCrypto.isValidRevisionBlobHash(String(Self.plainBlobHash.dropLast()), encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash(Self.plainBlobHash + "a", encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("", encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p:", encrypted: false))
+
+        // Lowercase hex only.
+        let body = String(Self.plainBlobHash.dropFirst(2))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p:" + body.uppercased(), encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p:" + String(body.dropLast()) + "g", encrypted: false))
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p:" + String(body.dropLast()) + " ", encrypted: false))
+        // Two bytes in one scalar still add up to 66 bytes but are not hex.
+        #expect(!HistoryCrypto.isValidRevisionBlobHash("p:" + String(body.dropLast(2)) + "é", encrypted: false))
+    }
+
+    @Test
+    func revisionBlobHashDistinguishesPlainFromKeyedAndMatchesIndependentDigests() throws {
+        let keys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x51))
+        let otherKeys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x52))
+        let data = Data("revision body with \0 NUL".utf8)
+
+        let plain = try HistoryCrypto.revisionBlobHash(forPlaintext: data, encrypted: false, keys: nil)
+        #expect(plain == "p:" + Self.hex(SHA256.hash(data: data)))
+        #expect(HistoryCrypto.isValidRevisionBlobHash(plain, encrypted: false))
+
+        let sealed = try HistoryCrypto.revisionBlobHash(forPlaintext: data, encrypted: true, keys: keys)
+        var expected = HMAC<SHA256>(key: keys.contentKeyHMACKey)
+        expected.update(data: Data("rev-blob-v1\0".utf8))
+        expected.update(data: data)
+        #expect(sealed == "e:" + Self.hex(expected.finalize()))
+        #expect(HistoryCrypto.isValidRevisionBlobHash(sealed, encrypted: true))
+        #expect(sealed.dropFirst(2) != plain.dropFirst(2))
+
+        #expect(try HistoryCrypto.revisionBlobHash(forPlaintext: data, encrypted: true, keys: keys) == sealed)
+        #expect(try HistoryCrypto.revisionBlobHash(forPlaintext: data, encrypted: true, keys: otherKeys) != sealed)
+        #expect(
+            try HistoryCrypto.revisionBlobHash(forPlaintext: data + Data([0]), encrypted: true, keys: keys) != sealed
+        )
+
+        // The keyed domains of blobs and images do not overlap.
+        let imageDigest = HistoryCrypto.imageDigest(forPNGData: data, keys: keys)
+        #expect(sealed.dropFirst(2) != imageDigest)
+
+        #expect(throws: HistoryStoreError.self) {
+            _ = try HistoryCrypto.revisionBlobHash(forPlaintext: data, encrypted: true, keys: nil)
+        }
+    }
+
+    @Test
+    func revisionBlobAADFramesTheHashAndRefusesOversizedOnesWithoutTrapping() throws {
+        let aad = try HistoryCrypto.revisionBlobAAD(hash: Self.sealedBlobHash)
+        var expected = Data([HistoryCrypto.aadFormatVersion, UInt8("clip_revision_blobs".utf8.count)])
+        expected.append(Data("clip_revision_blobs".utf8))
+        expected.append(UInt8(Self.sealedBlobHash.utf8.count))
+        expected.append(Data(Self.sealedBlobHash.utf8))
+        #expect(aad == expected)
+        #expect(try HistoryCrypto.revisionBlobAAD(hash: Self.plainBlobHash) != aad)
+
+        let longestFraming = String(repeating: "a", count: 255)
+        #expect(try HistoryCrypto.revisionBlobAAD(hash: longestFraming).last == UInt8(ascii: "a"))
+
+        for length in [256, 300, 70_000] {
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                _ = try HistoryCrypto.revisionBlobAAD(hash: String(repeating: "a", count: length))
+            }
+        }
+    }
+
+    @Test
+    func sealedRevisionBlobRoundTripsAndFailsClosedOnTamperWrongHashAndWrongVersion() throws {
+        let keys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x53))
+        let wrongKeys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x54))
+        let hash = Self.sealedBlobHash
+        let otherHash = "e:" + String(repeating: "7c3d", count: 16)
+
+        for payload in [Data(), Data([0x00]), Data("lzfse or raw bytes \0\u{1}".utf8), Data(repeating: 0xA5, count: 4_096)] {
+            let sealed = try HistoryCrypto.sealRevisionBlob(payload, hash: hash, keys: keys)
+            let again = try HistoryCrypto.sealRevisionBlob(payload, hash: hash, keys: keys)
+            #expect(sealed.first == HistoryCrypto.columnFormatVersion)
+            #expect(sealed.count == 1 + 12 + payload.count + 16)
+            #expect(sealed != again)
+            #expect(try HistoryCrypto.openRevisionBlob(sealed, hash: hash, keys: keys) == payload)
+        }
+
+        let payload = Data("a revision body".utf8)
+        let sealed = try HistoryCrypto.sealRevisionBlob(payload, hash: hash, keys: keys)
+
+        #expect(throws: HistoryStoreError.authenticationFailed) {
+            _ = try HistoryCrypto.openRevisionBlob(sealed, hash: otherHash, keys: keys)
+        }
+        #expect(throws: HistoryStoreError.authenticationFailed) {
+            _ = try HistoryCrypto.openRevisionBlob(sealed, hash: hash, keys: wrongKeys)
+        }
+        #expect(throws: HistoryStoreError.authenticationFailed) {
+            _ = try HistoryCrypto.openRevisionBlob(sealed.prefix(HistoryCrypto.minimumSealedColumnLength - 1), hash: hash, keys: keys)
+        }
+
+        var wrongVersion = sealed
+        wrongVersion[0] = HistoryCrypto.columnFormatVersion &+ 1
+        #expect(throws: HistoryStoreError.authenticationFailed) {
+            _ = try HistoryCrypto.openRevisionBlob(wrongVersion, hash: hash, keys: keys)
+        }
+
+        for offset in [1, 13, sealed.count - 1] {
+            var tampered = sealed
+            tampered[offset] ^= 0x01
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                _ = try HistoryCrypto.openRevisionBlob(tampered, hash: hash, keys: keys)
+            }
+        }
+
+        // A blob sealed for a clip's column does not open as a revision blob.
+        let columnSealed = try HistoryCrypto.sealColumn(
+            payload,
+            table: "clip_revision_blobs",
+            column: hash,
+            clipID: UUID(),
+            keys: keys
+        )
+        #expect(throws: HistoryStoreError.authenticationFailed) {
+            _ = try HistoryCrypto.openRevisionBlob(columnSealed, hash: hash, keys: keys)
+        }
+
+        // Only a sealed-blob identifier can be used to seal or open.
+        for invalid in [Self.plainBlobHash, "e:ABC", String(repeating: "e", count: 300)] {
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                _ = try HistoryCrypto.sealRevisionBlob(payload, hash: invalid, keys: keys)
+            }
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                _ = try HistoryCrypto.openRevisionBlob(sealed, hash: invalid, keys: keys)
+            }
+        }
+    }
+
+    @Test
+    func revisionRowIntegrityPlaintextFramesEachFieldSoShiftedValuesDiffer() {
+        let base = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text",
+            sensitivity: "sensitive",
+            textHash: "e:aa",
+            htmlHash: nil,
+            rtfHash: nil
+        )
+        #expect(base.first == HistoryCrypto.revisionRowIntegrityFormatVersion)
+
+        let sameInputs = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: "sensitive", textHash: "e:aa", htmlHash: nil, rtfHash: nil
+        )
+        #expect(sameInputs == base)
+
+        // The same bytes split differently between neighbouring fields.
+        let shiftedKind = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "textsensitive", sensitivity: "", textHash: "e:aa", htmlHash: nil, rtfHash: nil
+        )
+        let shiftedSensitivity = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "tex", sensitivity: "tsensitive", textHash: "e:aa", htmlHash: nil, rtfHash: nil
+        )
+        #expect(shiftedKind != base)
+        #expect(shiftedSensitivity != base)
+        #expect(shiftedKind != shiftedSensitivity)
+
+        // The same hash in a different slot.
+        let asText = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: nil, textHash: "e:aa", htmlHash: nil, rtfHash: nil
+        )
+        let asHTML = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: nil, textHash: nil, htmlHash: "e:aa", rtfHash: nil
+        )
+        let asRTF = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: nil, textHash: nil, htmlHash: nil, rtfHash: "e:aa"
+        )
+        #expect(Set([asText, asHTML, asRTF]).count == 3)
+
+        // Values moving across the hash boundary.
+        let split = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: nil, textHash: "e:a", htmlHash: "a", rtfHash: nil
+        )
+        let joined = HistoryCrypto.revisionRowIntegrityPlaintext(
+            kind: "text", sensitivity: nil, textHash: "e:aa", htmlHash: "", rtfHash: nil
+        )
+        #expect(split != joined)
+
+        // Four-byte big-endian length before each of the five fields.
+        var expected = Data([HistoryCrypto.revisionRowIntegrityFormatVersion])
+        for field in ["text", "sensitive", "e:aa", "", ""] {
+            expected.append(Self.frame(Data(field.utf8)))
+        }
+        #expect(base == expected)
+    }
+
+    @Test
+    func confidentialContentKeyTracksKindTextHTMLAndRTFUnderItsOwnDomain() {
+        let keys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x55))
+        let otherKeys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x56))
+        let rtfBytes = Data([0x7B, 0x5C, 0x72, 0x74, 0x66])
+
+        func key(
+            _ kind: ClipboardKind = .richText,
+            text: String? = "body",
+            html: String? = "<b>body</b>",
+            rtf: Data? = rtfBytes,
+            keys: ClipBookDerivedKeys? = nil
+        ) -> Data {
+            HistoryCrypto.confidentialContentKey(
+                kind: kind,
+                text: text,
+                html: html,
+                rtfData: rtf,
+                keys: keys ?? ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x55))
+            )
+        }
+
+        let base = key()
+        #expect(base.count == SHA256.byteCount)
+        #expect(key() == base)
+        #expect(key(.text) != base)
+        #expect(key(text: "bodz") != base)
+        #expect(key(html: "<i>body</i>") != base)
+        #expect(key(rtf: Data([0x7B, 0x5C, 0x72, 0x74, 0x67])) != base)
+        #expect(key(keys: otherKeys) != base)
+        #expect(key(text: nil) == key(text: ""))
+        #expect(key(html: nil, rtf: nil) != base)
+
+        // The fields are framed: moving bytes between text and HTML changes the key.
+        #expect(key(text: "bo", html: "dy<b>body</b>") != base)
+        #expect(key(text: "body<b>body</b>", html: "") != key(text: "body", html: "<b>body</b>"))
+
+        var expected = HMAC<SHA256>(key: keys.contentKeyHMACKey)
+        expected.update(data: Data("confidential-v1\0".utf8))
+        var framed = Data()
+        for field in [Data("richText".utf8), Data("body".utf8), Data("<b>body</b>".utf8), rtfBytes] {
+            framed.append(Self.frame(field))
+        }
+        expected.update(data: framed)
+        #expect(base == Data(expected.finalize()))
+
+        // Other keyed domains over the same bytes do not produce this key.
+        #expect(base != HistoryCrypto.contentKey(kind: .richText, canonicalContent: "body", htmlDigest: nil, keys: keys))
+    }
+
+    @Test
+    func storeConfidentialContentKeyIgnoresTextForImageAndFileItems() throws {
+        let keys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x57))
+
+        for kind in [ClipboardKind.image, .file] {
+            let first = ClipboardItem.fixture(kind: kind, text: "recognized one")
+            let second = ClipboardItem.fixture(kind: kind, text: "recognized two")
+            let keyFirst = try #require(GRDBHistoryStore.confidentialContentKey(for: first, keys: keys))
+            let keySecond = try #require(GRDBHistoryStore.confidentialContentKey(for: second, keys: keys))
+            #expect(keyFirst == keySecond)
+        }
+
+        let imageKey = try #require(GRDBHistoryStore.confidentialContentKey(
+            for: ClipboardItem.fixture(kind: .image, text: "same"),
+            keys: keys
+        ))
+        let textKey = try #require(GRDBHistoryStore.confidentialContentKey(
+            for: ClipboardItem.fixture(kind: .text, text: "same"),
+            keys: keys
+        ))
+        #expect(imageKey != textKey)
+        #expect(
+            try #require(GRDBHistoryStore.confidentialContentKey(for: ClipboardItem.fixture(kind: .text, text: "one"), keys: keys))
+                != (try #require(GRDBHistoryStore.confidentialContentKey(for: ClipboardItem.fixture(kind: .text, text: "two"), keys: keys)))
+        )
+
+        // An item without its body in memory has no key to give.
+        let unloaded = ClipboardItem.fixture(kind: .text, text: "body").unloadingContent()
+        #expect(GRDBHistoryStore.confidentialContentKey(for: unloaded, keys: keys) == nil)
+    }
+
+    @Test
+    func columnSealingKeepsItsWireFormatForIndependentlyBuiltBlobs() throws {
+        let keys = ClipBookDerivedKeys(masterKey: CryptoTestHelpers.deterministicMasterKey(seed: 0x58))
+        let clipID = try #require(UUID(uuidString: "01234567-89AB-CDEF-0123-456789ABCDEF"))
+        let plaintext = Data("column plaintext".utf8)
+
+        // AAD: version, length-prefixed table, length-prefixed column, 16 raw UUID bytes.
+        var aad = Data([0x01, 13]) + Data("clip_contents".utf8) + Data([4]) + Data("text".utf8)
+        aad.append(contentsOf: [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        ])
+        #expect(HistoryCrypto.columnAAD(table: "clip_contents", column: "text", clipID: clipID) == aad)
+
+        let handSealed = try AES.GCM.seal(plaintext, using: keys.dbColumnAEADKey, authenticating: aad)
+        let stored = Data([0x01]) + (try #require(handSealed.combined))
+        #expect(
+            try HistoryCrypto.openColumn(stored, table: "clip_contents", column: "text", clipID: clipID, keys: keys)
+                == plaintext
+        )
+
+        let sealedByStore = try HistoryCrypto.sealColumn(
+            plaintext, table: "clip_contents", column: "text", clipID: clipID, keys: keys
+        )
+        #expect(sealedByStore.first == 0x01)
+        let box = try AES.GCM.SealedBox(combined: sealedByStore.dropFirst())
+        #expect(try AES.GCM.open(box, using: keys.dbColumnAEADKey, authenticating: aad) == plaintext)
+
+        // Image digests keep their domain and key.
+        let png = Data("png bytes".utf8)
+        var imageMAC = HMAC<SHA256>(key: keys.contentKeyHMACKey)
+        imageMAC.update(data: Data("image-v1\0".utf8))
+        imageMAC.update(data: png)
+        #expect(HistoryCrypto.imageDigest(forPNGData: png, keys: keys) == Self.hex(imageMAC.finalize()))
+    }
 }

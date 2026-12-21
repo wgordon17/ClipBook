@@ -255,6 +255,14 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     func performInTransaction(_ body: () throws -> Void) throws {
         try base.performInTransaction(body)
     }
+
+    func fetchRevisions(for clipID: UUID) throws -> [ClipboardRevisionSummary] {
+        try base.fetchRevisions(for: clipID)
+    }
+
+    func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem? {
+        try base.fetchActiveItemHeader(id: clipID)
+    }
 }
 
 struct RenderedViewSnapshot {

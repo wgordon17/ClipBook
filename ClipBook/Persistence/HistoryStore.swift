@@ -108,6 +108,14 @@ nonisolated protocol HistoryStore: Sendable {
     /// Rolls back and rethrows if `body` throws. Nested calls join the
     /// enclosing transaction.
     func performInTransaction(_ body: () throws -> Void) throws
+
+    /// The revisions kept for the item, the latest first, read without opening
+    /// any revision body. A sensitive revision comes back masked, with no title
+    /// or preview.
+    func fetchRevisions(for clipID: UUID) throws -> [ClipboardRevisionSummary]
+    /// The header of the item as it is stored, or nil when it is not in the
+    /// history, which includes the Trash.
+    func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem?
 }
 
 nonisolated extension HistoryStore {

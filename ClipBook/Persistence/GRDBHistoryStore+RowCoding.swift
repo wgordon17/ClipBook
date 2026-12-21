@@ -350,6 +350,9 @@ nonisolated extension GRDBHistoryStore {
         let hasFormatting: Bool
         let imageWidth: Int?
         let imageHeight: Int?
+        let modifiedAt: Date?
+        let revisionCount: Int
+        let hasSensitiveRevisions: Bool
 
         init?(row: Row) {
             guard let idString: String = row["id"],
@@ -385,6 +388,9 @@ nonisolated extension GRDBHistoryStore {
             self.hasFormatting = ((row["hasFormatting"] as Int?) ?? 0) != 0
             self.imageWidth = row["imageWidth"]
             self.imageHeight = row["imageHeight"]
+            self.modifiedAt = (row["modifiedAt"] as Double?).map(Date.init(timeIntervalSince1970:))
+            self.revisionCount = (row["revisionCount"] as Int?) ?? 0
+            self.hasSensitiveRevisions = ((row["hasSensitiveRevisions"] as Int?) ?? 0) != 0
         }
     }
 
@@ -511,7 +517,10 @@ nonisolated extension GRDBHistoryStore {
             expiresAt: metadata.expiresAt,
             deletedAt: metadata.deletedAt,
             storedContentKey: metadata.storedContentKey,
-            isStoredEncrypted: metadata.isEncrypted
+            isStoredEncrypted: metadata.isEncrypted,
+            modifiedAt: metadata.modifiedAt,
+            revisionCount: metadata.revisionCount,
+            hasSensitiveRevisions: metadata.hasSensitiveRevisions
         )
     }
 
@@ -632,7 +641,10 @@ nonisolated extension GRDBHistoryStore {
             expiresAt: metadata.expiresAt,
             deletedAt: metadata.deletedAt,
             storedContentKey: metadata.storedContentKey,
-            isCorruptPlaceholder: true
+            isCorruptPlaceholder: true,
+            modifiedAt: metadata.modifiedAt,
+            revisionCount: metadata.revisionCount,
+            hasSensitiveRevisions: metadata.hasSensitiveRevisions
         )
     }
 
@@ -834,7 +846,10 @@ nonisolated extension GRDBHistoryStore {
             FROM clips c
             LEFT JOIN clip_contents cc ON cc.clipId = c.id
             WHERE c.kind = ? AND c.contentKey = ?
-            ORDER BY c.deletedAt IS NOT NULL, c.copiedAt DESC
+            ORDER BY (c.deletedAt IS NULL) DESC,
+                     (c.isFavorite = 1 OR EXISTS (SELECT 1 FROM clip_tags WHERE clip_tags.clipId = c.id)) DESC,
+                     c.isFavorite DESC,
+                     c.copiedAt DESC
             """)
         let cursor = try Row.fetchCursor(stmt, arguments: [kind.rawValue, contentKeyBlob])
         return try fetchFirstMatchingItem(in: db, cursor: cursor, keys: keys) { !$0.isCorruptPlaceholder }
@@ -962,11 +977,7 @@ nonisolated extension GRDBHistoryStore {
             return [:]
         }
         var map: [String: TagAttachment] = [:]
-        var offset = 0
-        while offset < clipIDStrings.count {
-            let end = min(offset + Self.searchInClauseBatchLimit, clipIDStrings.count)
-            let batch = Array(clipIDStrings[offset..<end])
-            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+        try Self.forEachInClauseBatch(clipIDStrings) { placeholders, arguments in
             let sql = """
                 SELECT ct.clipId, ct.tagId, ct.sortOrder, t.name
                 FROM clip_tags ct
@@ -974,14 +985,30 @@ nonisolated extension GRDBHistoryStore {
                 WHERE ct.clipId IN (\(placeholders))
                 ORDER BY t.name COLLATE NOCASE ASC, t.id ASC
                 """
-            let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(batch))
+            let cursor = try Row.fetchCursor(db, sql: sql, arguments: arguments)
             while let row = try cursor.next() {
                 let clipID: String = row["clipId"]
                 map[clipID, default: TagAttachment()].append(row: row)
             }
-            offset = end
         }
         return map
+    }
+
+    /// Runs `body` once for each batch of at most `searchInClauseBatchLimit`
+    /// values, with the placeholders of an `IN (...)` list and its arguments,
+    /// so no statement binds more parameters than SQLite allows.
+    static func forEachInClauseBatch(
+        _ values: [String],
+        _ body: (_ placeholders: String, _ arguments: StatementArguments) throws -> Void
+    ) throws {
+        var offset = 0
+        while offset < values.count {
+            let end = min(offset + searchInClauseBatchLimit, values.count)
+            let batch = Array(values[offset..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            try body(placeholders, StatementArguments(batch))
+            offset = end
+        }
     }
 
     func fetchTagAttachment(in db: Database, clipIDString: String) throws -> TagAttachment {

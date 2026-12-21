@@ -355,7 +355,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(try Data(contentsOf: plainImageURL) == plainImagePNG)
 
                     let (schemaVersion, hasFTSTable, hasPayloadCol) = try Self.inspectDatabaseState(at: dbURL)
-                    #expect(schemaVersion == 5)
+                    #expect(schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                     #expect(!hasFTSTable)
                     #expect(!hasPayloadCol)
 
@@ -1960,7 +1960,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(Set(itemsA.map(\.id)) == [mainIDA, walIDA])
                     let hydratedTextsA = Set(try itemsA.compactMap { try storeA.loadingContent(of: $0, scope: .body).text })
                     #expect(hydratedTextsA == ["RecoveredLegacyMainRowA", "RecoveredLegacyWALRowA"])
-                    #expect(try Self.inspectDatabaseState(at: dbURLA).schemaVersion == 5)
+                    #expect(try Self.inspectDatabaseState(at: dbURLA).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                     for fileURL in try Self.allRegularFilesRecursively(in: dirA) {
                         let name = fileURL.lastPathComponent
@@ -2001,6 +2001,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     at: seedDBURLB,
                     to: migratingURLB
                 )
+                try RevisionStoreTests.downgradeToV5(at: migratingURLB)
                 #expect(!fileManager.fileExists(atPath: dbURLB.path))
                 #expect(try Self.queryInt(at: migratingURLB, "PRAGMA user_version;") == 5)
 
@@ -2024,6 +2025,13 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     let itemsB = try storeB.fetchAll()
                     #expect(itemsB.map(\.id) == [promotedClipID])
                     #expect(try storeB.loadingContent(of: try #require(itemsB.first), scope: .body).text == "PromotedCompletedV5Clip")
+                    #expect(try Self.inspectDatabaseState(at: dbURLB).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
+                    #expect(
+                        try Self.queryInt(
+                            at: dbURLB,
+                            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs');"
+                        ) == 2
+                    )
 
                     var zeroedBytesB = [UInt8](repeating: 0xFF, count: scrubbingPayloadB.count)
                     let readScrubbedB = Darwin.pread(scrubbingFDB, &zeroedBytesB, zeroedBytesB.count, 0)
@@ -2079,7 +2087,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(Set(itemsC.map(\.id)) == [mainIDC, walIDC])
                     let hydratedTextsC = Set(try itemsC.compactMap { try storeC.loadingContent(of: $0, scope: .body).text })
                     #expect(hydratedTextsC == ["HardlinkedMainRowC", "HardlinkedWALRowC"])
-                    #expect(try Self.inspectDatabaseState(at: dbURLC).schemaVersion == 5)
+                    #expect(try Self.inspectDatabaseState(at: dbURLC).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                     #expect(!fileManager.fileExists(atPath: scrubbingDBC.path))
                     #expect(!fileManager.fileExists(atPath: scrubbingWALC.path))
                 }
@@ -3171,7 +3179,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(try store.fetchTags().map(\.name) == ["LegacyTag"])
                 }
                 let migratedState = try Self.inspectDatabaseState(at: sameVersion.dbURL)
-                #expect(migratedState.schemaVersion == 5)
+                #expect(migratedState.schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                 #expect(!migratedState.hasPayloadColumn)
                 #expect(
                     try Self.queryInt(
@@ -3194,7 +3202,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     defer { store.close() }
                     #expect(try store.fetchAll().map(\.id) == [higherID])
                 }
-                #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == 5)
+                #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                 // An unknown version with no rows migrates to an empty store.
                 let emptyClips = try makeLegacyStore(named: "EmptyClips", userVersion: 5, clips: [])
@@ -3203,7 +3211,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     defer { store.close() }
                     #expect(try store.fetchAll().isEmpty)
                 }
-                #expect(try Self.inspectDatabaseState(at: emptyClips.dbURL).schemaVersion == 5)
+                #expect(try Self.inspectDatabaseState(at: emptyClips.dbURL).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                 // An unknown version with a row that does not decode fails and leaves the source as it was.
                 try expectRejectedAndUntouched(
@@ -5475,6 +5483,658 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 .write(to: archiveURL.appendingPathComponent("history.json"))
 
             try setupFiles(archiveURL)
+        }
+    }
+}
+
+extension SQLiteHistoryStoreAndArchiveTests {
+    @Suite
+    struct RevisionStoreTests {
+        nonisolated private final class CountingKeyProvider: DatabaseKeyProvider, Sendable {
+            let key: SymmetricKey
+            private let calls = OSAllocatedUnfairLock(initialState: 0)
+
+            init(key: SymmetricKey = SymmetricKey(size: .bits256)) {
+                self.key = key
+            }
+
+            var callCount: Int { calls.withLock { $0 } }
+
+            func loadOrCreateMasterKey(canCreateNewKey: Bool) throws -> SymmetricKey {
+                calls.withLock { $0 += 1 }
+                return key
+            }
+        }
+
+        static let revisionClipColumns = [
+            "modifiedAt", "revisionCount", "hasSensitiveRevisions",
+            "lastAction", "lastTransformRawValue", "confidentialContentKey",
+        ]
+
+        static func withDatabase<T>(at dbURL: URL, _ body: (OpaquePointer) throws -> T) throws -> T {
+            var db: OpaquePointer?
+            guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                throw HistoryStoreError.openFailed
+            }
+            defer { sqlite3_close(db) }
+            return try body(db)
+        }
+
+        static func exec(at dbURL: URL, _ sql: String) throws {
+            try withDatabase(at: dbURL) { db in
+                guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                    throw TestSQLiteFixtureError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                }
+            }
+        }
+
+        static func queryText(at dbURL: URL, _ sql: String) throws -> String? {
+            try withDatabase(at: dbURL) { db in
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                    throw TestSQLiteFixtureError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(statement) }
+                guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else {
+                    return nil
+                }
+                return String(cString: text)
+            }
+        }
+
+        static func queryInt(at dbURL: URL, _ sql: String) throws -> Int? {
+            try queryText(at: dbURL, sql).flatMap { Int($0) }
+        }
+
+        /// Turns a store of the current layout into one of version 5.
+        static func downgradeToV5(at dbURL: URL) throws {
+            var sql = """
+                PRAGMA journal_mode = DELETE;
+                DROP TABLE IF EXISTS clip_revisions;
+                DROP TABLE IF EXISTS clip_revision_blobs;
+                """
+            for column in revisionClipColumns {
+                sql += "\nALTER TABLE clips DROP COLUMN \(column);"
+            }
+            sql += "\nPRAGMA user_version = 5;"
+            try exec(at: dbURL, sql)
+        }
+
+        static func blobHash(_ number: Int) -> String {
+            let digits = String(number, radix: 16)
+            return "p:" + String(repeating: "0", count: 64 - digits.count) + digits
+        }
+
+        static func seedBlob(at dbURL: URL, hash: String) throws {
+            try exec(at: dbURL, """
+                INSERT INTO clip_revision_blobs (hash, compression, isEncrypted, rawByteLength, bytes)
+                VALUES ('\(hash)', 0, 0, 3, X'010203');
+                """)
+        }
+
+        static func seedRevision(
+            at dbURL: URL,
+            clipID: UUID,
+            sequence: Int,
+            textHash: String? = nil,
+            htmlHash: String? = nil,
+            rtfHash: String? = nil,
+            isSensitive: Bool = false,
+            isEncrypted: Bool = false,
+            title: String? = nil,
+            preview: String? = nil
+        ) throws {
+            func literal(_ value: String?) -> String {
+                value.map { "'\($0)'" } ?? "NULL"
+            }
+            try exec(at: dbURL, """
+                INSERT INTO clip_revisions (
+                    clipId, sequence, action, createdAt, kind, title, byteSize, preview,
+                    isSensitive, isEncrypted, textHash, htmlHash, rtfHash
+                ) VALUES (
+                    '\(clipID.uuidString)', \(sequence), 'edit', 1700000000, 'text', \(literal(title)), 10,
+                    \(literal(preview)), \(isSensitive ? 1 : 0), \(isEncrypted ? 1 : 0),
+                    \(literal(textHash)), \(literal(htmlHash)), \(literal(rtfHash))
+                );
+                """)
+        }
+
+        static func count(at dbURL: URL, _ table: String, where clause: String = "1") throws -> Int {
+            try #require(try queryInt(at: dbURL, "SELECT count(*) FROM \(table) WHERE \(clause);"))
+        }
+
+        static func fileListing(in directory: URL) throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        }
+
+        // MARK: Schema
+
+        @Test
+        func freshStoreIsCurrentVersionWithRevisionTablesAndIndexes() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                try store.upsert(ClipboardItem.fixture(text: "fresh"))
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+
+                #expect(GRDBHistoryStore.currentSchemaVersion == 6)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                for index in [
+                    "idx_clip_revisions_clipId_seq", "idx_clip_revisions_expiresAt", "idx_clip_revisions_sensitive",
+                    "idx_clip_revisions_textHash", "idx_clip_revisions_htmlHash", "idx_clip_revisions_rtfHash",
+                ] {
+                    #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'index' AND name = '\(index)'") == 1, "\(index)")
+                }
+                for column in Self.revisionClipColumns {
+                    #expect(try Self.count(at: dbURL, "pragma_table_info('clips')", where: "name = '\(column)'") == 1, "\(column)")
+                }
+                #expect(try store.fetchAll().first?.modifiedAt == nil)
+                #expect(try store.fetchAll().first?.revisionCount == nil)
+            }
+        }
+
+        @Test
+        func inPlaceUpgradeFromV5KeepsDataAndGivesSensitiveRowsAConfidentialKey() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let plainID = UUID()
+                let secretID = UUID()
+                let secretText = ["sk", "-proj-", "UPGRADE_CANARY_", "1234567890abcdef"].joined()
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(id: plainID, text: "plain upgrade body", copiedAt: Date(timeIntervalSince1970: 1_700_000_100)))
+                    try seed.upsert(ClipboardItem.fixture(
+                        id: secretID, text: secretText, copiedAt: Date(timeIntervalSince1970: 1_700_000_200), sensitivity: .sensitive
+                    ))
+                    seed.close()
+                }
+                let seededKeyHex = try #require(try Self.queryText(
+                    at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(secretID.uuidString)';"
+                ))
+                #expect(seededKeyHex.count == 64)
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(plainID.uuidString)';") == 1)
+
+                try Self.downgradeToV5(at: dbURL)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 5)
+                #expect(try Self.count(at: dbURL, "pragma_table_info('clips')", where: "name = 'confidentialContentKey'") == 0)
+                #expect(try Self.count(at: dbURL, "sqlite_master", where: "name LIKE 'clip_revision%'") == 0)
+
+                for _ in 0..<2 {
+                    let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    defer { store.close() }
+                    #expect(store.lockState == .unlocked)
+                    let items = try store.fetchAll()
+                    #expect(items.map(\.id) == [secretID, plainID])
+                    let texts = try items.map { try store.loadingContent(of: $0, scope: .body).text }
+                    #expect(texts == [secretText, "plain upgrade body"])
+                    #expect(items.allSatisfy { $0.revisionCount == nil && $0.modifiedAt == nil })
+
+                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                    #expect(try Self.count(at: dbURL, "sqlite_master", where: "name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                    #expect(
+                        try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(secretID.uuidString)';")
+                            == seededKeyHex
+                    )
+                    #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(plainID.uuidString)';") == 1)
+                }
+                _ = keys
+            }
+        }
+
+        @Test
+        func upgradeFromV5BacksFillSensitiveRowWithHTMLAndRTFFromItsFullBody() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let clipID = UUID()
+                let text = ["sk", "-proj-", "FORMATTED_CANARY_", "abcdef1234567890"].joined()
+                let html = "<p><b>\(text)</b></p>"
+                let rtf = Data("{\\rtf1\\ansi \(text)}".utf8)
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(
+                        id: clipID, kind: .richText, text: text, rtfData: rtf, html: html, sensitivity: .sensitive
+                    ))
+                    seed.close()
+                }
+                let expected = HistoryCrypto.confidentialContentKey(
+                    kind: .richText, text: text, html: html, rtfData: rtf, keys: keys
+                )
+                let expectedHex = expected.map { String(format: "%02X", $0) }.joined()
+                #expect(try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(clipID.uuidString)';") == expectedHex)
+
+                try Self.downgradeToV5(at: dbURL)
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+                let storedHex = try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(clipID.uuidString)';")
+                #expect(storedHex != nil, "The backfill left the key NULL for a sensitive row with HTML and RTF")
+                #expect(storedHex == expectedHex)
+            }
+        }
+
+        // MARK: Crash promotion and fail-closed probe
+
+        @Test
+        func migratingFilePromotionHandlesCompletedV5AndV6Databases() throws {
+            for startsAtV5 in [true, false] {
+                try TestSupport.withTemporaryDirectory { root in
+                    let seedDirectory = root.appendingPathComponent("Seed", isDirectory: true)
+                    let directory = root.appendingPathComponent("Live", isDirectory: true)
+                    try FileManager.default.createDirectory(at: seedDirectory, withIntermediateDirectories: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let masterKey = SymmetricKey(size: .bits256)
+                    let clipID = UUID()
+                    let secretID = UUID()
+                    let seed = GRDBHistoryStore(directory: seedDirectory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(id: clipID, text: "promoted body"))
+                    try seed.upsert(ClipboardItem.fixture(id: secretID, text: "promoted secret", sensitivity: .sensitive))
+                    seed.close()
+
+                    let seedURL = seedDirectory.appendingPathComponent("History.sqlite")
+                    try Self.exec(at: seedURL, "PRAGMA journal_mode = DELETE;")
+                    if startsAtV5 {
+                        try Self.downgradeToV5(at: seedURL)
+                    }
+                    let migratingURL = directory.appendingPathComponent("History.v5.migrating.sqlite")
+                    let liveURL = directory.appendingPathComponent("History.sqlite")
+                    try FileManager.default.copyItem(at: seedURL, to: migratingURL)
+                    #expect(try Self.queryInt(at: migratingURL, "PRAGMA user_version;") == (startsAtV5 ? 5 : 6))
+
+                    let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    defer { store.close() }
+                    #expect(store.lockState == .unlocked)
+                    #expect(FileManager.default.fileExists(atPath: liveURL.path))
+                    #expect(!FileManager.default.fileExists(atPath: migratingURL.path))
+                    #expect(Set(try store.fetchAll().map(\.id)) == [clipID, secretID])
+                    #expect(try Self.queryInt(at: liveURL, "PRAGMA user_version;") == 6)
+                    #expect(try Self.count(at: liveURL, "sqlite_master", where: "name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                    #expect(try Self.count(at: liveURL, "clips", where: "confidentialContentKey IS NOT NULL") == 1)
+                }
+            }
+        }
+
+        @Test
+        func versionSevenStoreFailsClosedWithoutTouchingFilesOrKeys() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                try seed.upsert(ClipboardItem.fixture(text: "future store"))
+                seed.close()
+
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                try Self.exec(at: dbURL, "PRAGMA journal_mode = DELETE; PRAGMA user_version = 7;")
+                let bytesBefore = try Data(contentsOf: dbURL)
+                let listingBefore = try Self.fileListing(in: directory)
+
+                let provider = CountingKeyProvider(key: masterKey)
+                let store = GRDBHistoryStore(directory: directory, keyProvider: provider)
+                defer { store.close() }
+                #expect(!store.isOpen)
+                do {
+                    _ = try store.fetchAll()
+                    Issue.record("A version 7 store must not open")
+                } catch HistoryStoreError.migrationFailed(let message) {
+                    #expect(message.contains("7"))
+                }
+                #expect(provider.callCount == 0)
+                #expect(try Data(contentsOf: dbURL) == bytesBefore)
+                #expect(try Self.fileListing(in: directory) == listingBefore)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 7)
+            }
+        }
+
+        // MARK: Query plans
+
+        @Test
+        func listAndSearchQueriesNeverTouchRevisionTablesWhileRevisionReadsUseTheSequenceIndex() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                try store.upsert(ClipboardItem.fixture(text: "plan"))
+
+                let fetchAllPlan = try store.explainQueryPlan(
+                    "SELECT c.* FROM clips c WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC"
+                ).joined(separator: "\n")
+                let searchPlan = try store.explainQueryPlan("""
+                    SELECT c.id, c.kind, c.isEncrypted, c.sourceAppName, c.title, c.filePathsData, c.linkPreviewData,
+                           cc.text, cc.qrCodeText
+                    FROM clips c
+                    LEFT JOIN clip_contents cc ON cc.clipId = c.id
+                    WHERE c.id IN ('\(UUID().uuidString)', '\(UUID().uuidString)') AND c.deletedAt IS NULL
+                    """).joined(separator: "\n")
+                for plan in [fetchAllPlan, searchPlan] {
+                    #expect(!plan.contains("clip_revisions"))
+                    #expect(!plan.contains("clip_revision_blobs"))
+                    #expect(plan.contains("clips"))
+                }
+
+                let revisionPlan = try store.explainQueryPlan("""
+                    SELECT sequence FROM clip_revisions WHERE clipId = '\(UUID().uuidString)' ORDER BY sequence DESC
+                    """).joined(separator: "\n")
+                #expect(revisionPlan.contains("idx_clip_revisions_clipId_seq"))
+            }
+        }
+
+        // MARK: Column preservation
+
+        @Test
+        func revisionColumnsSurviveUpsertSaveAndReconcileAndSetSensitivity() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = ClipboardItem.fixture(text: "keep my columns")
+                let untouched = ClipboardItem.fixture(text: "no key yet")
+                try store.upsert(item)
+                try store.upsert(untouched)
+
+                let seededKey = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET modifiedAt = 1700000500, revisionCount = 2, hasSensitiveRevisions = 1,
+                        lastAction = 'transform', lastTransformRawValue = 'upperCase',
+                        confidentialContentKey = X'\(seededKey)'
+                    WHERE id = '\(item.id.uuidString)';
+                    """)
+
+                func assertSeeded(_ step: String) throws {
+                    let id = item.id.uuidString
+                    #expect(try Self.queryInt(at: dbURL, "SELECT CAST(modifiedAt AS INTEGER) FROM clips WHERE id = '\(id)';") == 1_700_000_500, "\(step)")
+                    #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(id)';") == 2, "\(step)")
+                    #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(id)';") == 1, "\(step)")
+                    #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(id)';") == "transform", "\(step)")
+                    #expect(try Self.queryText(at: dbURL, "SELECT lastTransformRawValue FROM clips WHERE id = '\(id)';") == "upperCase", "\(step)")
+                    #expect(try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(id)';") == seededKey, "\(step)")
+                }
+
+                var retitled = item
+                retitled.title = "Retitled once"
+                try store.upsert(retitled)
+                try assertSeeded("upsert")
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(header.revisionCount == 2)
+                #expect(header.hasSensitiveRevisions == true)
+                #expect(header.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                retitled.title = "Retitled twice"
+                let reconciled = try store.saveAndReconcileItem(retitled, convertingExternalAssets: false)
+                try assertSeeded("saveAndReconcileItem")
+                #expect(reconciled.revisionCount == 2)
+                #expect(reconciled.hasSensitiveRevisions == true)
+                #expect(reconciled.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                let marked = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try assertSeeded("setSensitivity(.sensitive)")
+                #expect(marked.revisionCount == 2)
+                _ = try store.setSensitivity(.notSensitive, for: item.id)
+                try assertSeeded("setSensitivity(.notSensitive)")
+
+                // A row with no key gets one when it becomes sensitive.
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(untouched.id.uuidString)';") == 1)
+                _ = try store.setSensitivity(.sensitive, for: untouched.id)
+                #expect(try Self.queryInt(at: dbURL, "SELECT length(confidentialContentKey) FROM clips WHERE id = '\(untouched.id.uuidString)';") == 32)
+            }
+        }
+
+        @Test
+        func capturingTrashedContentClearsItsRevisionsBlobsAndHeaderColumns() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let trashed = ClipboardItem.fixture(text: "revive me")
+                let other = ClipboardItem.fixture(text: "another clip")
+                try store.upsert(trashed)
+                try store.upsert(other)
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+
+                let revivedHash = Self.blobHash(1)
+                let sharedHash = Self.blobHash(2)
+                try Self.seedBlob(at: dbURL, hash: revivedHash)
+                try Self.seedBlob(at: dbURL, hash: sharedHash)
+                try Self.seedRevision(at: dbURL, clipID: trashed.id, sequence: 0, textHash: revivedHash)
+                try Self.seedRevision(at: dbURL, clipID: trashed.id, sequence: 1, textHash: sharedHash)
+                try Self.seedRevision(at: dbURL, clipID: other.id, sequence: 0, textHash: sharedHash)
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET modifiedAt = 1700000500, revisionCount = 2, hasSensitiveRevisions = 1,
+                        lastAction = 'edit', lastTransformRawValue = 'x', confidentialContentKey = X'AA'
+                    WHERE id = '\(trashed.id.uuidString)';
+                    """)
+
+                let revived = try store.capture(ClipboardItem.fixture(text: "revive me"), updatesCopySequence: false)
+                #expect(revived.id == trashed.id)
+                #expect(revived.deletedAt == nil)
+                #expect(revived.modifiedAt == nil)
+                #expect(revived.revisionCount == nil)
+                #expect(revived.hasSensitiveRevisions == nil)
+
+                let id = trashed.id.uuidString
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(other.id.uuidString)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(revivedHash)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(sharedHash)'") == 1)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND modifiedAt IS NULL AND revisionCount = 0 AND hasSensitiveRevisions = 0 AND lastAction IS NULL AND lastTransformRawValue IS NULL AND confidentialContentKey IS NULL") == 1)
+            }
+        }
+
+        // MARK: Blob garbage collection
+
+        @Test
+        func deletingClipsCollectsOnlyBlobsNoRevisionStillReferences() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let first = ClipboardItem.fixture(text: "gc first")
+                let second = ClipboardItem.fixture(text: "gc second")
+                try store.upsert(first)
+                try store.upsert(second)
+                let (onlyFirst, shared, onlySecond, orphan) = (Self.blobHash(10), Self.blobHash(11), Self.blobHash(12), Self.blobHash(13))
+                for hash in [onlyFirst, shared, onlySecond, orphan] {
+                    try Self.seedBlob(at: dbURL, hash: hash)
+                }
+                try Self.seedRevision(at: dbURL, clipID: first.id, sequence: 0, textHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: first.id, sequence: 1, htmlHash: onlyFirst, rtfHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: second.id, sequence: 0, textHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: second.id, sequence: 1, textHash: onlySecond)
+
+                func blobs() throws -> Set<String> {
+                    var result: Set<String> = []
+                    for number in 10...13 {
+                        let hash = Self.blobHash(number)
+                        if try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(hash)'") == 1 {
+                            result.insert(hash)
+                        }
+                    }
+                    return result
+                }
+
+                try store.delete(first.id)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(first.id.uuidString)'") == 0)
+                // Only the deleted clip's own blobs are candidates, so the orphan stays for the open-time sweep.
+                #expect(try blobs() == [shared, onlySecond, orphan])
+
+                try store.delete(ids: [second.id])
+                #expect(try blobs() == [orphan])
+
+                try store.clear()
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+            }
+        }
+
+        @Test
+        func clearKeepingFavoritesCollectsEveryUnreferencedBlobAndKeepsKeptRevisions() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let favorite = ClipboardItem.fixture(text: "kept favorite", isFavorite: true)
+                let plain = ClipboardItem.fixture(text: "plain loser")
+                try store.upsert(favorite)
+                try store.upsert(plain)
+                let (kept, lost, orphan) = (Self.blobHash(20), Self.blobHash(21), Self.blobHash(22))
+                for hash in [kept, lost, orphan] {
+                    try Self.seedBlob(at: dbURL, hash: hash)
+                }
+                try Self.seedRevision(at: dbURL, clipID: favorite.id, sequence: 0, textHash: kept)
+                try Self.seedRevision(at: dbURL, clipID: plain.id, sequence: 0, textHash: lost)
+
+                try store.clear(keepingFavoritesAndTaggedItems: true)
+                #expect(try store.fetchAll().map(\.id) == [favorite.id])
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(kept)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash IN ('\(lost)', '\(orphan)')") == 0)
+            }
+        }
+
+        @Test
+        func openingTheStoreSweepsOrphanBlobsAndRecomputesRevisionHeaders() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let mixed = ClipboardItem.fixture(text: "mixed revisions")
+                let sealedOnly = ClipboardItem.fixture(text: "sealed revision")
+                let clean = ClipboardItem.fixture(text: "clean revisions")
+                let none = ClipboardItem.fixture(text: "no revisions")
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    for item in [mixed, sealedOnly, clean, none] {
+                        try seed.upsert(item)
+                    }
+                    seed.close()
+                }
+                let referenced = Self.blobHash(30)
+                let orphan = Self.blobHash(31)
+                try Self.seedBlob(at: dbURL, hash: referenced)
+                try Self.seedBlob(at: dbURL, hash: orphan)
+                try Self.seedRevision(at: dbURL, clipID: mixed.id, sequence: 0, textHash: referenced)
+                try Self.seedRevision(at: dbURL, clipID: mixed.id, sequence: 1, isSensitive: true)
+                try Self.seedRevision(at: dbURL, clipID: sealedOnly.id, sequence: 0, isEncrypted: true)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 0)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 1)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 2)
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET revisionCount = 9, hasSensitiveRevisions = 0 WHERE id = '\(mixed.id.uuidString)';
+                    UPDATE clips SET revisionCount = 1, hasSensitiveRevisions = 0 WHERE id = '\(sealedOnly.id.uuidString)';
+                    UPDATE clips SET revisionCount = 3, hasSensitiveRevisions = 1 WHERE id = '\(clean.id.uuidString)';
+                    UPDATE clips SET revisionCount = 4, hasSensitiveRevisions = 1 WHERE id = '\(none.id.uuidString)';
+                    """)
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(referenced)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(orphan)'") == 0)
+
+                func header(_ item: ClipboardItem) throws -> (Int?, Bool?) {
+                    let loaded = try #require(try store.fetchAll().first { $0.id == item.id })
+                    return (loaded.revisionCount, loaded.hasSensitiveRevisions)
+                }
+                #expect(try header(mixed) == (2, true))
+                #expect(try header(sealedOnly) == (1, true))
+                #expect(try header(clean) == (3, nil))
+                #expect(try header(none) == (nil, nil))
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(none.id.uuidString)';") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(clean.id.uuidString)';") == 0)
+            }
+        }
+
+        // MARK: Capture matching and revision reads
+
+        @Test
+        func captureMatchesActiveThenKeptThenFavoriteThenNewestDuplicate() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let tag = try store.createTag(name: "Keep", color: "#3B85ED")
+                let older = Date(timeIntervalSince1970: 1_700_000_000)
+                let newer = Date(timeIntervalSince1970: 1_700_000_900)
+
+                // A favorite beats a newer plain duplicate.
+                let favorite = ClipboardItem.fixture(text: "dup favorite", copiedAt: older, isFavorite: true)
+                let newerPlain = ClipboardItem.fixture(text: "dup favorite", copiedAt: newer)
+                try store.upsert(favorite)
+                try store.upsert(newerPlain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup favorite"), updatesCopySequence: false).id == favorite.id)
+
+                // A tagged item beats a newer plain duplicate.
+                let tagged = ClipboardItem.fixture(text: "dup tagged", copiedAt: older, tags: [tag.id])
+                let plain = ClipboardItem.fixture(text: "dup tagged", copiedAt: newer)
+                try store.upsert(tagged)
+                try store.upsert(plain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup tagged"), updatesCopySequence: false).id == tagged.id)
+
+                // A favorite beats a tagged duplicate.
+                let taggedOnly = ClipboardItem.fixture(text: "dup both", copiedAt: newer, tags: [tag.id])
+                let favoriteOnly = ClipboardItem.fixture(text: "dup both", copiedAt: older, isFavorite: true)
+                try store.upsert(taggedOnly)
+                try store.upsert(favoriteOnly)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup both"), updatesCopySequence: false).id == favoriteOnly.id)
+
+                // An active duplicate beats a trashed kept one.
+                let trashedFavorite = ClipboardItem.fixture(text: "dup trashed", copiedAt: newer, isFavorite: true)
+                let activePlain = ClipboardItem.fixture(text: "dup trashed", copiedAt: older)
+                try store.upsert(trashedFavorite)
+                try store.upsert(activePlain)
+                try store.moveToTrash(ids: [trashedFavorite.id], at: Date(timeIntervalSince1970: 1_700_001_000))
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup trashed"), updatesCopySequence: false).id == activePlain.id)
+
+                // Equal rank falls back to the newest copy.
+                let oldPlain = ClipboardItem.fixture(text: "dup plain", copiedAt: older)
+                let newPlain = ClipboardItem.fixture(text: "dup plain", copiedAt: newer)
+                try store.upsert(oldPlain)
+                try store.upsert(newPlain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup plain"), updatesCopySequence: false).id == newPlain.id)
+            }
+        }
+
+        @Test
+        func fetchRevisionsOrdersLatestFirstAndMasksSealedRows() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let item = ClipboardItem.fixture(text: "revisions")
+                try store.upsert(item)
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 0, title: "Plain title", preview: "Plain preview")
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 1, isEncrypted: true, title: "sealed title junk", preview: "sealed preview junk")
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 2, isSensitive: true, title: "flagged title", preview: "flagged preview")
+
+                let revisions = try store.fetchRevisions(for: item.id)
+                #expect(revisions.map(\.sequence) == [2, 1, 0])
+
+                let sealed = try #require(revisions.first { $0.sequence == 1 })
+                #expect(sealed.isSensitive)
+                #expect(sealed.title == nil)
+                #expect(sealed.preview == nil)
+
+                let flagged = try #require(revisions.first { $0.sequence == 2 })
+                #expect(flagged.isSensitive)
+                #expect(flagged.title == nil)
+                #expect(flagged.preview == nil)
+
+                let original = try #require(revisions.first { $0.sequence == 0 })
+                #expect(original.isOriginal)
+                #expect(!original.isSensitive)
+                #expect(original.title == "Plain title")
+                #expect(original.preview == "Plain preview")
+
+                #expect(try store.fetchRevisions(for: UUID()).isEmpty)
+            }
+        }
+
+        @Test
+        func fetchActiveItemHeaderReturnsHeadersOfActiveItemsOnly() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let active = ClipboardItem.fixture(text: "active header")
+                let trashed = ClipboardItem.fixture(text: "trashed header")
+                try store.upsert(active)
+                try store.upsert(trashed)
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                try Self.exec(at: dbURL, "UPDATE clips SET revisionCount = 3 WHERE id = '\(active.id.uuidString)';")
+
+                let header = try #require(try store.fetchActiveItemHeader(id: active.id))
+                #expect(header.id == active.id)
+                #expect(header.revisionCount == 3)
+                #expect(!header.isContentLoaded)
+                #expect(try store.fetchActiveItemHeader(id: trashed.id) == nil)
+                #expect(try store.fetchActiveItemHeader(id: UUID()) == nil)
+            }
         }
     }
 }
