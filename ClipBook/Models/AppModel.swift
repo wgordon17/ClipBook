@@ -176,9 +176,15 @@ final class AppModel: ObservableObject {
                 invalidateSortedListedItems()
                 invalidateFilteredItems()
             }
+            syncPreferencesFromMainChange()
         }
     }
-    @Published var forkPreferences = ForkPreferences()
+    @Published var forkPreferences = ForkPreferences() {
+        didSet {
+            syncPreferencesFromForkChange()
+        }
+    }
+    private var isSyncingPreferences = false
     @Published var historySortOption: HistorySortOption = .lastCopyTime {
         didSet {
             invalidateSortedListedItems()
@@ -247,6 +253,49 @@ final class AppModel: ObservableObject {
     private var cachedSearchCorpus: HistorySearchCorpus?
     private(set) var sortedListRevision = 0
     private(set) var searchResult: HistorySearchResult?
+
+    /// Replaces both preference structs without the cross-sync observers
+    /// running against a half-loaded state.
+    func applyLoadedPreferences(_ preferences: AppPreferences, forkPreferences: ForkPreferences) {
+        isSyncingPreferences = true
+        defer { isSyncingPreferences = false }
+        if self.preferences != preferences {
+            self.preferences = preferences
+        }
+        if self.forkPreferences != forkPreferences {
+            self.forkPreferences = forkPreferences
+        }
+    }
+
+    private func syncPreferencesFromMainChange() {
+        guard !isSyncingPreferences else { return }
+        isSyncingPreferences = true
+        defer { isSyncingPreferences = false }
+        var updatedPreferences = preferences
+        var updatedForkPreferences = forkPreferences
+        ForkPreferences.reconcile(&updatedForkPreferences, with: &updatedPreferences)
+        if updatedPreferences != preferences {
+            preferences = updatedPreferences
+        }
+        if updatedForkPreferences != forkPreferences {
+            forkPreferences = updatedForkPreferences
+        }
+    }
+
+    private func syncPreferencesFromForkChange() {
+        guard !isSyncingPreferences else { return }
+        isSyncingPreferences = true
+        defer { isSyncingPreferences = false }
+        let normalizedSelection = forkPreferences.historySelectionPreference.rawValue
+        if forkPreferences.historySelection != normalizedSelection {
+            forkPreferences.historySelection = normalizedSelection
+        }
+        var updatedPreferences = preferences
+        forkPreferences.applySelectionPreference(to: &updatedPreferences)
+        if updatedPreferences != preferences {
+            preferences = updatedPreferences
+        }
+    }
 
     private func invalidateFilteredItems() {
         if let old = cachedFilteredItems, old.count > 2_000 {
@@ -635,9 +684,25 @@ final class AppModel: ObservableObject {
         return items.filter { $0.tags.contains(tagID) }.sorted(by: order.ordersBefore(_:_:))
     }
 
+    /// Whether the current list groups pinned favorites at the top.
+    var pinsFavoritesInCurrentView: Bool {
+        preferences.pinFavoritesToTop && !isShowingTrash && orderingTagID == nil
+    }
+
+    /// The item the history selects when nothing else decides the selection.
+    var defaultSelectedItem: ClipboardItem? {
+        let items = filteredItems
+        guard forkPreferences.historySelectionPreference == .latestNonFavorite,
+              pinsFavoritesInCurrentView,
+              !selectedHistoryFilterContentTypes.contains(.favorites) else {
+            return items.first
+        }
+        return items.first { !$0.isFavorite } ?? items.first
+    }
+
     var selectedItem: ClipboardItem? {
         guard let selectedItemID else {
-            return filteredItems.first
+            return defaultSelectedItem
         }
         if let cached = cachedFilteredItems?.first, cached.id == selectedItemID {
             return cached
@@ -858,12 +923,12 @@ final class AppModel: ObservableObject {
             let nextSelectedItem = selectedVisibleIndex.flatMap { visibleIndex in
                 visibleItems[(visibleIndex + 1)...].first { !ids.contains($0.id) }
                     ?? visibleItems[..<visibleIndex].last { !ids.contains($0.id) }
-            } ?? filteredItems.first
+            } ?? defaultSelectedItem
 
             if selectedVisibleIndex != nil {
                 selectedItemID = nextSelectedItem?.id
             } else {
-                selectedItemID = filteredItems.first?.id
+                selectedItemID = defaultSelectedItem?.id
             }
             selectedItemIDs = selectedItemID.map { [$0] } ?? []
             selectedItemIDsInSelectionOrder = selectedItemID.map { [$0] } ?? []

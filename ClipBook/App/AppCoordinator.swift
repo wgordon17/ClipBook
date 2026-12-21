@@ -156,8 +156,18 @@ final class AppCoordinator: ObservableObject {
   }
   
   func loadAndReconcilePreferences() {
-    model.preferences = preferencesStore.load()
-    model.forkPreferences = preferencesStore.loadForkPreferences()
+    let loadedPreferences = preferencesStore.load()
+    let loadedForkPreferences = preferencesStore.loadForkPreferences()
+    var preferences = loadedPreferences
+    var forkPreferences = loadedForkPreferences
+    ForkPreferences.reconcile(&forkPreferences, with: &preferences)
+    model.applyLoadedPreferences(preferences, forkPreferences: forkPreferences)
+    if preferences != loadedPreferences {
+      preferencesStore.save(model.preferences)
+    }
+    if forkPreferences != loadedForkPreferences {
+      preferencesStore.saveForkPreferences(model.forkPreferences)
+    }
   }
 
   func applyUpdatePreferences() {
@@ -1292,14 +1302,14 @@ final class AppCoordinator: ObservableObject {
     interruptCopySequenceTracking()
   }
 
-  private func historyItemForPasteNext(in items: [ClipboardItem]) -> ClipboardItem? {
+  func historyItemForPasteNext(in items: [ClipboardItem]) -> ClipboardItem? {
     guard !items.isEmpty else {
       return nil
     }
 
     // A remembered selection is what the history shows when it opens, so it is
     // also what gets pasted next. Pasting the next item moves the selection on.
-    if !model.preferences.rememberHistorySelection,
+    if model.forkPreferences.historySelectionPreference != .lastSelected,
        let pasteNextItemID,
        let pasteNextItem = items.first(where: { $0.id == pasteNextItemID }) {
       return pasteNextItem
@@ -1344,7 +1354,7 @@ final class AppCoordinator: ObservableObject {
     model.selectedItemIDsInSelectionOrder = itemID.map { [$0] } ?? []
   }
 
-  private func resetPasteNextPointer() {
+  func resetPasteNextPointer() {
     pasteNextItemID = historyItemsForPasteNext(in: model.filteredHistoryItems).first?.id
   }
 
@@ -3980,7 +3990,7 @@ final class AppCoordinator: ObservableObject {
         pruneFilePreviewCache()
         removeOrphanedStoredFiles()
       }
-      model.selectedItemID = model.items.first?.id
+      model.selectedItemID = model.defaultSelectedItem?.id
       model.selectedItemIDs = model.selectedItemID.map { [$0] } ?? []
       model.selectedItemIDsInSelectionOrder = model.selectedItemID.map { [$0] } ?? []
       return true

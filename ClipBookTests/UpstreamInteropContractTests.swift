@@ -1,5 +1,6 @@
 @testable import ClipBook
 import AppKit
+import Combine
 import Foundation
 import SQLite3
 import SwiftUI
@@ -1319,6 +1320,411 @@ struct UpstreamInteropContractTests {
         #expect(fileManager.fileExists(atPath: keptAssetURL.path))
         #expect(fileManager.fileExists(atPath: sentinels.forkStateURL.path))
         #expect(try Data(contentsOf: sentinels.forkStateURL) == sentinels.forkPayload)
+    }
+
+    // MARK: - History selection preference
+
+    private static func makePreferences(
+        updateHistoryAfterAction: Bool,
+        rememberHistorySelection: Bool
+    ) -> AppPreferences {
+        var preferences = AppPreferences()
+        preferences.updateHistoryAfterAction = updateHistoryAfterAction
+        preferences.rememberHistorySelection = rememberHistorySelection
+        return preferences
+    }
+
+    private static func makeForkPreferences(_ selection: HistorySelectionPreference) -> ForkPreferences {
+        ForkPreferences(historySelection: selection.rawValue)
+    }
+
+    private final class PreferenceEmissionLog {
+        var preferences: [AppPreferences] = []
+        var forkPreferences: [ForkPreferences] = []
+        private var cancellables: Set<AnyCancellable> = []
+
+        init(model: AppModel) {
+            model.$preferences.dropFirst().sink { [weak self] in self?.preferences.append($0) }.store(in: &cancellables)
+            model.$forkPreferences.dropFirst().sink { [weak self] in self?.forkPreferences.append($0) }.store(in: &cancellables)
+        }
+    }
+
+    @Test
+    @MainActor
+    func historySelectionStaysOutOfTheUpstreamPreferencesWireKeys() throws {
+        let populatedData = try JSONEncoder().encode(UpstreamInteropStubs.makeFullyPopulatedPreferences())
+        let populatedJSON = try #require(try JSONSerialization.jsonObject(with: populatedData) as? [String: Any])
+        #expect(Set(populatedJSON.keys) == UpstreamInteropStubs.expectedAppPreferencesKeys)
+        #expect(populatedJSON.keys.contains("rememberHistorySelection"))
+        #expect(!populatedJSON.keys.contains("historySelection"))
+
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+
+        harness.model.forkPreferences = Self.makeForkPreferences(.lastSelected)
+        harness.coordinator.persistPreferences()
+
+        let mainData = try #require(harness.preferencesStore.userDefaults.data(forKey: "ClipBookPreferencesV2"))
+        let mainJSON = try #require(try JSONSerialization.jsonObject(with: mainData) as? [String: Any])
+        #expect(Set(mainJSON.keys).isSubset(of: UpstreamInteropStubs.expectedAppPreferencesKeys))
+        #expect(mainJSON["rememberHistorySelection"] as? Bool == true)
+        #expect(mainJSON["updateHistoryAfterAction"] as? Bool == false)
+        #expect(mainJSON["historySelection"] == nil)
+
+        let forkData = try #require(harness.preferencesStore.userDefaults.data(forKey: ForkPreferences.userDefaultsKey))
+        let forkJSON = try #require(try JSONSerialization.jsonObject(with: forkData) as? [String: Any])
+        #expect(forkJSON["historySelection"] as? String == "lastSelected")
+        #expect(forkJSON["rememberHistorySelection"] == nil)
+    }
+
+    @Test
+    @MainActor
+    func forkPreferencesDecodeHistorySelectionDefensively() throws {
+        try TestSupport.withIsolatedUserDefaults { defaults in
+            let store = PreferencesStore(userDefaults: defaults)
+            let siblingFields = """
+            "schemaVersion": 3, "warnsAboutSuspiciousUnicode": true, "suspiciousUnicodeAlertSound": "Funk"
+            """
+            let siblingsOnly = ForkPreferences(
+                schemaVersion: 3,
+                warnsAboutSuspiciousUnicode: true,
+                suspiciousUnicodeAlertSound: "Funk"
+            )
+
+            defaults.set(Data("{}".utf8), forKey: ForkPreferences.userDefaultsKey)
+            let decodedEmpty = store.loadForkPreferences()
+            #expect(decodedEmpty == ForkPreferences())
+            #expect(decodedEmpty.historySelectionPreference == .firstItem)
+            #expect(decodedEmpty.historySelection == "firstItem")
+
+            let futureCase = "{\"historySelection\": \"futureCase\", \(siblingFields)}"
+            defaults.set(Data(futureCase.utf8), forKey: ForkPreferences.userDefaultsKey)
+            let decodedFuture = store.loadForkPreferences()
+            #expect(decodedFuture == siblingsOnly)
+            #expect(decodedFuture.historySelectionPreference == .firstItem)
+            #expect(decodedFuture.historySelection == "firstItem")
+
+            let wrongType = "{\"historySelection\": 5, \(siblingFields)}"
+            defaults.set(Data(wrongType.utf8), forKey: ForkPreferences.userDefaultsKey)
+            let decodedWrongType = store.loadForkPreferences()
+            #expect(decodedWrongType == siblingsOnly)
+            #expect(decodedWrongType.historySelectionPreference == .firstItem)
+
+            let nullValue = "{\"historySelection\": null, \(siblingFields)}"
+            defaults.set(Data(nullValue.utf8), forKey: ForkPreferences.userDefaultsKey)
+            #expect(store.loadForkPreferences() == siblingsOnly)
+
+            for selection in HistorySelectionPreference.allCases {
+                var original = siblingsOnly
+                original.historySelection = selection.rawValue
+                store.saveForkPreferences(original)
+
+                let rawData = try #require(defaults.data(forKey: ForkPreferences.userDefaultsKey))
+                let rawJSON = try #require(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+                #expect(rawJSON["historySelection"] as? String == selection.rawValue)
+
+                let reloaded = store.loadForkPreferences()
+                #expect(reloaded == original)
+                #expect(reloaded.historySelectionPreference == selection)
+            }
+        }
+    }
+
+    @Test
+    @MainActor
+    func reconcileResolvesTheSelectionPreferenceAgainstTheUpstreamToggles() {
+        struct Row {
+            let updateHistoryAfterAction: Bool
+            let rememberHistorySelection: Bool
+            let storedSelection: String
+            let expectedSelection: HistorySelectionPreference
+        }
+        let rows = [
+            Row(updateHistoryAfterAction: true, rememberHistorySelection: false, storedSelection: "firstItem", expectedSelection: .firstItem),
+            Row(updateHistoryAfterAction: true, rememberHistorySelection: false, storedSelection: "latestNonFavorite", expectedSelection: .latestNonFavorite),
+            Row(updateHistoryAfterAction: true, rememberHistorySelection: false, storedSelection: "lastSelected", expectedSelection: .firstItem),
+            Row(updateHistoryAfterAction: true, rememberHistorySelection: false, storedSelection: "futureCase", expectedSelection: .firstItem),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: true, storedSelection: "firstItem", expectedSelection: .lastSelected),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: true, storedSelection: "latestNonFavorite", expectedSelection: .lastSelected),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: true, storedSelection: "lastSelected", expectedSelection: .lastSelected),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: true, storedSelection: "futureCase", expectedSelection: .lastSelected),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: false, storedSelection: "firstItem", expectedSelection: .firstItem),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: false, storedSelection: "latestNonFavorite", expectedSelection: .latestNonFavorite),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: false, storedSelection: "lastSelected", expectedSelection: .firstItem),
+            Row(updateHistoryAfterAction: false, rememberHistorySelection: false, storedSelection: "futureCase", expectedSelection: .firstItem)
+        ]
+
+        for row in rows {
+            let context = "update=\(row.updateHistoryAfterAction) remember=\(row.rememberHistorySelection) stored=\(row.storedSelection)"
+            var preferences = Self.makePreferences(
+                updateHistoryAfterAction: row.updateHistoryAfterAction,
+                rememberHistorySelection: row.rememberHistorySelection
+            )
+            #expect(preferences.updateHistoryAfterAction == row.updateHistoryAfterAction, "\(context)")
+            #expect(preferences.rememberHistorySelection == row.rememberHistorySelection, "\(context)")
+            var forkPreferences = ForkPreferences(schemaVersion: 7, historySelection: row.storedSelection)
+
+            ForkPreferences.reconcile(&forkPreferences, with: &preferences)
+
+            #expect(forkPreferences.historySelectionPreference == row.expectedSelection, "\(context)")
+            #expect(forkPreferences.historySelection == row.expectedSelection.rawValue, "\(context)")
+            #expect(forkPreferences.schemaVersion == 7, "\(context)")
+            #expect(preferences.updateHistoryAfterAction == row.updateHistoryAfterAction, "\(context)")
+            #expect(preferences.rememberHistorySelection == row.rememberHistorySelection, "\(context)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func choosingLastSelectedInForkPreferencesEmitsOnePreferencesChange() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+        #expect(model.preferences.updateHistoryAfterAction)
+        #expect(!model.preferences.rememberHistorySelection)
+
+        let log = PreferenceEmissionLog(model: model)
+        model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+
+        #expect(log.preferences.count == 1)
+        let emitted = try #require(log.preferences.last)
+        #expect(!emitted.updateHistoryAfterAction)
+        #expect(emitted.rememberHistorySelection)
+        #expect(log.forkPreferences.count == 1)
+        #expect(model.preferences == emitted)
+        #expect(model.forkPreferences.historySelectionPreference == .lastSelected)
+    }
+
+    @Test
+    @MainActor
+    func choosingLatestNonFavoriteInForkPreferencesLeavesPreferencesUntouched() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        let log = PreferenceEmissionLog(model: model)
+        model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+
+        #expect(log.preferences.isEmpty)
+        #expect(log.forkPreferences.count == 1)
+        #expect(model.preferences.updateHistoryAfterAction)
+        #expect(!model.preferences.rememberHistorySelection)
+        #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+    }
+
+    @Test
+    @MainActor
+    func mutatingSiblingForkPreferencesDoesNotEmitPreferencesChanges() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        for selection in HistorySelectionPreference.allCases {
+            model.forkPreferences.historySelection = selection.rawValue
+            let preferencesBefore = model.preferences
+            let log = PreferenceEmissionLog(model: model)
+
+            model.forkPreferences.schemaVersion += 1
+
+            #expect(log.preferences.isEmpty, "selection=\(selection.rawValue)")
+            #expect(log.forkPreferences.count == 1, "selection=\(selection.rawValue)")
+            #expect(model.preferences == preferencesBefore, "selection=\(selection.rawValue)")
+            #expect(model.forkPreferences.historySelectionPreference == selection)
+        }
+    }
+
+    @Test
+    @MainActor
+    func unknownForkSelectionIsNormalizedWithoutTouchingPreferences() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let preferencesBefore = model.preferences
+
+        model.forkPreferences.historySelection = "futureCase"
+
+        #expect(model.forkPreferences.historySelection == HistorySelectionPreference.firstItem.rawValue)
+        #expect(model.preferences == preferencesBefore)
+    }
+
+    @Test
+    @MainActor
+    func updatingHistoryAfterActionResetsLastSelectedButKeepsLatestNonFavorite() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+        #expect(model.preferences.rememberHistorySelection)
+        #expect(!model.preferences.updateHistoryAfterAction)
+
+        model.preferences.updateHistoryAfterAction = true
+        #expect(model.forkPreferences.historySelectionPreference == .firstItem)
+        #expect(!model.preferences.rememberHistorySelection)
+        #expect(model.preferences.updateHistoryAfterAction)
+
+        model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+        model.preferences.updateHistoryAfterAction = true
+        #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+        model.preferences.updateHistoryAfterAction = false
+        #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+        #expect(!model.preferences.rememberHistorySelection)
+        model.preferences.updateHistoryAfterAction = true
+        #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+    }
+
+    @Test
+    @MainActor
+    func togglingRememberHistorySelectionMapsToLastSelectedAndBack() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+        #expect(model.forkPreferences.historySelectionPreference == .firstItem)
+
+        let log = PreferenceEmissionLog(model: model)
+        model.preferences.rememberHistorySelection = true
+        #expect(model.forkPreferences.historySelectionPreference == .lastSelected)
+        #expect(!model.preferences.updateHistoryAfterAction)
+        #expect(log.preferences.count == 1)
+        #expect(log.forkPreferences.count == 1)
+
+        model.preferences.rememberHistorySelection = false
+        #expect(model.forkPreferences.historySelectionPreference == .firstItem)
+        #expect(!model.preferences.rememberHistorySelection)
+
+        model.forkPreferences.historySelection = HistorySelectionPreference.latestNonFavorite.rawValue
+        model.preferences.rememberHistorySelection = true
+        #expect(model.forkPreferences.historySelectionPreference == .lastSelected)
+        model.preferences.rememberHistorySelection = false
+        #expect(model.forkPreferences.historySelectionPreference == .firstItem)
+    }
+
+    @Test
+    @MainActor
+    func applyingLoadedPreferencesReplacesAHeldLastSelectedWithoutHalfLoadedSync() throws {
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        for updateHistoryAfterAction in [true, false] {
+            model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            #expect(model.forkPreferences.historySelectionPreference == .lastSelected)
+
+            let loaded = Self.makePreferences(
+                updateHistoryAfterAction: updateHistoryAfterAction,
+                rememberHistorySelection: false
+            )
+            let loadedFork = Self.makeForkPreferences(.latestNonFavorite)
+            let log = PreferenceEmissionLog(model: model)
+            model.applyLoadedPreferences(loaded, forkPreferences: loadedFork)
+
+            // Each struct is assigned once, and the held `.lastSelected` is never reconciled
+            // against the preferences while only one of the two has been replaced.
+            #expect(log.preferences == [loaded], "update=\(updateHistoryAfterAction)")
+            #expect(log.forkPreferences == [loadedFork], "update=\(updateHistoryAfterAction)")
+            #expect(!log.forkPreferences.contains { $0.historySelectionPreference == .firstItem }, "update=\(updateHistoryAfterAction)")
+            #expect(model.forkPreferences.historySelectionPreference == .latestNonFavorite, "update=\(updateHistoryAfterAction)")
+            #expect(model.preferences == loaded, "update=\(updateHistoryAfterAction)")
+            #expect(!model.preferences.rememberHistorySelection, "update=\(updateHistoryAfterAction)")
+            #expect(model.preferences.updateHistoryAfterAction == updateHistoryAfterAction)
+        }
+    }
+
+    @Test
+    @MainActor
+    func upstreamRememberSelectionMigratesAnEmptyForkSidecarToLastSelected() throws {
+        var preferences = Self.makePreferences(updateHistoryAfterAction: false, rememberHistorySelection: true)
+        var forkPreferences = ForkPreferences()
+        ForkPreferences.reconcile(&forkPreferences, with: &preferences)
+        #expect(forkPreferences.historySelectionPreference == .lastSelected)
+        #expect(preferences.rememberHistorySelection)
+
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+
+        harness.preferencesStore.save(Self.makePreferences(updateHistoryAfterAction: false, rememberHistorySelection: true))
+        #expect(harness.preferencesStore.loadForkPreferences() == ForkPreferences())
+
+        harness.coordinator.loadAndReconcilePreferences()
+
+        #expect(harness.model.forkPreferences.historySelectionPreference == .lastSelected)
+        #expect(harness.model.preferences.rememberHistorySelection)
+        #expect(!harness.model.preferences.updateHistoryAfterAction)
+        #expect(harness.preferencesStore.loadForkPreferences().historySelectionPreference == .lastSelected)
+        #expect(harness.preferencesStore.load().rememberHistorySelection)
+    }
+
+    @Test
+    @MainActor
+    func forkLatestNonFavoriteSurvivesAnUpstreamRoundTrip() throws {
+        for updateHistoryAfterAction in [true, false] {
+            var preferences = Self.makePreferences(
+                updateHistoryAfterAction: updateHistoryAfterAction,
+                rememberHistorySelection: false
+            )
+            var forkPreferences = Self.makeForkPreferences(.latestNonFavorite)
+            ForkPreferences.reconcile(&forkPreferences, with: &preferences)
+            #expect(forkPreferences.historySelectionPreference == .latestNonFavorite, "update=\(updateHistoryAfterAction)")
+            #expect(!preferences.rememberHistorySelection)
+        }
+
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+
+        for updateHistoryAfterAction in [true, false] {
+            // The model still holds `.lastSelected` from before the other build rewrote the preferences.
+            harness.model.forkPreferences.historySelection = HistorySelectionPreference.lastSelected.rawValue
+            #expect(harness.model.forkPreferences.historySelectionPreference == .lastSelected)
+
+            harness.preferencesStore.saveForkPreferences(Self.makeForkPreferences(.latestNonFavorite))
+            harness.preferencesStore.save(Self.makePreferences(
+                updateHistoryAfterAction: updateHistoryAfterAction,
+                rememberHistorySelection: false
+            ))
+
+            harness.coordinator.loadAndReconcilePreferences()
+
+            #expect(harness.model.forkPreferences.historySelectionPreference == .latestNonFavorite, "update=\(updateHistoryAfterAction)")
+            #expect(!harness.model.preferences.rememberHistorySelection, "update=\(updateHistoryAfterAction)")
+            #expect(harness.model.preferences.updateHistoryAfterAction == updateHistoryAfterAction)
+            #expect(harness.preferencesStore.loadForkPreferences().historySelectionPreference == .latestNonFavorite)
+            #expect(!harness.preferencesStore.load().rememberHistorySelection)
+        }
+    }
+
+    @Test
+    @MainActor
+    func disablingRememberSelectionInUpstreamResetsForkLastSelected() throws {
+        var preferences = Self.makePreferences(updateHistoryAfterAction: false, rememberHistorySelection: false)
+        var forkPreferences = Self.makeForkPreferences(.lastSelected)
+        ForkPreferences.reconcile(&forkPreferences, with: &preferences)
+        #expect(forkPreferences.historySelectionPreference == .firstItem)
+
+        let harness = try TestSupport.makeTestCoordinator()
+        defer { harness.cleanup() }
+
+        harness.model.forkPreferences = Self.makeForkPreferences(.lastSelected)
+        harness.coordinator.persistPreferences()
+        #expect(harness.preferencesStore.loadForkPreferences().historySelectionPreference == .lastSelected)
+
+        let rawMainPrefs = try #require(harness.preferencesStore.userDefaults.data(forKey: "ClipBookPreferencesV2"))
+        var editedByUpstream = try JSONDecoder().decode(
+            UpstreamInteropStubs.UpstreamAppPreferencesStub.self,
+            from: rawMainPrefs
+        )
+        #expect(editedByUpstream.rememberHistorySelection)
+        editedByUpstream.rememberHistorySelection = false
+        harness.preferencesStore.userDefaults.set(
+            try JSONEncoder().encode(editedByUpstream),
+            forKey: "ClipBookPreferencesV2"
+        )
+
+        harness.coordinator.loadAndReconcilePreferences()
+
+        #expect(harness.model.forkPreferences.historySelectionPreference == .firstItem)
+        #expect(!harness.model.preferences.rememberHistorySelection)
+        #expect(!harness.model.preferences.updateHistoryAfterAction)
+        #expect(harness.preferencesStore.loadForkPreferences().historySelectionPreference == .firstItem)
     }
 
     private struct StagedSupportSentinels {
