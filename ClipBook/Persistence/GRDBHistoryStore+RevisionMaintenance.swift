@@ -169,17 +169,10 @@ nonisolated extension GRDBHistoryStore {
                 continue
             }
 
-            let holdsBody = snapshot.summary.kind != .image && snapshot.summary.kind != .file
             snapshot.summary.isSensitive = true
             snapshot.summary.sensitivity = .sensitive
             snapshot.summary.confidentialContentKey = snapshot.summary.confidentialContentKey
-                ?? HistoryCrypto.confidentialContentKey(
-                    kind: snapshot.summary.kind,
-                    text: holdsBody ? snapshot.text : nil,
-                    html: holdsBody ? snapshot.html : nil,
-                    rtfData: holdsBody ? snapshot.rtfData : nil,
-                    keys: keys
-                )
+                ?? Self.confidentialContentKey(of: snapshot, keys: keys)
 
             candidateHashes.formUnion(try deleteRevisionRow(in: db, clipIDString: idString, sequence: sequence))
             try insertRevisionRow(in: db, clipID: clipID, snapshot: snapshot, keys: keys)
@@ -467,16 +460,9 @@ nonisolated extension GRDBHistoryStore {
                 // it says.
                 if snapshot.summary.sensitivity == .sensitive {
                     snapshot.summary.isSensitive = true
-                }
-                if snapshot.summary.confidentialContentKey == nil, snapshot.summary.sensitivity == .sensitive {
-                    let holdsBody = snapshot.summary.kind != .image && snapshot.summary.kind != .file
-                    snapshot.summary.confidentialContentKey = HistoryCrypto.confidentialContentKey(
-                        kind: snapshot.summary.kind,
-                        text: holdsBody ? snapshot.text : nil,
-                        html: holdsBody ? snapshot.html : nil,
-                        rtfData: holdsBody ? snapshot.rtfData : nil,
-                        keys: keys
-                    )
+                    if snapshot.summary.confidentialContentKey == nil {
+                        snapshot.summary.confidentialContentKey = Self.confidentialContentKey(of: snapshot, keys: keys)
+                    }
                 }
                 try self.insertRevisionRow(in: db, clipID: clipID, snapshot: snapshot, keys: keys)
             }

@@ -74,6 +74,19 @@ nonisolated extension GRDBHistoryStore {
         )
     }
 
+    /// The key of the payload a revision holds. An image or a file keeps no
+    /// body in its revision.
+    static func confidentialContentKey(of snapshot: ClipboardRevisionSnapshot, keys: ClipBookDerivedKeys) -> Data? {
+        let holdsBody = snapshot.summary.kind != .image && snapshot.summary.kind != .file
+        return HistoryCrypto.confidentialContentKey(
+            kind: snapshot.summary.kind,
+            text: holdsBody ? snapshot.text : nil,
+            html: holdsBody ? snapshot.html : nil,
+            rtfData: holdsBody ? snapshot.rtfData : nil,
+            keys: keys
+        )
+    }
+
     /// The key a row of the item is inserted with: set only for a sensitive item.
     static func confidentialContentKeyForInsert(of item: ClipboardItem, keys: ClipBookDerivedKeys) -> Data? {
         guard item.sensitivity == .sensitive else {
@@ -129,11 +142,7 @@ nonisolated extension GRDBHistoryStore {
                 WHERE clipId IN (\(placeholders))
                 """, arguments: arguments)
             while let row = try cursor.next() {
-                for column in ["textHash", "htmlHash", "rtfHash"] {
-                    if let hash: String = row[column] {
-                        hashes.insert(hash)
-                    }
-                }
+                hashes.formUnion(Self.blobHashes(in: row))
             }
         }
         return hashes
@@ -191,10 +200,7 @@ nonisolated extension GRDBHistoryStore {
             """
         try? writer.unsafeReentrantWrite { db in
             try db.inTransaction(.immediate) {
-                try db.execute(sql: "DELETE FROM clip_revision_blobs WHERE \(Self.unreferencedBlobPredicate)")
-                if db.changesCount > 0 {
-                    self.markNeedsFreePageRelease()
-                }
+                try self.garbageCollectRevisionBlobs(in: db, candidateHashes: nil)
                 try db.execute(sql: """
                     UPDATE clips
                     SET revisionCount = \(revisionCountSQL),
