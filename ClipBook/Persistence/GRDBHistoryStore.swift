@@ -256,7 +256,8 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     // MARK: - HistoryStore Queries & Mutations
 
-    private static let clipBatchSelectClause = "SELECT c.* FROM clips c"
+    static let clipBatchSelectClause = "SELECT c.* FROM clips c"
+    static let activeItemsWhereAndOrderSQL = "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC"
     private static let clipBatchWithBodySelectClause =
         "SELECT c.*, cc.text AS bodyText, cc.qrCodeText AS bodyQRCodeText FROM clips c LEFT JOIN clip_contents cc ON cc.clipId = c.id"
 
@@ -348,7 +349,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             let tagAttachments = try self.fetchTagAttachments(in: db, trashedFilter: false)
             return try self.fetchBatchedCursorItems(
                 in: db,
-                whereAndOrderSQL: "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC",
+                whereAndOrderSQL: Self.activeItemsWhereAndOrderSQL,
                 tagAttachments: tagAttachments,
                 keys: keys
             )
@@ -1261,7 +1262,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             let tagAttachments = try self.fetchTagAttachments(in: db, trashedFilter: false)
             return try self.fetchBatchedCursorItems(
                 in: db,
-                whereAndOrderSQL: "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC",
+                whereAndOrderSQL: Self.activeItemsWhereAndOrderSQL,
                 tagAttachments: tagAttachments,
                 hydratesBody: true,
                 keys: keys,

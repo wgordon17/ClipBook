@@ -62,6 +62,8 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
         var suppressBrowserURLOnLoadingContent = false
         var resolvedBrowserURLsOnLoadingContent: [URL] = []
         var fetchItemOverride: (@Sendable (ClipboardKind, String, String?) -> ClipboardItem?)?
+        var pruneRevisionsError: (any Error)?
+        var nextExpiryDateError: (any Error)?
     }
 
     let base: GRDBHistoryStore
@@ -99,6 +101,18 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     var suppressBrowserURLOnLoadingContent: Bool {
         get { state.withLock { $0.suppressBrowserURLOnLoadingContent } }
         set { state.withLock { $0.suppressBrowserURLOnLoadingContent = newValue } }
+    }
+
+    /// An error `pruneRevisions(to:)` throws instead of pruning, until it is set to nil.
+    var pruneRevisionsError: (any Error)? {
+        get { state.withLock { $0.pruneRevisionsError } }
+        set { state.withLock { $0.pruneRevisionsError = newValue } }
+    }
+
+    /// An error `nextExpiryDate()` throws instead of answering, until it is set to nil.
+    var nextExpiryDateError: (any Error)? {
+        get { state.withLock { $0.nextExpiryDateError } }
+        set { state.withLock { $0.nextExpiryDateError = newValue } }
     }
 
     func resetRecordedCalls() {
@@ -204,7 +218,12 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     }
     func fetchItems(expiredBy policy: HistoryRetentionPolicy) throws -> [ClipboardItem] { try base.fetchItems(expiredBy: policy) }
     func fetchItems(expiringBy date: Date) throws -> [ClipboardItem] { try base.fetchItems(expiringBy: date) }
-    func nextExpiryDate() throws -> Date? { try base.nextExpiryDate() }
+    func nextExpiryDate() throws -> Date? {
+        if let error = state.withLock({ $0.nextExpiryDateError }) {
+            throw error
+        }
+        return try base.nextExpiryDate()
+    }
     var fetchItemOverride: (@Sendable (ClipboardKind, String, String?) -> ClipboardItem?)? {
         get { state.withLock { $0.fetchItemOverride } }
         set { state.withLock { $0.fetchItemOverride = newValue } }
@@ -353,7 +372,10 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     }
 
     func pruneRevisions(to limit: RevisionHistoryLimit) throws -> [ClipboardItem] {
-        try base.pruneRevisions(to: limit)
+        if let error = state.withLock({ $0.pruneRevisionsError }) {
+            throw error
+        }
+        return try base.pruneRevisions(to: limit)
     }
 
     func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem] {

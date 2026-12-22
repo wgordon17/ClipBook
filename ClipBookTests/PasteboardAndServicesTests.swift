@@ -1945,6 +1945,36 @@ enum PasteboardAndServicesTests {
 
         @Test
         @MainActor
+        func undoingAndRedoingAMergeRestoresTheCopyDetailsOfEachState() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+            let before = try #require(harness.currentItem(item.id))
+
+            await Self.doubleCopy(harness, clock, "tail")
+
+            let merged = try #require(harness.currentItem(item.id))
+            #expect(try Self.full(harness, item.id).text == "merge target tail")
+            #expect(merged.copiedAt > before.copiedAt)
+            #expect(merged.copyCount > before.copyCount)
+
+            harness.coordinator.undoHistoryChange()
+            let undone = try #require(harness.currentItem(item.id))
+            #expect(try Self.full(harness, item.id).text == "merge target")
+            #expect(undone.copiedAt == before.copiedAt)
+            #expect(undone.copyCount == before.copyCount)
+
+            harness.coordinator.redoHistoryChange()
+            let redone = try #require(harness.currentItem(item.id))
+            #expect(try Self.full(harness, item.id).text == "merge target tail")
+            #expect(redone.copiedAt == merged.copiedAt)
+            #expect(redone.copyCount == merged.copyCount)
+        }
+
+        @Test
+        @MainActor
         func mergingSuspiciousTextPastThePreviewCapWarnsOnce() async throws {
             let clock = OSAllocatedUnfairLock(initialState: Self.start)
             let harness = try Self.makeHarness(clock: clock)

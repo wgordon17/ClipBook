@@ -4065,6 +4065,212 @@ extension SharedProcessStateTests {
             #expect(harness.coordinator.itemIDsExceedingUndoLimit(.off).isEmpty)
             #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
         }
+
+        @Test
+        func undoEntriesCountTheRevisionsTheyHoldRatherThanTheirSequenceNumbers() throws {
+            // Sequence numbers only grow and leave gaps as the oldest revisions go.
+            let previous = ClipboardItem.fixture(text: "before")
+            let post = ClipboardItem.fixture(id: previous.id, text: "after")
+            var entry = SessionRevisionUndoEntry(itemID: previous.id, previousItem: previous, postItem: post, recordedSequence: 40)
+            entry.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 40, text: "before"))
+
+            #expect(!entry.exceedsUndoLimit(.unlimited))
+            #expect(!entry.exceedsUndoLimit(.revisions(25)))
+            #expect(!entry.exceedsUndoLimit(.revisions(1)))
+            #expect(entry.exceedsUndoLimit(.originalOnly))
+            #expect(entry.exceedsUndoLimit(.off))
+
+            // The original is not counted, so a step holding only it fits every limit but off.
+            entry.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 0, text: "before"))
+            #expect(!entry.exceedsUndoLimit(.originalOnly))
+            #expect(!entry.exceedsUndoLimit(.revisions(5)))
+        }
+
+        @Test
+        @MainActor
+        func raisingTheRevisionLimitKeepsEveryUndoStepEvenWhenSequenceNumbersRanPastIt() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(10).rawValue
+            let item = Self.textItem("v0", at: 100)
+            try harness.seedHistory([item])
+            for step in 1...30 {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v\(step)")
+            }
+            let stepCount = harness.coordinator.sessionUndoEntriesByToken.count
+            #expect(stepCount == 30)
+            let sequences = try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence)
+            #expect(sequences.count == 11)
+            #expect((sequences.max() ?? 0) > 25)
+            #expect(harness.coordinator.itemIDsExceedingUndoLimit(.revisions(25)).isEmpty)
+
+            harness.coordinator.setRevisionHistoryLimit(25)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 25)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == stepCount)
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullText(harness, item.id) == "v29")
+        }
+
+        // MARK: Partial clear, revival and fork preferences
+
+        @MainActor
+        private static func fullText(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> String? {
+            try harness.historyStore.loadingContent(of: try #require(harness.currentItem(id)), scope: .full).text
+        }
+
+        @MainActor
+        private static func undoStepItemIDs(_ harness: TestCoordinatorHarness) -> Set<UUID> {
+            Set(harness.coordinator.sessionUndoEntriesByToken.values.map(\.itemID))
+        }
+
+        @MainActor
+        private static func copy(_ text: String, to harness: TestCoordinatorHarness) async {
+            harness.pasteboard.clearContents()
+            harness.pasteboard.setString(text, forType: .string)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+        }
+
+        @Test(arguments: [true, false])
+        @MainActor
+        func clearingHistoryKeepsTheUndoStepsOfTheItemsItKeepsOnly(keepsFavorites: Bool) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.preferences.keepFavoritesOnClearHistory = keepsFavorites
+            var favorite = Self.textItem("Favorite original", at: 200)
+            favorite.isFavorite = true
+            let plain = Self.textItem("Plain original", at: 100)
+            try harness.seedHistory([favorite, plain])
+            harness.coordinator.editContent(try #require(harness.currentItem(favorite.id)), text: "Favorite edited")
+            harness.coordinator.editContent(try #require(harness.currentItem(plain.id)), text: "Plain edited")
+            #expect(Self.undoStepItemIDs(harness) == [favorite.id, plain.id])
+
+            #expect(harness.coordinator.clearHistory())
+
+            if keepsFavorites {
+                #expect(harness.model.items.map(\.id) == [favorite.id])
+                #expect(Self.undoStepItemIDs(harness) == [favorite.id])
+                #expect(try Self.fullText(harness, favorite.id) == "Favorite edited")
+
+                harness.coordinator.undoHistoryChange()
+                #expect(try Self.fullText(harness, favorite.id) == "Favorite original")
+                #expect(harness.currentItem(favorite.id)?.modifiedAt == nil)
+                harness.coordinator.redoHistoryChange()
+                #expect(try Self.fullText(harness, favorite.id) == "Favorite edited")
+            } else {
+                #expect(harness.model.items.isEmpty)
+                #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            }
+        }
+
+        @Test
+        @MainActor
+        func savingForkPreferencesLeavesTheLanguageAndAppearanceOfTheProcessAlone() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let languageBefore = L10n.languageIdentifier
+            let appearanceBefore = NSApp.appearance
+
+            // Saving the general preferences would apply both of these to the whole process.
+            harness.model.preferences.language = languageBefore == "de" ? "fr" : "de"
+            harness.model.preferences.appearance = harness.model.preferences.appearance == .dark ? .light : .dark
+            harness.model.forkPreferences.includeRevisionsInExport.toggle()
+            harness.coordinator.saveForkPreferences()
+
+            #expect(L10n.languageIdentifier == languageBefore)
+            #expect(NSApp.appearance == appearanceBefore)
+            #expect(harness.preferencesStore.loadForkPreferences() == harness.model.forkPreferences)
+        }
+
+        @Test
+        @MainActor
+        func recopyingTheContentOfAnEditedItemInTheTrashDropsItsOlderUndoSteps() async throws {
+            let harness = try TestSupport.makeTestCoordinator(bindsMonitorDelegate: true)
+            defer { harness.cleanup() }
+            let item = Self.textItem("Revival original", at: 100)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "Revival edited")
+            #expect(Self.undoStepItemIDs(harness) == [item.id])
+            harness.coordinator.delete(try #require(harness.currentItem(item.id)))
+            #expect(try harness.trashedIDs() == [item.id])
+
+            await Self.copy("Revival edited", to: harness)
+
+            #expect(try harness.trashedIDs().isEmpty)
+            let revived = try #require(harness.currentItem(item.id))
+            #expect(revived.modifiedAt == nil)
+            #expect(revived.revisionCount == nil)
+            #expect(Self.undoStepItemIDs(harness).isEmpty)
+            #expect(try Self.fullText(harness, item.id) == "Revival edited")
+
+            // Nothing is left that could put the text from before the item went to the Trash over the fresh copy.
+            harness.coordinator.undoHistoryChange()
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullText(harness, item.id) == "Revival edited")
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func anOrdinaryRecopyOfAnEditedItemKeepsItsUndoSteps() async throws {
+            let harness = try TestSupport.makeTestCoordinator(bindsMonitorDelegate: true)
+            defer { harness.cleanup() }
+            let item = Self.textItem("Recopy original", at: 100)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "Recopy edited")
+            let copyCountBefore = try #require(harness.currentItem(item.id)).copyCount
+
+            await Self.copy("Recopy edited", to: harness)
+
+            let recopied = try #require(harness.currentItem(item.id))
+            #expect(recopied.copyCount == copyCountBefore + 1)
+            #expect(recopied.modifiedAt != nil)
+            #expect(Self.undoStepItemIDs(harness) == [item.id])
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
+
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullText(harness, item.id) == "Recopy original")
+            #expect(harness.currentItem(item.id)?.copyCount == copyCountBefore + 1)
+            harness.coordinator.redoHistoryChange()
+            #expect(try Self.fullText(harness, item.id) == "Recopy edited")
+        }
+
+        // MARK: Overwriting sensitive undo payloads
+
+        @Test
+        func droppingAStepOverwritesTheBodiesItHeldIncludingOnesSharedBetweenItsStates() throws {
+            let secretBody = ["sk", "-proj-", "ZEROED_PAYLOAD_", String(repeating: "q", count: 600)].joined()
+            let previous = ClipboardItem.fixture(text: secretBody, sensitivity: .sensitive)
+            let post = ClipboardItem.fixture(id: previous.id, text: "after", sensitivity: .sensitive)
+            let held = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 3, text: secretBody, isSensitive: true))
+            var entry = SessionRevisionUndoEntry(itemID: previous.id, previousItem: previous, postItem: post, recordedSequence: 3)
+            entry.previousSnapshot = held
+            // A change that leaves the body as it was shares the buffers of the state before it.
+            entry.postPayload = held.payload
+            entry.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 1, text: secretBody, isSensitive: true))]
+            entry.poppedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 2, text: secretBody, isSensitive: true))]
+            entry.preRevertSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 4, text: secretBody, isSensitive: true))
+            entry.clearedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 5, text: secretBody, isSensitive: true))]
+            #expect(entry.holdsSensitiveState)
+
+            func slotBytes(_ entry: SessionRevisionUndoEntry) -> [Data] {
+                var payloads: [EncodedRevisionPayload] = []
+                payloads += entry.previousSnapshot.map { [$0.payload] } ?? []
+                payloads += entry.postPayload.map { [$0] } ?? []
+                payloads += (entry.evictedRevisions + entry.poppedRevisions + entry.clearedRevisions).map(\.payload)
+                payloads += entry.preRevertSnapshot.map { [$0.payload] } ?? []
+                return payloads.compactMap { $0.text?.bytes }
+            }
+            let before = slotBytes(entry)
+            #expect(before.count == 6)
+            #expect(before.allSatisfy { !$0.isEmpty && $0.contains { $0 != 0 } })
+
+            entry.zeroPayloads()
+
+            let after = slotBytes(entry)
+            #expect(after.map(\.count) == before.map(\.count))
+            #expect(after.allSatisfy { $0.allSatisfy { $0 == 0 } })
+        }
     }
 }
 
@@ -4404,6 +4610,202 @@ extension SharedProcessStateTests {
 
             gate.signal()
             _ = await TestSupport.waitUntil { !harness.clipboardMonitor.isImageRecognitionPending(for: image.id) }
+        }
+
+        /// Captures an image whose text is still being recognized. Recognition
+        /// finishes with `content` once `gate` is signalled.
+        @MainActor
+        private static func captureImageWithPendingRecognition(
+            returning content: RecognizedImageContent,
+            gate: DispatchSemaphore,
+            configure: ((inout AppPreferences) -> Void)? = nil
+        ) async throws -> (harness: TestCoordinatorHarness, image: ClipboardItem) {
+            let harness = try TestSupport.makeTestCoordinator(
+                recognizeImageData: { _ in
+                    _ = gate.wait(timeout: .now() + 20)
+                    return content
+                },
+                bindsMonitorDelegate: true,
+                configureInitialPreferences: configure
+            )
+            let png = try TestSupport.makePNGData(pixelWidth: 12, pixelHeight: 12, color: .systemIndigo)
+            harness.pasteboard.clearContents()
+            harness.pasteboard.setData(png, forType: .png)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+            let image = try #require(harness.model.items.first)
+            #expect(harness.clipboardMonitor.isImageRecognitionPending(for: image.id))
+            return (harness, image)
+        }
+
+        @Test
+        @MainActor
+        func textAndQRCodeRecognizedAfterARenameSurviveUndoAndRedo() async throws {
+            defer { ImageDragFiles.removeAll() }
+            let gate = DispatchSemaphore(value: 0)
+            let content = RecognizedImageContent(text: "Words read from the picture", qrCodeText: "https://qr.example.com/code")
+            let (harness, image) = try await Self.captureImageWithPendingRecognition(returning: content, gate: gate)
+            defer { harness.cleanup() }
+
+            harness.coordinator.rename(image, title: "Renamed picture")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            gate.signal()
+            let recognized = await TestSupport.waitUntil { !harness.clipboardMonitor.isImageRecognitionPending(for: image.id) }
+            #expect(recognized)
+
+            func expectRecognized(_ step: String, title: String?) throws {
+                let current = try #require(harness.currentItem(image.id))
+                #expect(current.title == title, "\(step)")
+                let loaded = try harness.historyStore.loadingContent(of: current, scope: .full)
+                #expect(loaded.text == content.text, "\(step)")
+                #expect(loaded.qrCodeText == content.qrCodeText, "\(step)")
+            }
+            try expectRecognized("recognized", title: "Renamed picture")
+            harness.coordinator.undoHistoryChange()
+            try expectRecognized("undo", title: nil)
+            harness.coordinator.redoHistoryChange()
+            try expectRecognized("redo", title: "Renamed picture")
+        }
+
+        @Test
+        @MainActor
+        func textRecognizedInAPictureThatReadsAsASecretDropsItsUndoSteps() async throws {
+            defer { ImageDragFiles.removeAll() }
+            let gate = DispatchSemaphore(value: 0)
+            let secret = ["sk", "-proj-", "OCR_PURGE_", "0123456789abcdef"].joined()
+            let content = RecognizedImageContent(text: "token \(secret)", qrCodeText: nil)
+            let (harness, image) = try await Self.captureImageWithPendingRecognition(
+                returning: content,
+                gate: gate,
+                configure: { $0.sensitiveContentLifetime = 3_600 }
+            )
+            defer { harness.cleanup() }
+
+            harness.coordinator.rename(image, title: "Renamed picture")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            #expect(harness.currentItem(image.id)?.expiresAt == nil)
+            gate.signal()
+            let recognized = await TestSupport.waitUntil { !harness.clipboardMonitor.isImageRecognitionPending(for: image.id) }
+            #expect(recognized)
+
+            let current = try #require(harness.currentItem(image.id))
+            #expect(current.expiresAt != nil, "recognition gave the picture an expiry")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+
+            // Undoing the rename would have given the picture back its lack of an expiry.
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(image.id)?.title == "Renamed picture")
+            #expect(harness.currentItem(image.id)?.expiresAt != nil)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func aLinkPreviewThatReadsAsASecretAndGivesTheItemAnExpiryDropsItsUndoSteps() async throws {
+            final class PreviewURLProtocol: URLProtocol {
+                nonisolated(unsafe) static var pageHTML = ""
+                override class func canInit(with request: URLRequest) -> Bool { true }
+                override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+                override func startLoading() {
+                    guard let url = request.url else {
+                        client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                        return
+                    }
+                    let isPage = url.path == "/page"
+                    let response = HTTPURLResponse(
+                        url: url,
+                        statusCode: isPage ? 200 : 404,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "text/html"]
+                    )!
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    if isPage {
+                        client?.urlProtocol(self, didLoad: Data(Self.pageHTML.utf8))
+                    }
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+                override func stopLoading() {}
+            }
+
+            let secret = ["sk", "-proj-", "LINK_PURGE_", "0123456789abcdef"].joined()
+            PreviewURLProtocol.pageHTML = """
+                <html><head><title>A page</title>
+                <meta property="og:description" content="Your key is \(secret)">
+                </head><body></body></html>
+                """
+            let harness = try TestSupport.makeTestCoordinator(configureInitialPreferences: {
+                $0.sensitiveContentLifetime = 3_600
+            })
+            defer { harness.cleanup() }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PreviewURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            harness.coordinator.linkPreviewFetcher = LinkPreviewFetcher(session: session)
+
+            let link = ClipboardItem.fixture(kind: .link, text: "https://example.com/page", copiedAt: Date())
+            try harness.seedHistory([link])
+            harness.coordinator.rename(try #require(harness.currentItem(link.id)), title: "Named link")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            #expect(harness.currentItem(link.id)?.expiresAt == nil)
+
+            harness.coordinator.updateLink(try #require(harness.currentItem(link.id)))
+            let task = try #require(harness.coordinator.linkPreviewTasksByItemID[link.id])
+            await task.value
+            harness.coordinator.flushPendingLinkPreviewModelUpdatesForTesting()
+
+            let current = try #require(harness.currentItem(link.id))
+            #expect(current.linkPreviewDetails?.description?.contains(secret) == true)
+            #expect(current.expiresAt != nil, "the preview gave the link an expiry")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(link.id)?.title == "Named link")
+            #expect(harness.currentItem(link.id)?.expiresAt != nil)
+        }
+
+        // MARK: Reverting items too large to keep
+
+        @Test
+        @MainActor
+        func revertingAnItemWhoseBodyIsTooLargeToKeepSucceedsWithoutAnUndoStepAndDropsOlderOnes() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("small original")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "small edited")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+
+            // A body over the size a revision can hold is changed without being recorded.
+            let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            _ = try harness.historyStore.applyTrackedMutation(
+                to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
+            ) { $0.text = huge }
+            harness.coordinator.loadHistory()
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+            harness.model.lastError = nil
+
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+
+            #expect(harness.model.lastError == nil)
+            #expect(try Self.fullItem(harness, item).text == "small original")
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+
+            // Neither the revert nor the step before it can be undone, so undo changes nothing.
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.fullItem(harness, item).text == "small original")
+        }
+
+        @Test
+        @MainActor
+        func revisionCodecErrorsHaveLocalizedMessages() throws {
+            #expect(
+                PersistenceErrorLocalization.message(for: RevisionBlobCodecError.outputLimitExceeded)
+                    == L10n.string("This item is too large to keep a saved version of it.")
+            )
+            let unverifiable = PersistenceErrorLocalization.message(for: HistoryStoreError.authenticationFailed)
+            for error in [RevisionBlobCodecError.corruptedData, .lengthMismatch, .checksumMismatch] {
+                #expect(PersistenceErrorLocalization.message(for: error) == unverifiable, "\(error)")
+            }
+            #expect(unverifiable != PersistenceErrorLocalization.message(for: RevisionBlobCodecError.outputLimitExceeded))
         }
 
         // MARK: Clearing change history
@@ -4954,6 +5356,104 @@ extension SharedProcessStateTests {
             #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
             #expect(try Self.text(harness, item.id) == "after")
             #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.off.rawValue)
+        }
+
+        @Test
+        @MainActor
+        func aFailedPruneKeepsThePreviousLimitInTheModelAndInTheStoredPreferences() throws {
+            let (harness, spy, _) = try TestSupport.makeSpiedTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.unlimited.rawValue
+            harness.coordinator.saveForkPreferences()
+            let item = ClipboardItem.fixture(kind: .text, text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            for step in 1...3 {
+                try Self.edit(harness, item.id, "v\(step)")
+            }
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).count == 3)
+
+            let failure = TestSQLiteFixtureError.stepFailed("Simulated pruneRevisions failure")
+            spy.pruneRevisionsError = failure
+            harness.model.lastError = nil
+            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: -1, confirmed: true)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.unlimited.rawValue)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == RevisionHistoryLimit.unlimited.rawValue)
+            #expect(harness.model.lastError == PersistenceErrorLocalization.message(for: failure))
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).count == 3)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 3)
+
+            // The choice can be made again once the store works.
+            spy.pruneRevisionsError = nil
+            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: -1, confirmed: true)
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.originalOnly.rawValue)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == RevisionHistoryLimit.originalOnly.rawValue)
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
+        }
+
+        @Test
+        @MainActor
+        func anExpiryLookupThatFailsIsReportedInsteadOfIgnored() throws {
+            let (harness, spy, _) = try TestSupport.makeSpiedTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(kind: .text, text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            try Self.edit(harness, item.id, "v1")
+
+            let failure = TestSQLiteFixtureError.stepFailed("Simulated nextExpiryDate failure")
+            spy.nextExpiryDateError = failure
+            harness.model.lastError = nil
+            // Deleting imported revisions prunes, and then arms the expiry timer for what is left.
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 1, keepRevisions: false)
+            #expect(harness.model.lastError == PersistenceErrorLocalization.message(for: failure))
+
+            spy.nextExpiryDateError = nil
+            harness.model.lastError = nil
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 1, keepRevisions: false)
+            #expect(harness.model.lastError == nil)
+        }
+
+        // MARK: Captures that raise protection
+
+        @Test
+        @MainActor
+        func aConcealedCopyThatMakesAnEditedItemSensitiveSealsItsRevisionsAndDropsItsUndoSteps() async throws {
+            let harness = try TestSupport.makeTestCoordinator(
+                bindsMonitorDelegate: true,
+                configureInitialPreferences: {
+                    $0.confidentialContentLifetime = 120
+                    $0.sensitiveContentLifetime = 3_600
+                }
+            )
+            defer { harness.cleanup() }
+            let canary = "ZPCANARY_CAPTURE_0123456789abcdef"
+            let item = ClipboardItem.fixture(kind: .text, text: canary, copiedAt: Date().addingTimeInterval(-30))
+            try harness.seedHistory([item])
+            harness.coordinator.rename(try Self.current(harness, item.id), title: "A name")
+            let db = Self.dbURL(harness)
+            let idClause = "clipId = '\(item.id.uuidString)'"
+            #expect(try Self.current(harness, item.id).sensitivity == nil)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "\(idClause) AND isEncrypted = 0") == 1)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+
+            harness.pasteboard.clearContents()
+            harness.pasteboard.setString(canary, forType: .string)
+            harness.pasteboard.setData(Data("1".utf8), forType: PasteboardReader.concealedType)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+
+            let current = try Self.current(harness, item.id)
+            #expect(current.sensitivity == .sensitive)
+            #expect(try SQL.count(at: db, "clip_revisions", where: idClause) == 1)
+            #expect(try SQL.count(at: db, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive'") == 1)
+            #expect(try SQL.count(at: db, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+
+            // Undoing the rename would have put the item back as not sensitive.
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.current(harness, item.id).sensitivity == .sensitive)
+            #expect(try Self.current(harness, item.id).title == "A name")
+            harness.historyStore.flushPendingFreePageRelease()
+            #expect(Self.filesContain(harness, [canary]).isEmpty)
         }
     }
 }
