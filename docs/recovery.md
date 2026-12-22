@@ -104,7 +104,7 @@ bytes BLOB NOT NULL
 - **Encrypted entries** (`tags.json.enc`, `history.json.enc`, `assets/**/*.enc`) come in two layouts, told apart by the 8-byte magic:
   - **`b"CBARC02\x00" || combined`** (in `formatVersion = 2` archives, written by earlier versions): the plaintext is the file as it is. **Entry AAD:** `0x02 || archive_uuid_16bytes || sha256(raw manifest.json bytes) || uint16_be(len(relativePath)) || relativePath_utf8`, where `relativePath` is the on-disk encrypted path including `.enc` (e.g. `"tags.json.enc"`, `"history.json.enc"`, `"assets/images/<id>.enc"`, `"assets/link-previews/<id>-preview.enc"`).
   - **`b"CBARC03\x00" || combined`** (in `formatVersion = 3` archives, written now; an earlier version cannot open it and reports the archive version as unsupported): the same AAD with the first byte `0x03`. The plaintext is a 9-byte frame followed by the body: `uint8(compression) || uint64_be(rawByteLength) || body`, where `compression` is `0` (body is the file) or `1` (body is a raw LZFSE stream that expands to `rawByteLength` bytes). An entry is at most 256 MB uncompressed.
-- **Container:** an archive written now is a single file holding an Apple Archive (LZFSE-compressed, starting with the bytes `pbze`) whose first entry is `manifest.json`, then `tags.json`/`tags.json.enc`, `history.json`/`history.json.enc`, and `assets/`. `formatVersion` `1`, `2` and `3` all use it. Archives written by earlier versions are plain directories with the same contents and are still read.
+- **Container:** an archive written now is a single file holding an Apple Archive (LZFSE-compressed, starting with the bytes `pbze`) whose first entry is `manifest.json`, then `tags.json`/`tags.json.enc`, `history.json`/`history.json.enc`, and `assets/`. An unencrypted (`formatVersion = 1`) or encrypted (`formatVersion = 3`) export uses it. Archives written by earlier versions are plain directories with the same contents and are still read.
 - **Modification history:** when an archive was exported with history included, each item in `history.json` carries `modifiedAt`, `lastAction`, `lastTransformRawValue`, and `revisions` (each with `sequence`, `action`, `transformRawValue`, `createdAt`, `kind`, `title`, `text`, `rtfBase64`, `html`, `sensitivity`, and `isSensitive` only when true). These fields are absent otherwise. Revision bodies are inline, so they need no separate decryption beyond the entry itself.
 
 ---
@@ -233,7 +233,7 @@ PY
 
 ---
 
-## 4. Decrypt a Passphrase-Encrypted `v2` `.clipbookarchive`
+## 4. Decrypt a Passphrase-Encrypted `v2` or `v3` `.clipbookarchive`
 
 A `.clipbookarchive` written now is a single compressed file. Unpack it into a **new, empty** directory with the system `aa` tool first (an archive written by an earlier version is already a directory, so skip this step and point `ARCHIVE_DIR` at it). This also reads an unencrypted `formatVersion = 1` archive; its `history.json` and `assets/` are then plain files and need no decryption.
 
