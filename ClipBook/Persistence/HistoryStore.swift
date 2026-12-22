@@ -145,12 +145,7 @@ nonisolated protocol HistoryStore: Sendable {
         clipID: UUID,
         toSequence targetSequence: Int,
         convertingExternalAssets: Bool
-    ) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot?,
-        poppedRevisions: [EncodedRevisionSnapshot]
-    )?
+    ) throws -> RevisionRevertResult?
     /// Puts an item back in the state a session's undo or redo holds. Returns
     /// nil when the item is not in the history.
     func restoreMutationState(
@@ -162,12 +157,7 @@ nonisolated protocol HistoryStore: Sendable {
     func fetchExportableItemBundle(
         id clipID: UUID,
         includesRevisions: Bool
-    ) throws -> (
-        item: ClipboardItem,
-        revisions: [ClipboardRevisionSnapshot],
-        lastAction: ClipboardModificationAction?,
-        lastTransformRawValue: String?
-    )?
+    ) throws -> ExportableItemBundle?
 
     /// Deletes the revisions of the item, and returns the state it had and the
     /// revisions deleted, so the clearing can be undone. With
@@ -176,13 +166,7 @@ nonisolated protocol HistoryStore: Sendable {
     /// when any of them is sensitive. Without it nothing is read, so a
     /// sensitive revision is never opened, and no revision is returned.
     /// Returns nil when there is no such item.
-    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        previousAction: ClipboardModificationAction?,
-        previousTransformRawValue: String?,
-        clearedRevisions: [EncodedRevisionSnapshot]
-    )?
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> RevisionClearResult?
     /// Makes the revisions of the items keep until they are deleted, and
     /// returns the headers of the items that had revisions that expired.
     func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem]

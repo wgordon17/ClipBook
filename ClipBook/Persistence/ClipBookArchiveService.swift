@@ -202,15 +202,6 @@ nonisolated final class ClipBookArchiveService: Sendable {
     /// the growth of encoding, stays under the per-entry cap.
     static let maxExportedTotalRevisionBytes = 128 * 1024 * 1024
 
-    /// An item as an export reads it from the store, with its revisions and
-    /// the action that made its current state.
-    typealias ExportBundle = (
-        item: ClipboardItem,
-        revisions: [ClipboardRevisionSnapshot],
-        lastAction: ClipboardModificationAction?,
-        lastTransformRawValue: String?
-    )
-
     let supportDirectory: URL
     let kdfIterations: Int
     let allowTestIterations: Bool
@@ -310,7 +301,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         includesRevisionHistory: Bool = false,
         skipsSensitiveItems: Bool = false,
         containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile,
-        loadBundle: (UUID) throws -> ExportBundle?,
+        loadBundle: (UUID) throws -> ExportableItemBundle?,
         progress: ((ClipBookArchiveProgress) -> Void)? = nil
     ) throws -> ClipBookArchiveExportResult {
         let encoder = Self.makeEncoder()
@@ -456,7 +447,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 let hydrated = (!rawItem.isContentLoaded || (rawItem.hasFormatting && !rawItem.isFormattingLoaded))
                     ? try loadItem(rawItem)
                     : rawItem
-                return (hydrated, [], nil, nil)
+                return ExportableItemBundle(item: hydrated, revisions: [], lastAction: nil, lastTransformRawValue: nil)
             },
             progress: progress
         )
@@ -679,7 +670,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
     private static func streamEncodedHistoryItems(
         itemIDs: [UUID],
         encoder: JSONEncoder,
-        loadBundle: (UUID) throws -> ExportBundle?,
+        loadBundle: (UUID) throws -> ExportableItemBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?,
         emit: (Data) throws -> Void
@@ -712,7 +703,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         itemIDs: [UUID],
         to destinationURL: URL,
         encoder: JSONEncoder,
-        loadBundle: (UUID) throws -> ExportBundle?,
+        loadBundle: (UUID) throws -> ExportableItemBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?
     ) throws -> Int {
@@ -946,7 +937,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         var plainAssetsByDirectoryAndDigest: [String: [String: ExportedAssetReference]] = [:]
 
         /// The item as the archive holds it, or nil when it is left out.
-        mutating func makeArchiveItem(from bundle: ExportBundle) throws -> ClipBookArchiveItem? {
+        mutating func makeArchiveItem(from bundle: ExportableItemBundle) throws -> ClipBookArchiveItem? {
             let item = bundle.item
             if skipsSensitiveItems,
                SensitiveContent.shouldEncryptAtRest(item) || item.hasUnverifiedEncryptedImageAsset {
@@ -2334,11 +2325,6 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let filePaths: [String]
     }
 
-    private static func holdsSecret(_ text: String) -> Bool {
-        text.utf16.count > SensitiveContent.maxEncryptionScanUTF16Length
-            || !SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: false).isEmpty
-    }
-
     /// Whether a revision holds sensitive content: the revision says so, or the
     /// user said so, or it looks like it does and the user did not say it does
     /// not. Applied alike to what an export leaves out and what an import seals.
@@ -2367,7 +2353,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         ) {
             return true
         }
-        if let title, holdsSecret(title) {
+        if SensitiveContent.containsSecretAtRest(in: title, detectsPasswordLikeText: false) {
             return true
         }
         if !kind.keepsBodyInRevision {
@@ -2377,7 +2363,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 qrCodeText: owner.qrCodeText,
                 html: nil,
                 rtfData: nil
-            ) || owner.filePaths.contains(where: holdsSecret)
+            ) || owner.filePaths.contains {
+                SensitiveContent.containsSecretAtRest(in: $0, detectsPasswordLikeText: false)
+            }
         }
         return false
     }
@@ -2411,7 +2399,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
     /// earliest revision that remains is exported as the original, with no
     /// action.
     static func exportedRevisions(
-        of bundle: ExportBundle,
+        of bundle: ExportableItemBundle,
         isEncrypted: Bool,
         budget: inout RevisionExportBudget
     ) -> [ClipBookArchiveRevision]? {

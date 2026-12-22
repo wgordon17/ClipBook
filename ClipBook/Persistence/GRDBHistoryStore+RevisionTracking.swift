@@ -707,6 +707,14 @@ nonisolated extension GRDBHistoryStore {
         return Self.blobHashes(in: row)
     }
 
+    /// The revisions an eviction deleted: the ones that could be read, the
+    /// blobs they referred to, and how many revisions were deleted in all.
+    private struct RevisionEviction {
+        var snapshots: [EncodedRevisionSnapshot] = []
+        var blobHashes: Set<String> = []
+        var deletedCount = 0
+    }
+
     /// Deletes the oldest revisions after the original that the limit does not
     /// keep. A revision that cannot be read is deleted all the same and left
     /// out of what is returned, since a damaged revision must not stand in the
@@ -716,29 +724,29 @@ nonisolated extension GRDBHistoryStore {
         clipID: UUID,
         limit: RevisionHistoryLimit,
         keys: ClipBookDerivedKeys
-    ) throws -> (snapshots: [EncodedRevisionSnapshot], blobHashes: Set<String>, deletedCount: Int) {
+    ) throws -> RevisionEviction {
         let idString = clipID.uuidString
         let sequences = try Int.fetchAll(db, sql: """
             SELECT sequence FROM clip_revisions WHERE clipId = ? AND sequence > 0 ORDER BY sequence ASC
             """, arguments: [idString])
         let excess = sequences.count - limit.retainedIntermediateCount(from: sequences.count)
         guard excess > 0 else {
-            return ([], [], 0)
+            return RevisionEviction()
         }
 
-        var snapshots: [EncodedRevisionSnapshot] = []
-        var blobHashes: Set<String> = []
+        var eviction = RevisionEviction()
         for sequence in sequences.prefix(excess) {
             if let row = try Row.fetchOne(db, sql: """
                 SELECT \(Self.revisionRowColumns) FROM clip_revisions WHERE clipId = ? AND sequence = ?
                 """, arguments: [idString, sequence]) {
                 if let encoded = try? encodedRevisionSnapshot(of: row, clipID: clipID, in: db, keys: keys) {
-                    snapshots.append(encoded)
+                    eviction.snapshots.append(encoded)
                 }
             }
-            blobHashes.formUnion(try deleteRevisionRow(in: db, clipIDString: idString, sequence: sequence))
+            eviction.blobHashes.formUnion(try deleteRevisionRow(in: db, clipIDString: idString, sequence: sequence))
         }
-        return (snapshots, blobHashes, excess)
+        eviction.deletedCount = excess
+        return eviction
     }
 
     // MARK: - Tracked mutation
@@ -837,7 +845,7 @@ nonisolated extension GRDBHistoryStore {
             }
 
             var recordedSequence: Int?
-            var evicted: (snapshots: [EncodedRevisionSnapshot], blobHashes: Set<String>, deletedCount: Int) = ([], [], 0)
+            var evicted = RevisionEviction()
             if let encoded, limit.isTrackingEnabled {
                 if bounds.count == 0 || limit != .originalOnly {
                     try self.insertRevisionRow(
@@ -878,7 +886,7 @@ nonisolated extension GRDBHistoryStore {
                     item: saved.unloadingContent()
                 )
             }
-            return .updated(
+            return .updated(TrackedMutationUpdate(
                 previousItem: loaded.unloadingContent(),
                 item: saved.unloadingContent(),
                 previousAction: stored.lastAction,
@@ -888,7 +896,7 @@ nonisolated extension GRDBHistoryStore {
                 postConfidentialContentKey: postConfidentialContentKey,
                 recordedSequence: recordedSequence,
                 evictedRevisions: evicted.snapshots
-            )
+            ))
         }
     }
 
@@ -934,12 +942,7 @@ nonisolated extension GRDBHistoryStore {
         clipID: UUID,
         toSequence targetSequence: Int,
         convertingExternalAssets: Bool
-    ) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot?,
-        poppedRevisions: [EncodedRevisionSnapshot]
-    )? {
+    ) throws -> RevisionRevertResult? {
         try withWrite { db, keys in
             let idString = clipID.uuidString
             guard let loaded = try self.fetchFullItemByID(in: db, id: clipID, keys: keys),
@@ -1006,7 +1009,12 @@ nonisolated extension GRDBHistoryStore {
                 plan: plan,
                 convertingExternalAssets: convertingExternalAssets
             )
-            return (loaded.unloadingContent(), restored.unloadingContent(), preRevertSnapshot, poppedSnapshots)
+            return RevisionRevertResult(
+                previousItem: loaded.unloadingContent(),
+                item: restored.unloadingContent(),
+                preRevertSnapshot: preRevertSnapshot,
+                poppedRevisions: poppedSnapshots
+            )
         }
     }
 
@@ -1170,12 +1178,7 @@ nonisolated extension GRDBHistoryStore {
     func fetchExportableItemBundle(
         id clipID: UUID,
         includesRevisions: Bool
-    ) throws -> (
-        item: ClipboardItem,
-        revisions: [ClipboardRevisionSnapshot],
-        lastAction: ClipboardModificationAction?,
-        lastTransformRawValue: String?
-    )? {
+    ) throws -> ExportableItemBundle? {
         try withRead { db, keys in
             guard let item = try self.fetchFullItemByID(in: db, id: clipID, keys: keys),
                   item.deletedAt == nil,
@@ -1183,11 +1186,16 @@ nonisolated extension GRDBHistoryStore {
                 return nil
             }
             guard includesRevisions else {
-                return (item, [], nil, nil)
+                return ExportableItemBundle(item: item, revisions: [], lastAction: nil, lastTransformRawValue: nil)
             }
             let revisions = try self.hydrateRevisionSnapshots(in: db, clipID: clipID, keys: keys)
             let stored = try Self.storedRevisionHeaderValues(in: db, idString: clipID.uuidString)
-            return (item, revisions, stored.lastAction, stored.lastTransformRawValue)
+            return ExportableItemBundle(
+                item: item,
+                revisions: revisions,
+                lastAction: stored.lastAction,
+                lastTransformRawValue: stored.lastTransformRawValue
+            )
         }
     }
 }

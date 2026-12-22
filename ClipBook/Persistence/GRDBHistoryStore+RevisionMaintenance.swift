@@ -201,13 +201,7 @@ nonisolated extension GRDBHistoryStore {
 
     // MARK: - Clearing, expiry and queries
 
-    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        previousAction: ClipboardModificationAction?,
-        previousTransformRawValue: String?,
-        clearedRevisions: [EncodedRevisionSnapshot]
-    )? {
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> RevisionClearResult? {
         try withWrite { db, keys in
             let idString = clipID.uuidString
             guard let previous = try self.fetchFullItemByID(in: db, id: clipID, keys: keys) else {
@@ -255,12 +249,12 @@ nonisolated extension GRDBHistoryStore {
 
             let updated = try self.fetchItemHeaders(in: db, ids: [clipID], keys: keys).first
                 ?? previous.unloadingContent()
-            return (
-                previous.unloadingContent(),
-                updated,
-                stored.lastAction,
-                stored.lastTransformRawValue,
-                cleared
+            return RevisionClearResult(
+                previousItem: previous.unloadingContent(),
+                item: updated,
+                previousAction: stored.lastAction,
+                previousTransformRawValue: stored.lastTransformRawValue,
+                clearedRevisions: cleared
             )
         }
     }

@@ -586,7 +586,8 @@ enum PasteboardAndServicesTests {
         func pasteboardMonitor(
             _ monitor: PasteboardMonitor,
             didCapture item: ClipboardItem,
-            updatedItems: [ClipboardItem]
+            updatedItems: [ClipboardItem],
+            mutationOutcome: ClipMutationOutcome?
         ) {
             capturedHistory.append((item: item, updatedItems: updatedItems))
             updatedItems.forEach(model.replace)
@@ -2059,10 +2060,10 @@ enum PasteboardAndServicesTests {
                 updated.text = (updated.text ?? "") + " " + text
                 updated.byteSize = updated.text?.utf8.count ?? 0
             })
-            guard case .updated(_, let merged, _, _, _, _, _, _, _) = outcome else {
+            guard case .updated(let update) = outcome else {
                 throw TestSQLiteFixtureError.stepFailed("The merge did not change the item")
             }
-            return (outcome, merged)
+            return (outcome, update.item)
         }
 
         @MainActor

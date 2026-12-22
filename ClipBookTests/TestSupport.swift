@@ -309,12 +309,7 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
         clipID: UUID,
         toSequence targetSequence: Int,
         convertingExternalAssets: Bool
-    ) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot?,
-        poppedRevisions: [EncodedRevisionSnapshot]
-    )? {
+    ) throws -> RevisionRevertResult? {
         try base.revert(
             clipID: clipID,
             toSequence: targetSequence,
@@ -332,22 +327,11 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     func fetchExportableItemBundle(
         id clipID: UUID,
         includesRevisions: Bool
-    ) throws -> (
-        item: ClipboardItem,
-        revisions: [ClipboardRevisionSnapshot],
-        lastAction: ClipboardModificationAction?,
-        lastTransformRawValue: String?
-    )? {
+    ) throws -> ExportableItemBundle? {
         try base.fetchExportableItemBundle(id: clipID, includesRevisions: includesRevisions)
     }
 
-    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        previousAction: ClipboardModificationAction?,
-        previousTransformRawValue: String?,
-        clearedRevisions: [EncodedRevisionSnapshot]
-    )? {
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> RevisionClearResult? {
         try base.clearRevisions(for: clipID, hydratingSnapshots: hydratingSnapshots)
     }
 

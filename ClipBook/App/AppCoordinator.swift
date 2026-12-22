@@ -3339,48 +3339,32 @@ final class AppCoordinator: ObservableObject {
       // change without knowing it.
       purgeSessionUndoEntries(for: [item.id])
       finishTrackedChange(from: previousItem, to: updatedItem)
-    case .updated(let previousItem, let updatedItem, _, _, _, _, _, _, _):
-      finishTrackedChange(from: previousItem, to: updatedItem)
-      let entry = Self.sessionUndoEntry(for: outcome, action: action, transformRawValue: transformRawValue)
-      if let entry {
-        registerSessionRevisionUndo(entry)
-      }
-      deleteExpiredItemsIfNeeded(after: updatedItem, entry: entry)
+    case .updated(let update):
+      finishTrackedChange(from: update.previousItem, to: update.item)
+      let entry = Self.sessionUndoEntry(for: update, action: action, transformRawValue: transformRawValue)
+      registerSessionRevisionUndo(entry)
+      deleteExpiredItemsIfNeeded(after: update.item, entry: entry)
     }
   }
 
-  /// The undo step of a change the store recorded, or nil for any other outcome.
+  /// The undo step of a change the store recorded.
   private static func sessionUndoEntry(
-    for outcome: ClipMutationOutcome,
+    for update: TrackedMutationUpdate,
     action: ClipboardModificationAction,
     transformRawValue: String?
-  ) -> SessionRevisionUndoEntry? {
-    guard case .updated(
-      let previousItem,
-      let updatedItem,
-      let previousAction,
-      let previousTransformRawValue,
-      let previousSnapshot,
-      let postPayload,
-      let postConfidentialContentKey,
-      let recordedSequence,
-      let evictedRevisions
-    ) = outcome else {
-      return nil
-    }
-
-    return SessionRevisionUndoEntry.change(
+  ) -> SessionRevisionUndoEntry {
+    SessionRevisionUndoEntry.change(
       action: action,
       transformRawValue: transformRawValue,
-      previousItem: previousItem,
-      item: updatedItem,
-      previousAction: previousAction,
-      previousTransformRawValue: previousTransformRawValue,
-      previousSnapshot: previousSnapshot,
-      postPayload: postPayload,
-      postConfidentialContentKey: postConfidentialContentKey,
-      recordedSequence: recordedSequence,
-      evictedRevisions: evictedRevisions
+      previousItem: update.previousItem,
+      item: update.item,
+      previousAction: update.previousAction,
+      previousTransformRawValue: update.previousTransformRawValue,
+      previousSnapshot: update.previousSnapshot,
+      postPayload: update.postPayload,
+      postConfidentialContentKey: update.postConfidentialContentKey,
+      recordedSequence: update.recordedSequence,
+      evictedRevisions: update.evictedRevisions
     )
   }
 
@@ -5117,16 +5101,8 @@ extension AppCoordinator: PasteboardMonitorDelegate {
   func pasteboardMonitor(
     _ monitor: PasteboardMonitor,
     didCapture item: ClipboardItem,
-    updatedItems: [ClipboardItem]
-  ) {
-    pasteboardMonitor(monitor, didCapture: item, updatedItems: updatedItems, mutationOutcome: nil)
-  }
-
-  func pasteboardMonitor(
-    _ monitor: PasteboardMonitor,
-    didCapture item: ClipboardItem,
     updatedItems: [ClipboardItem],
-    mutationOutcome: ClipMutationOutcome?
+    mutationOutcome: ClipMutationOutcome? = nil
   ) {
     if let mutationOutcome {
       didMergeCopy(into: item, outcome: mutationOutcome)
@@ -5211,9 +5187,9 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       // Nothing was kept to go back to, so older steps no longer apply.
       purgeSessionUndoEntries(for: [item.id])
       finishTrackedChange(from: previousItem, to: liveHeader)
-    case .updated(let previousItem, _, _, _, _, _, _, _, _):
-      finishTrackedChange(from: previousItem, to: liveHeader)
-      undoEntry = Self.sessionUndoEntry(for: outcome, action: .copyAndMerge, transformRawValue: nil)
+    case .updated(let update):
+      finishTrackedChange(from: update.previousItem, to: liveHeader)
+      undoEntry = Self.sessionUndoEntry(for: update, action: .copyAndMerge, transformRawValue: nil)
     }
     model.insert(liveHeader)
     applyRetention()

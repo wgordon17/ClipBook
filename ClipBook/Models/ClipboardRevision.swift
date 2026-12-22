@@ -310,6 +310,20 @@ nonisolated struct ClipboardRevisionRestoreRequest: Hashable, Sendable {
     var deletingSequences: [Int]
 }
 
+/// A change to an item that was recorded as a revision, with what is needed to
+/// undo it.
+nonisolated struct TrackedMutationUpdate: Equatable, Sendable {
+    var previousItem: ClipboardItem
+    var item: ClipboardItem
+    var previousAction: ClipboardModificationAction?
+    var previousTransformRawValue: String?
+    var previousSnapshot: EncodedRevisionSnapshot
+    var postPayload: EncodedRevisionPayload
+    var postConfidentialContentKey: Data?
+    var recordedSequence: Int?
+    var evictedRevisions: [EncodedRevisionSnapshot]
+}
+
 /// The result of changing an item and recording the change.
 nonisolated enum ClipMutationOutcome: Equatable, Sendable {
     case unchanged(ClipboardItem)
@@ -317,23 +331,15 @@ nonisolated enum ClipMutationOutcome: Equatable, Sendable {
     /// body before or after it is too large to keep. Nothing was added to the
     /// item's revisions, and there is no state to undo the change with.
     case updatedWithoutRecord(previousItem: ClipboardItem, item: ClipboardItem)
-    case updated(
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        previousAction: ClipboardModificationAction?,
-        previousTransformRawValue: String?,
-        previousSnapshot: EncodedRevisionSnapshot,
-        postPayload: EncodedRevisionPayload,
-        postConfidentialContentKey: Data?,
-        recordedSequence: Int?,
-        evictedRevisions: [EncodedRevisionSnapshot]
-    )
+    case updated(TrackedMutationUpdate)
 
     /// The item as it is after the change, without its body.
     var resultingItem: ClipboardItem {
         switch self {
-        case .unchanged(let item), .updatedWithoutRecord(_, let item), .updated(_, let item, _, _, _, _, _, _, _):
+        case .unchanged(let item), .updatedWithoutRecord(_, let item):
             return item
+        case .updated(let update):
+            return update.item
         }
     }
 
@@ -342,8 +348,38 @@ nonisolated enum ClipMutationOutcome: Equatable, Sendable {
         switch self {
         case .unchanged:
             return nil
-        case .updatedWithoutRecord(let previousItem, _), .updated(let previousItem, _, _, _, _, _, _, _, _):
+        case .updatedWithoutRecord(let previousItem, _):
             return previousItem
+        case .updated(let update):
+            return update.previousItem
         }
     }
+}
+
+/// What a revert took from an item and what it left: the state the item had,
+/// the state it has now, and the revisions the revert removed.
+nonisolated struct RevisionRevertResult: Sendable {
+    var previousItem: ClipboardItem
+    var item: ClipboardItem
+    /// The state the item had, nil when its body is too large to keep.
+    var preRevertSnapshot: EncodedRevisionSnapshot?
+    var poppedRevisions: [EncodedRevisionSnapshot]
+}
+
+/// What clearing the revisions of an item took from it and what it left.
+nonisolated struct RevisionClearResult: Sendable {
+    var previousItem: ClipboardItem
+    var item: ClipboardItem
+    var previousAction: ClipboardModificationAction?
+    var previousTransformRawValue: String?
+    var clearedRevisions: [EncodedRevisionSnapshot]
+}
+
+/// An item as an export reads it from the store, with its revisions and the
+/// action that made its current state.
+nonisolated struct ExportableItemBundle: Sendable {
+    var item: ClipboardItem
+    var revisions: [ClipboardRevisionSnapshot]
+    var lastAction: ClipboardModificationAction?
+    var lastTransformRawValue: String?
 }

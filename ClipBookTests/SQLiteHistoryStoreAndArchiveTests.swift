@@ -6343,12 +6343,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     $0.text = "RICH BODY"
                     $0.setFormatting(html: "<p>RICH</p>", rtfData: nil)
                 }
-                guard case .updated(let previousItem, let updatedItem, _, _, _, _, _, let sequence, _) = outcome else {
+                guard case .updated(let update) = outcome else {
                     Issue.record("Expected an updated outcome")
                     return
                 }
-                #expect(sequence == 0)
-                #expect(!previousItem.isContentLoaded)
+                let updatedItem = update.item
+                #expect(update.recordedSequence == 0)
+                #expect(!update.previousItem.isContentLoaded)
                 #expect(updatedItem.modifiedAt == Date(timeIntervalSince1970: 1_700_000_900))
                 #expect(updatedItem.revisionCount == 1)
                 #expect(updatedItem.hasSensitiveRevisions == nil)
@@ -6391,10 +6392,11 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     $0.kind = .text
                     $0.text = "plain words now"
                 }
-                guard case .updated(_, let updatedItem, _, _, _, _, _, _, _) = outcome else {
+                guard case .updated(let update) = outcome else {
                     Issue.record("Expected an updated outcome")
                     return
                 }
+                let updatedItem = update.item
                 #expect(updatedItem.kind == .text)
 
                 let reverted = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
@@ -6420,10 +6422,11 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 try store.upsert(item)
 
                 let outcome = try Self.mutate(store, id, action: .rename) { $0.title = "After" }
-                guard case .updated(_, _, _, _, let snapshot, _, _, _, _) = outcome else {
+                guard case .updated(let update) = outcome else {
                     Issue.record("Expected an updated outcome")
                     return
                 }
+                let snapshot = update.previousSnapshot
                 #expect(snapshot.summary.title == "Before")
                 #expect(snapshot.summary.preview == nil)
                 #expect(try snapshot.decodedSnapshot().text == nil)
@@ -6595,10 +6598,11 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 item.tagOrders = [tag.id: 7]
                 try store.upsert(item)
                 let outcome = try Self.mutate(store, item.id) { $0.text = "mutated" }
-                guard case .updated(_, _, _, _, let previousSnapshot, _, _, _, _) = outcome else {
+                guard case .updated(let update) = outcome else {
                     Issue.record("Expected an updated outcome")
                     return
                 }
+                let previousSnapshot = update.previousSnapshot
 
                 var live = try #require(try store.fetchActiveItemHeader(id: item.id))
                 live.tagOrders = [tag.id: 9]
@@ -7393,8 +7397,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
             )
         }
 
-        static func exportBundle(_ revisions: [ClipboardRevisionSnapshot]) -> ClipBookArchiveService.ExportBundle {
-            (item: ClipboardItem.fixture(text: "current body"), revisions: revisions, lastAction: .edit, lastTransformRawValue: nil)
+        static func exportBundle(_ revisions: [ClipboardRevisionSnapshot]) -> ExportableItemBundle {
+            ExportableItemBundle(
+                item: ClipboardItem.fixture(text: "current body"),
+                revisions: revisions,
+                lastAction: .edit,
+                lastTransformRawValue: nil
+            )
         }
 
         @Test
