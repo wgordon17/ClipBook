@@ -455,12 +455,15 @@ nonisolated final class ClipBookArchiveService: Sendable {
 
     /// Imports the archive, a single file or a folder, in one transaction.
     /// `dropsSensitiveRevisions` leaves the sensitive revisions out, so they
-    /// never reach the database.
+    /// never reach the database. An item the archive carries no revisions for
+    /// keeps the revisions it has, and when the import replaces its content,
+    /// the content it had is saved as a revision under `revisionLimit`.
     func `import`(
         from archiveURL: URL,
         into historyStore: any HistoryStore,
         passphrase: String? = nil,
         dropsSensitiveRevisions: Bool = false,
+        revisionLimit: RevisionHistoryLimit = .off,
         progress: ((ClipBookArchiveProgress) -> Void)? = nil
     ) throws -> ClipBookArchiveImportResult {
         let container = try Self.containerKind(of: archiveURL)
@@ -478,6 +481,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 encryptionContext: encryptionContext,
                 into: historyStore,
                 dropsSensitiveRevisions: dropsSensitiveRevisions,
+                revisionLimit: revisionLimit,
                 progress: progress
             )
         case .singleFile:
@@ -491,6 +495,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 encryptionContext: encryptionContext,
                 into: historyStore,
                 dropsSensitiveRevisions: dropsSensitiveRevisions,
+                revisionLimit: revisionLimit,
                 progress: progress
             )
         }
@@ -501,6 +506,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         encryptionContext: ArchiveEncryptionContext?,
         into historyStore: any HistoryStore,
         dropsSensitiveRevisions: Bool,
+        revisionLimit: RevisionHistoryLimit,
         progress: ((ClipBookArchiveProgress) -> Void)?
     ) throws -> ClipBookArchiveImportResult {
         let fileManager = FileManager.default
@@ -567,11 +573,17 @@ nonisolated final class ClipBookArchiveService: Sendable {
                     let item = try autoreleasepool { () throws -> ClipboardItem in
                         try importSession.makeClipboardItem(from: archiveItem)
                     }
-                    try historyStore.upsert(item)
                     // An archive item that carries revisions replaces the stored
                     // item's. One that carries none leaves the stored item's
-                    // revisions as they are.
-                    if let validated = validatedRevisionsByItemID[item.id], !validated.snapshots.isEmpty {
+                    // revisions as they are, and gets the content it replaces
+                    // saved as one.
+                    let validated = validatedRevisionsByItemID[item.id]
+                    let carriesRevisions = validated.map { !$0.snapshots.isEmpty } ?? false
+                    if !carriesRevisions {
+                        try Self.saveContentReplaced(by: item, in: historyStore, limit: revisionLimit)
+                    }
+                    try historyStore.upsert(item)
+                    if let validated, carriesRevisions {
                         _ = try historyStore.replaceRevisions(
                             validated.snapshots,
                             for: item.id,
@@ -596,6 +608,40 @@ nonisolated final class ClipBookArchiveService: Sendable {
         }
 
         return ClipBookArchiveImportResult(itemIDs: importedItemIDs, tagCount: archiveTags.count)
+    }
+
+    /// Saves the body the stored item has as a revision, when importing `item`
+    /// replaces it with a different one, as an edit made at the time of the
+    /// import. Nothing is saved when the history is off, when the bodies are
+    /// the same, when either holds no body, or when there is no stored item.
+    private static func saveContentReplaced(
+        by item: ClipboardItem,
+        in historyStore: any HistoryStore,
+        limit: RevisionHistoryLimit
+    ) throws {
+        guard limit.isTrackingEnabled, item.kind.keepsBodyInRevision else {
+            return
+        }
+
+        // An item in the Trash comes back with the import, so it is tracked as
+        // one in the history.
+        try historyStore.restoreFromTrash(ids: [item.id])
+        _ = try historyStore.applyTrackedMutation(
+            to: item.id,
+            action: .edit,
+            transformRawValue: nil,
+            limit: limit,
+            modifiedAt: Date(),
+            convertingExternalAssets: false,
+            marksConfidentialContent: false
+        ) { stored in
+            guard stored.kind.keepsBodyInRevision else {
+                return
+            }
+            stored.kind = item.kind
+            stored.text = item.text
+            stored.setFormatting(html: item.html, rtfData: item.rtfData)
+        }
     }
 
     // MARK: - Export Coordination Helpers

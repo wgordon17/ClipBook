@@ -576,6 +576,11 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                 keys: keys,
                 assetMode: .nonDestructiveEncryptedStaging
             )
+            // A sensitive item holds no revision in the clear, whatever the row
+            // it replaced held.
+            if item.sensitivity == .sensitive {
+                try self.markRevisionsSensitiveInTransaction(in: db, clipID: item.id, keys: keys)
+            }
         }
     }
 

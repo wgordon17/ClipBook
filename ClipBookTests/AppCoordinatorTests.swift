@@ -4795,7 +4795,7 @@ extension SharedProcessStateTests {
                 to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
             ) { $0.text = huge }
             harness.coordinator.loadHistory()
-            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
             harness.model.lastError = nil
 
             // The revert is asked for first, as it would be on confirming the alert.
@@ -4846,9 +4846,9 @@ extension SharedProcessStateTests {
                 #expect(!harness.coordinator.changeCannotBeRecorded(change, for: smallItem), "\(change)")
             }
 
-            // A small item is unrecordable when its new text is too large, and a blank edit never changes a revision.
+            // The text an edit brings does not matter, only the body it replaces, and a blank edit never changes a revision.
             let hugeText = String(repeating: "b", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
-            #expect(harness.coordinator.changeCannotBeRecorded(.edit(hugeText), for: smallItem))
+            #expect(!harness.coordinator.changeCannotBeRecorded(.edit(hugeText), for: smallItem))
             #expect(!harness.coordinator.changeCannotBeRecorded(.edit("  \n"), for: oversized))
         }
 
@@ -4911,19 +4911,27 @@ extension SharedProcessStateTests {
 
         @Test
         @MainActor
-        func confirmingAnEditWhoseTextIsTooLargeToKeepMakesItWithoutAnUndoStep() throws {
+        func aTransformThatGrowsABodyPastTheLimitIsRecordedUndoesExactlyAndCannotBeRedone() throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
-            let item = Self.textItem("small start")
+            let original = String(repeating: "a", count: 9 * 1024 * 1024)
+            let item = Self.textItem(original)
             try harness.seedHistory([item])
-            let hugeText = String(repeating: "c", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
-            let current = try #require(harness.currentItem(item.id))
+            #expect(!harness.coordinator.changeCannotBeRecorded(.transform(.hexEncode), for: item))
 
-            harness.coordinator.applyTrackedChange(.edit(hugeText), to: current, confirmed: true)
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .hexEncode)
 
             #expect(harness.model.lastError == nil)
-            #expect(try harness.fullItem(item.id).text?.utf8.count == hugeText.utf8.count)
+            #expect(try harness.fullItem(item.id).text?.utf8.count ?? 0 > RevisionBlobCodec.defaultMaxOutputBytes)
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+
+            harness.coordinator.undoHistoryChange()
+
+            #expect(try harness.fullItem(item.id).text == original)
             #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(!harness.coordinator.historyUndoManager.canRedo)
+            #expect(harness.coordinator.redoGroupSlots.isEmpty)
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
         }
 

@@ -6586,13 +6586,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
-        func bodiesAboveTheRevisionLimitAreChangedWithoutBeingRecorded() throws {
+        func aChangeFromABodyAboveTheRevisionLimitIsMadeWithoutBeingRecorded() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
                 let dbURL = TestSupport.historyDatabaseURL(in: directory)
-                let item = ClipboardItem.fixture(text: "small start")
-                try store.upsert(item)
                 let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
-                let outcome = try Self.mutate(store, item.id) { $0.text = huge }
+                let item = ClipboardItem.fixture(text: huge)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "small end" }
                 guard case .updatedWithoutRecord(let previous, let updated) = outcome else {
                     Issue.record("Expected updatedWithoutRecord")
                     return
@@ -6602,7 +6602,31 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
                 #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
                 let header = try #require(try store.fetchAll().first { $0.id == item.id })
-                #expect(try store.loadingContent(of: header, scope: .body).text?.utf8.count == huge.utf8.count)
+                #expect(try store.loadingContent(of: header, scope: .body).text == "small end")
+            }
+        }
+
+        @Test
+        func aChangeToABodyAboveTheRevisionLimitIsRecordedAndCannotBeRedone() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "small start")
+                try store.upsert(item)
+                let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+                let outcome = try Self.mutate(store, item.id) { $0.text = huge }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected updated")
+                    return
+                }
+                #expect(update.postPayload == nil)
+                #expect(update.recordedSequence == 0)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "small start")
+                #expect(try Self.revisionSequences(at: dbURL, item.id).isEmpty)
             }
         }
 
@@ -6831,11 +6855,8 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 try store.upsert(item)
                 try Self.mutate(store, item.id) { $0.text = "small middle" }
                 let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
-                guard case .updatedWithoutRecord = try Self.mutate(store, item.id, { $0.text = huge }) else {
-                    Issue.record("Expected updatedWithoutRecord")
-                    return
-                }
-                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                try Self.mutate(store, item.id) { $0.text = huge }
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1])
 
                 let result = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
 
@@ -8615,6 +8636,133 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(headerAfter.revisionCount == headerBefore.revisionCount)
                 #expect(headerAfter.hasSensitiveRevisions == headerBefore.hasSensitiveRevisions)
                 #expect(try store.fetchRevisions(for: item.id).map(\.sequence) == [1, 0])
+            }
+        }
+
+        @Test
+        func importingASensitiveItemWithoutHistorySealsTheRevisionsTheLocalItemKeeps() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let canary = "plain-revision-canary-7731"
+                let id = UUID()
+
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                try source.upsert(ClipboardItem.fixture(id: id, text: "imported body", sensitivity: .sensitive))
+                let archiveURL = workspace.appendingPathComponent("Sensitive.clipbookarchive")
+                _ = try Self.makeService(sourceSupport).export(
+                    itemIDs: [id],
+                    tags: [],
+                    to: archiveURL,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+                )
+
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(id: id, text: "local start"))
+                try Revisions.mutate(store, id) { $0.text = "\(canary) middle" }
+                try Revisions.mutate(store, id) { $0.text = "local end" }
+                let dbURL = TestSupport.historyDatabaseURL(in: support)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0") == 2)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == 2)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0") == 0)
+                let header = try #require(try store.fetchActiveItemHeader(id: id))
+                #expect(header.hasSensitiveRevisions == true)
+                store.flushPendingFreePageRelease()
+                Self.expectNoPlaintext([canary], inDatabaseAt: support)
+            }
+        }
+
+        /// Exports a plain archive of an item with `archivedText`, then changes the
+        /// item in a store of its own to "B" and "C", and returns the store, the
+        /// item and the archive.
+        private static func makeModifiedLocalItem(
+            in workspace: URL,
+            archivedText: String
+        ) throws -> (support: URL, store: GRDBHistoryStore, id: UUID, archive: URL) {
+            let support = try makeSupportDirectory(in: workspace, named: "Local")
+            let store = makeStore(support)
+            let item = ClipboardItem.fixture(text: "A")
+            try store.upsert(item)
+            let archiveURL = workspace.appendingPathComponent("Plain.clipbookarchive")
+            var archived = item
+            archived.text = archivedText
+            let archiveSource = makeStore(try makeSupportDirectory(in: workspace, named: "Archive"))
+            defer { archiveSource.close() }
+            try archiveSource.upsert(archived)
+            _ = try makeService(support).export(
+                itemIDs: [item.id],
+                tags: [],
+                to: archiveURL,
+                loadBundle: { try archiveSource.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+            )
+            try Revisions.mutate(store, item.id) { $0.text = "B" }
+            try Revisions.mutate(store, item.id) { $0.text = "C" }
+            return (support, store, item.id, archiveURL)
+        }
+
+        @Test
+        func importingAnArchiveWithoutHistorySavesTheContentItReplacesAsARevision() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "A")
+                defer { local.store.close() }
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .unlimited
+                )
+
+                let header = try #require(try local.store.fetchActiveItemHeader(id: local.id))
+                #expect(try local.store.loadingContent(of: header, scope: .body).text == "A")
+                #expect(header.revisionCount == 3)
+                #expect(header.modifiedAt != nil)
+                let revisions = try local.store.fetchRevisions(for: local.id)
+                #expect(revisions.map(\.sequence) == [2, 1, 0])
+                #expect(revisions.first?.action == .edit)
+
+                // Revert Last Change brings back the content the import replaced.
+                let reverted = try #require(try local.store.revert(
+                    clipID: local.id, toSequence: 2, convertingExternalAssets: false
+                ))
+                #expect(try local.store.loadingContent(of: reverted.item, scope: .body).text == "C")
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithTheSameContentSavesNoRevision() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "C")
+                defer { local.store.close() }
+                let modifiedAtBefore = try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .unlimited
+                )
+
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
+                #expect(try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt == modifiedAtBefore)
+            }
+        }
+
+        @Test
+        func importingWithTheHistoryOffSavesNoRevisionOfTheContentItReplaces() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "A")
+                defer { local.store.close() }
+                let modifiedAtBefore = try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .off
+                )
+
+                let header = try #require(try local.store.fetchActiveItemHeader(id: local.id))
+                #expect(try local.store.loadingContent(of: header, scope: .body).text == "A")
+                #expect(header.modifiedAt == modifiedAtBefore)
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
             }
         }
 

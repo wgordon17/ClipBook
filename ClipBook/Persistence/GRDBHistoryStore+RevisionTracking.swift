@@ -779,8 +779,9 @@ nonisolated extension GRDBHistoryStore {
     /// Changes the item with `mutate`, records the state it had under the
     /// limit, and writes both in one transaction. `mutate` runs inside it.
     ///
-    /// A change whose body, before or after, is too large to keep as a
-    /// revision is still made. It is recorded nowhere, and the outcome says so.
+    /// A change whose body before it is too large to keep as a revision is
+    /// still made. It is recorded nowhere, and the outcome says so. One whose
+    /// body after it is too large is recorded, and cannot be redone.
     func applyTrackedMutation(
         to clipID: UUID,
         action: ClipboardModificationAction,
@@ -828,22 +829,30 @@ nonisolated extension GRDBHistoryStore {
             )
 
             let holdsBody = updated.kind.keepsBodyInRevision
-            let encoded: (previous: EncodedRevisionSnapshot, post: EncodedRevisionPayload)?
+            // The state before is what a revision holds, so it alone decides
+            // whether the change is recorded. A state after that is too large
+            // to hold leaves the change recorded and not redoable.
+            let encoded: (previous: EncodedRevisionSnapshot, post: EncodedRevisionPayload?)?
             do {
                 let encodedPrevious = try EncodedRevisionSnapshot.encode(previous)
                 // A change that leaves the body as it was, a rename, has the
                 // same payload after it as before it.
                 let keepsBody = holdsBody && Self.hasSameBody(loaded, updated)
-                encoded = (
-                    previous: encodedPrevious,
-                    post: keepsBody
-                        ? encodedPrevious.payload
-                        : try EncodedRevisionPayload.encode(
+                let encodedPost: EncodedRevisionPayload?
+                if keepsBody {
+                    encodedPost = encodedPrevious.payload
+                } else {
+                    do {
+                        encodedPost = try EncodedRevisionPayload.encode(
                             text: holdsBody ? updated.text : nil,
                             html: updated.html,
                             rtfData: updated.rtfData
                         )
-                )
+                    } catch is RevisionBlobCodecError {
+                        encodedPost = nil
+                    }
+                }
+                encoded = (previous: encodedPrevious, post: encodedPost)
             } catch is RevisionBlobCodecError {
                 encoded = nil
             }

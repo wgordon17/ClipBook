@@ -342,7 +342,9 @@ nonisolated struct TrackedMutationUpdate: Equatable, Sendable {
     var previousAction: ClipboardModificationAction?
     var previousTransformRawValue: String?
     var previousSnapshot: EncodedRevisionSnapshot
-    var postPayload: EncodedRevisionPayload
+    /// The state after the change, or nil when its body is too large to hold,
+    /// and then the change cannot be redone.
+    var postPayload: EncodedRevisionPayload?
     var postConfidentialContentKey: Data?
     var recordedSequence: Int?
     var evictedRevisions: [EncodedRevisionSnapshot]
@@ -352,7 +354,7 @@ nonisolated struct TrackedMutationUpdate: Equatable, Sendable {
 nonisolated enum ClipMutationOutcome: Equatable, Sendable {
     case unchanged(ClipboardItem)
     /// The item was changed, but the change could not be recorded because the
-    /// body before or after it is too large to keep. Nothing was added to the
+    /// body before it is too large to keep. Nothing was added to the
     /// item's revisions, and there is no state to undo the change with.
     case updatedWithoutRecord(previousItem: ClipboardItem, item: ClipboardItem)
     case updated(TrackedMutationUpdate)

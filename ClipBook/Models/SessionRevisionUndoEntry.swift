@@ -45,7 +45,8 @@ struct SessionRevisionUndoEntry {
     var previousAction: ClipboardModificationAction?
     var previousTransformRawValue: String?
     var previousSnapshot: EncodedRevisionSnapshot?
-    /// The state after a change.
+    /// The state after a change. It is nil when that state is too large to
+    /// hold, and then the change can be undone but not redone.
     var postPayload: EncodedRevisionPayload?
     var postConfidentialContentKey: Data?
     /// Revisions the change pushed out of the history's limit.
@@ -83,7 +84,7 @@ struct SessionRevisionUndoEntry {
         previousAction: ClipboardModificationAction?,
         previousTransformRawValue: String?,
         previousSnapshot: EncodedRevisionSnapshot,
-        postPayload: EncodedRevisionPayload,
+        postPayload: EncodedRevisionPayload?,
         postConfidentialContentKey: Data?,
         recordedSequence: Int?,
         evictedRevisions: [EncodedRevisionSnapshot]
@@ -140,6 +141,11 @@ struct SessionRevisionUndoEntry {
         entry.previousTransformRawValue = previousTransformRawValue
         entry.clearedRevisions = clearedRevisions
         return entry
+    }
+
+    /// Whether the step can be done again after it is undone.
+    var isRedoable: Bool {
+        operation != .change || postPayload != nil
     }
 
     // MARK: - Held states

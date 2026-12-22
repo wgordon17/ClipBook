@@ -802,6 +802,7 @@ final class AppCoordinator: ObservableObject {
     // Under "Don't save", sensitive revisions are left out of the import, so
     // they never reach the database.
     let dropsSensitiveRevisions = model.preferences.sensitiveContentLifetime == ContentLifetime.dontSave
+    let revisionLimit = RevisionHistoryLimit(rawValue: model.forkPreferences.revisionHistoryLimit)
     hideHistoryPanel()
     cancelLinkPreviewTasks()
     cancelSuspiciousUnicodeScanTasks()
@@ -818,6 +819,7 @@ final class AppCoordinator: ObservableObject {
           into: historyStore,
           passphrase: passphrase,
           dropsSensitiveRevisions: dropsSensitiveRevisions,
+          revisionLimit: revisionLimit,
           progress: reportProgress
         )
         DispatchQueue.main.async { [weak self] in
@@ -3229,21 +3231,16 @@ final class AppCoordinator: ObservableObject {
   }
 
   /// Whether the change would leave nothing to undo it with: the body the item
-  /// holds, or the text an edit brings, is too large for a revision to hold.
-  /// Blank text moves the item to the Trash and changes no revision. A body
-  /// that cannot be read is left to the change itself to report.
+  /// holds is too large for a revision to hold. Blank text moves the item to
+  /// the Trash and changes no revision. A body that cannot be read is left to
+  /// the change itself to report.
   func changeCannotBeRecorded(_ change: TrackedChange, for item: ClipboardItem) -> Bool {
     guard item.kind.keepsBodyInRevision else {
       return false
     }
 
-    if case .edit(let text) = change {
-      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        return false
-      }
-      if text.utf8.count > RevisionBlobCodec.defaultMaxOutputBytes {
-        return true
-      }
+    if case .edit(let text) = change, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return false
     }
     return (try? historyStore.holdsBodyTooLargeToRecord(for: item.id)) ?? false
   }
@@ -3515,6 +3512,12 @@ final class AppCoordinator: ObservableObject {
       HiddenUnicodeCache.invalidate(itemID: restoredItem.id)
       reconcileSideEffectsAfterItemMutation(previous: liveBeforeRestore ?? entry.postItem, updated: restoredItem)
       model.replace(restoredItem)
+      guard direction == .redo || entry.isRedoable else {
+        // The state the change led to was too large to keep, so it cannot be redone.
+        discardSessionUndoEntry(forToken: token)
+        deleteExpiredItemsIfNeeded(after: restoredItem, entry: nil)
+        return
+      }
       registerSessionRevisionStep(token: token, direction: direction.opposite)
       deleteExpiredItemsIfNeeded(after: restoredItem, entry: sessionUndoEntriesByToken[token])
     } catch {
