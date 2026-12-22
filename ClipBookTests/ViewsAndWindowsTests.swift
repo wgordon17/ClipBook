@@ -7203,6 +7203,274 @@ extension SharedProcessStateTests {
             #expect(pathField.alignment == .right)
         }
     }
+
+    @Suite(.serialized)
+    struct ItemRevisionUITests {
+        private static let rowFrame = NSRect(x: 0, y: 0, width: 480, height: HistoryRow.height)
+        private static let modifiedDate = Date(timeIntervalSince1970: 1_700_100_000)
+
+        private static func item(
+            kind: ClipboardKind = .text,
+            text: String? = "Sample clipboard text",
+            filePaths: [String] = [],
+            modified: Bool,
+            revisionCount: Int = 1
+        ) -> ClipboardItem {
+            var item = ClipboardItem.fixture(kind: kind, text: text, filePaths: filePaths, sourceAppName: nil, sourceBundleIdentifier: nil)
+            if modified {
+                item.setRevisionMetadata(modifiedAt: modifiedDate, revisionCount: revisionCount, hasSensitiveRevisions: false)
+            }
+            return item
+        }
+
+        private static func tag() -> ClipBook.Tag {
+            ClipBook.Tag(id: 1, name: "Work", color: "#3B84ED")
+        }
+
+        private static func sheetWindow() -> NSWindow {
+            let sheet = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            sheet.isReleasedWhenClosed = false
+            return sheet
+        }
+
+        // MARK: - Tooltips while the app is inactive
+
+        @Test
+        @MainActor
+        func historyWindowAndItsSheetsAllowToolTipsWhileTheApplicationIsInactive() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+            defer { TestSupport.tearDownHistoryWindow(historyWindow) }
+            #expect(historyWindow.window.allowsToolTipsWhenApplicationIsInactive)
+
+            let sheet = Self.sheetWindow()
+            #expect(!sheet.allowsToolTipsWhenApplicationIsInactive)
+            historyWindow.window.beginSheet(sheet, completionHandler: nil)
+            #expect(sheet.allowsToolTipsWhenApplicationIsInactive)
+            historyWindow.window.endSheet(sheet)
+            sheet.orderOut(nil)
+
+            let criticalSheet = Self.sheetWindow()
+            historyWindow.window.beginCriticalSheet(criticalSheet, completionHandler: nil)
+            #expect(criticalSheet.allowsToolTipsWhenApplicationIsInactive)
+            historyWindow.window.endSheet(criticalSheet)
+            criticalSheet.orderOut(nil)
+        }
+
+        @Test
+        @MainActor
+        func aReplacedHistoryWindowStillAllowsToolTipsWhileTheApplicationIsInactive() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+            defer { TestSupport.tearDownHistoryWindow(historyWindow) }
+            let originalWindow = historyWindow.window
+
+            // Showing the window to screen sharing and hiding it again takes a new window.
+            harness.model.preferences.showDuringScreenSharing = true
+            harness.model.preferences.showDuringScreenSharing = false
+
+            try #require(historyWindow.window !== originalWindow, "the window was replaced")
+            #expect(historyWindow.window.allowsToolTipsWhenApplicationIsInactive)
+        }
+
+        // MARK: - Row indicator
+
+        @Test
+        @MainActor
+        func anUnmodifiedRowHasNoIndicatorAndNoAccessoryWidth() {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: false), quickPasteIndex: nil)
+            #expect(row.modifiedIndicatorView == nil)
+            #expect(row.accessoryControlsWidth == 0)
+        }
+
+        @Test
+        @MainActor
+        func aModifiedRowShowsTheIndicator() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil)
+            let indicator = try #require(row.modifiedIndicatorView)
+            #expect(!indicator.isHidden)
+            #expect(row.accessoryControlsWidth > 0)
+        }
+
+        @Test
+        @MainActor
+        func theIndicatorComesBeforeTagIconsEvenWhenTagsWereConfiguredFirst() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: false), quickPasteIndex: nil, itemTags: [Self.tag()])
+            #expect(row.modifiedIndicatorView == nil)
+
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil, itemTags: [Self.tag()])
+            let indicator = try #require(row.modifiedIndicatorView)
+            let stack = try #require(indicator.superview as? NSStackView)
+            let tagIcons = try #require(stack.arrangedSubviews.first { $0 is NSStackView })
+            let indicatorIndex = try #require(stack.arrangedSubviews.firstIndex { $0 === indicator })
+            let tagIndex = try #require(stack.arrangedSubviews.firstIndex { $0 === tagIcons })
+            #expect(indicatorIndex < tagIndex)
+            #expect(!indicator.isHidden)
+            #expect(!tagIcons.isHidden)
+        }
+
+        @Test
+        @MainActor
+        func theIndicatorComesBeforeTagIconsWhenBothAreConfiguredTogether() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil, itemTags: [Self.tag()])
+            let indicator = try #require(row.modifiedIndicatorView)
+            let stack = try #require(indicator.superview as? NSStackView)
+            let tagIcons = try #require(stack.arrangedSubviews.first { $0 is NSStackView })
+            let indicatorIndex = try #require(stack.arrangedSubviews.firstIndex { $0 === indicator })
+            let tagIndex = try #require(stack.arrangedSubviews.firstIndex { $0 === tagIcons })
+            #expect(indicatorIndex < tagIndex)
+        }
+
+        @Test
+        @MainActor
+        func theToolTipTellsWhenTheItemChangedAndHowManyVersionsAreSaved() {
+            let formatted = ClipboardRevisionSummary.formattedTimestamp(Self.modifiedDate)
+            #expect(
+                ModifiedIndicatorView.toolTip(modifiedAt: Self.modifiedDate, revisionCount: 0)
+                    == L10n.string("Modified %@", formatted)
+            )
+            #expect(
+                ModifiedIndicatorView.toolTip(modifiedAt: Self.modifiedDate, revisionCount: 1)
+                    == L10n.string("Modified %@ (original saved)", formatted)
+            )
+            for count in [2, 5] {
+                #expect(
+                    ModifiedIndicatorView.toolTip(modifiedAt: Self.modifiedDate, revisionCount: count)
+                        == L10n.string("Modified %@ (%d saved versions)", formatted, count)
+                )
+            }
+        }
+
+        @Test
+        @MainActor
+        func theIndicatorToolTipIsWorkedOutFromItsState() {
+            let indicator = ModifiedIndicatorView()
+            #expect(indicator.isHidden)
+            #expect(indicator.view(indicator, stringForToolTip: 0, point: .zero, userData: nil) == "")
+            indicator.state = (Self.modifiedDate, 3)
+            #expect(!indicator.isHidden)
+            #expect(
+                indicator.view(indicator, stringForToolTip: 0, point: .zero, userData: nil)
+                    == ModifiedIndicatorView.toolTip(modifiedAt: Self.modifiedDate, revisionCount: 3)
+            )
+        }
+
+        @Test
+        @MainActor
+        func reusingOrReconfiguringARowWithAnUnmodifiedItemHidesTheIndicator() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil)
+            let indicator = try #require(row.modifiedIndicatorView)
+            #expect(row.accessoryControlsWidth > 0)
+
+            row.prepareForReuse()
+            #expect(indicator.isHidden)
+            #expect(row.accessoryControlsWidth == 0)
+
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil)
+            #expect(!indicator.isHidden)
+            #expect(row.accessoryControlsWidth > 0)
+
+            row.configureForTest(item: Self.item(modified: false), quickPasteIndex: nil)
+            #expect(indicator.isHidden)
+            #expect(row.accessoryControlsWidth == 0)
+        }
+
+        @Test
+        @MainActor
+        func reconfiguringATaggedRowWithAnUnmodifiedItemKeepsTheTagsAndHidesTheIndicator() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: nil, itemTags: [Self.tag()])
+            let indicator = try #require(row.modifiedIndicatorView)
+            let widthWithIndicator = row.accessoryControlsWidth
+
+            row.configureForTest(item: Self.item(modified: false), quickPasteIndex: nil, itemTags: [Self.tag()])
+            #expect(indicator.isHidden)
+            #expect(row.accessoryControlsWidth > 0)
+            #expect(row.accessoryControlsWidth < widthWithIndicator)
+        }
+
+        @Test
+        @MainActor
+        func clearingTheQuickPasteIndexKeepsTheIndicatorVisible() throws {
+            let row = HistoryItemRowTextView(frame: Self.rowFrame)
+            row.configureForTest(item: Self.item(modified: true), quickPasteIndex: 1)
+            let indicator = try #require(row.modifiedIndicatorView)
+            #expect(!indicator.isHidden)
+
+            _ = row.updateQuickPasteIndex(nil)
+            #expect(!indicator.isHidden)
+            #expect(row.accessoryControlsWidth > 0)
+        }
+
+        // MARK: - Preview details
+
+        @MainActor
+        private static func titles(of details: ItemPreviewDetailsView) -> [String] {
+            details.frame = NSRect(x: 0, y: 0, width: 640, height: 180)
+            details.layoutSubtreeIfNeeded()
+            return allViewDescendants(in: details).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+
+        @Test
+        @MainActor
+        func anUnmodifiedItemHasNoModifiedDetail() {
+            let title = L10n.string("Modified")
+            let item = Self.item(modified: false)
+            for style in [ItemPreviewDetailsView.Style.floating, .docked] {
+                let details = ItemPreviewDetailsView(item: item, style: style)
+                #expect(!Self.titles(of: details).contains(title), "style=\(style)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func aModifiedItemShowsTheModifiedDetailInBothStyles() {
+            let title = L10n.string("Modified")
+            let item = Self.item(modified: true)
+            for style in [ItemPreviewDetailsView.Style.floating, .docked] {
+                let details = ItemPreviewDetailsView(item: item, style: style)
+                #expect(Self.titles(of: details).contains(title), "style=\(style)")
+            }
+
+            let list = ItemPreviewDetailsView(item: item, style: .docked)
+            list.arrangement = .list
+            #expect(Self.titles(of: list).contains(title))
+        }
+
+        @Test
+        @MainActor
+        func aModifiedFileItemShowsTheModifiedDetailAlongsideThePath() {
+            let title = L10n.string("Modified")
+            let item = Self.item(kind: .file, text: nil, filePaths: ["/Users/x/invoice.pdf"], modified: true)
+            let details = ItemPreviewDetailsView(item: item, style: .docked)
+            details.arrangement = .list
+            let titles = Self.titles(of: details)
+            #expect(titles.contains(L10n.string("Path")))
+            #expect(titles.contains(title))
+        }
+
+        @Test
+        @MainActor
+        func updatingTheDetailsToAnUnmodifiedItemRemovesTheModifiedDetail() {
+            let title = L10n.string("Modified")
+            let details = ItemPreviewDetailsView(item: Self.item(modified: true), style: .floating)
+            #expect(Self.titles(of: details).contains(title))
+            details.update(item: Self.item(modified: false))
+            #expect(!Self.titles(of: details).contains(title))
+        }
+    }
 }
 
 @MainActor
@@ -7240,6 +7508,21 @@ private final class ToolbarDelegateSpy: HistoryToolbarDelegate {
     func historyToolbarDidRequestToggleImageTiles(_ toolbar: HistoryToolbar) {}
     func historyToolbarDidRequestToggleCompactHistory(_ toolbar: HistoryToolbar) {}
     func historyToolbarDidRequestCommandDialog(_ toolbar: HistoryToolbar) {}
+}
+
+extension HistoryItemRowView {
+    /// Configures the row with no quick paste shortcut when `quickPasteIndex` is nil.
+    @MainActor
+    fileprivate func configureForTest(item: ClipboardItem, quickPasteIndex: Int?, itemTags: [ClipBook.Tag] = []) {
+        configure(
+            item: item,
+            quickPasteIndex: quickPasteIndex,
+            tableWidth: 480,
+            itemTags: itemTags,
+            detectsSensitiveContent: true,
+            revealsSensitiveContent: false
+        )
+    }
 }
 
 @MainActor
