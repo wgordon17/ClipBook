@@ -163,8 +163,8 @@ nonisolated extension GRDBHistoryStore {
     }
 
     /// The revision header values of a `clips` row, worked out from its
-    /// revision rows. The `r` alias keeps `isEncrypted` from reading as the
-    /// clip's own column inside the correlated subquery.
+    /// revision rows. The columns are qualified with `r` so it is plain they
+    /// are the revision's: `clips` has an `isEncrypted` column of its own.
     static let revisionCountSubquerySQL = "(SELECT COUNT(*) FROM clip_revisions r WHERE r.clipId = clips.id)"
     static let hasSensitiveRevisionsSubquerySQL = """
         EXISTS (SELECT 1 FROM clip_revisions r
