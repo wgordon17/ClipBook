@@ -1804,6 +1804,10 @@ final class HistoryContentViewController: NSViewController {
     if handlePreviewSheetItemActionKeyDown(event) {
       return true
     }
+    if previewSheetController?.isEditing != true,
+       handleUndoKeyDown(event, firstResponder: previewSheetController?.view.window?.firstResponder) {
+      return true
+    }
 
     let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
     guard modifiers.isEmpty else {
@@ -2938,6 +2942,38 @@ final class HistoryContentViewController: NSViewController {
     coordinator.updateLink(item)
   }
 
+  func revisionsForMenu(of item: ClipboardItem) -> [ClipboardRevisionSummary] {
+    coordinator.fetchRevisions(for: item)
+  }
+
+  @objc func revertLastChangeMenuItem(_ sender: NSMenuItem) {
+    guard let item = sender.representedObject as? ClipboardItem else {
+      return
+    }
+    coordinator.revertLastChange(for: item)
+  }
+
+  @objc func revertToOriginalMenuItem(_ sender: NSMenuItem) {
+    guard let item = sender.representedObject as? ClipboardItem else {
+      return
+    }
+    coordinator.revertToOriginal(item)
+  }
+
+  @objc func revertToRevisionMenuItem(_ sender: NSMenuItem) {
+    guard let selection = sender.representedObject as? HistoryRevertMenuSelection else {
+      return
+    }
+    coordinator.revert(selection.item, toSequence: selection.sequence)
+  }
+
+  @objc func clearChangeHistoryMenuItem(_ sender: NSMenuItem) {
+    guard let item = sender.representedObject as? ClipboardItem else {
+      return
+    }
+    coordinator.clearChangeHistory(for: item)
+  }
+
   @objc func toggleTagMenuItem(_ sender: NSMenuItem) {
     guard let selection = sender.representedObject as? HistoryTagMenuSelection else {
       return
@@ -3344,10 +3380,15 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
     showCommandPalette()
   }
 
+  /// The commands the palette offers right now: while the history is read-only,
+  /// only the ones that still work then.
+  func availableCommandPaletteCommands() -> [CommandPaletteCommand] {
+    makeCommandPaletteCommands().filter { !coordinator.isHistoryReadOnly || $0.isAvailableInReadOnlyHistory }
+  }
+
   private func showCommandPalette() {
-    let isHistoryReadOnly = coordinator.isHistoryReadOnly
     presentCommandPalette(
-      commands: makeCommandPaletteCommands().filter { !isHistoryReadOnly || $0.isAvailableInReadOnlyHistory },
+      commands: availableCommandPaletteCommands(),
       maximumContentSize: NSSize(width: 400, height: 450),
       searchPlaceholderText: L10n.string("Search for actions...")
     )
@@ -3583,6 +3624,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 1),
       transformCommand(for: item, shortcut: preferences.transformItemShortcut, section: 1)
     ]
+    itemCommands.append(contentsOf: revertCommands(for: item, section: 1))
     itemCommands.append(contentsOf: sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
@@ -3742,7 +3784,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       + copyTextFromQRCodeCommands(for: item, section: 1) + [
       favoriteCommand(for: item, shortcut: preferences.toggleFavoriteShortcut, section: 1),
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 1)
-    ] + sensitiveContentCommands(
+    ] + revertCommands(for: item, section: 1) + sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
       section: 1
@@ -3784,7 +3826,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       + copyTextFromQRCodeCommands(for: item, section: 1) + [
       favoriteCommand(for: item, shortcut: preferences.toggleFavoriteShortcut, section: 1),
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 1)
-    ] + sensitiveContentCommands(
+    ] + revertCommands(for: item, section: 1) + sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
       section: 1
@@ -3822,7 +3864,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       },
       favoriteCommand(for: item, shortcut: preferences.toggleFavoriteShortcut, section: 1),
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 1)
-    ] + sensitiveContentCommands(
+    ] + revertCommands(for: item, section: 1) + sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
       section: 1
@@ -3870,7 +3912,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       saveImageAsFileCommand(for: item, section: 1),
       favoriteCommand(for: item, shortcut: preferences.toggleFavoriteShortcut, section: 1),
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 1)
-    ] + sensitiveContentCommands(
+    ] + revertCommands(for: item, section: 1) + sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
       section: 1
@@ -3939,7 +3981,7 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
       favoriteCommand(for: item, shortcut: preferences.toggleFavoriteShortcut, section: 2),
       renameCommand(for: item, shortcut: preferences.renameItemShortcut, section: 2),
       transformCommand(for: item, shortcut: preferences.transformItemShortcut, section: 2)
-    ] + sensitiveContentCommands(
+    ] + revertCommands(for: item, section: 2) + sensitiveContentCommands(
       for: item,
       shortcut: preferences.toggleSensitiveContentShortcut,
       section: 2
@@ -4459,6 +4501,93 @@ extension HistoryContentViewController: HistoryToolbarDelegate {
     command(title: L10n.string("Transform..."), shortcut: shortcut, systemImageName: "wand.and.sparkles", section: section) { [weak self] in
       self?.showTransformCommandPalette(for: item)
     }
+  }
+
+  private func revertCommands(for item: ClipboardItem, section: Int) -> [CommandPaletteCommand] {
+    guard item.hasRevisions else {
+      return []
+    }
+
+    return [
+      command(title: L10n.string("Revert..."), shortcut: nil, systemImageName: "arrow.uturn.backward.circle", section: section) { [weak self] in
+        self?.showRevertCommandPalette(for: item)
+      }
+    ]
+  }
+
+  private func showRevertCommandPalette(for item: ClipboardItem) {
+    guard allowsUsingItems() else {
+      return
+    }
+
+    closeCommandPalette()
+    DispatchQueue.main.async { [weak self] in
+      self?.presentCommandPalette(
+        commands: self?.makeRevertCommandPaletteCommands(for: item) ?? [],
+        maximumContentSize: NSSize(width: 400, height: 460),
+        searchPlaceholderText: L10n.string("Search saved versions...")
+      )
+    }
+  }
+
+  // The saved versions carry text of the item, so their commands are built
+  // directly and the text never passes through a localization lookup.
+  func makeRevertCommandPaletteCommands(for item: ClipboardItem) -> [CommandPaletteCommand] {
+    let revisions = coordinator.fetchRevisions(for: item)
+    guard !revisions.isEmpty else {
+      return []
+    }
+
+    var commands = [
+      command(title: L10n.string("Revert Last Change"), shortcut: nil, systemImageName: "arrow.uturn.backward", section: 0) { [weak self] in
+        self?.closeCommandPalette()
+        self?.coordinator.revertLastChange(for: item)
+      }
+    ]
+    if revisions.count >= 2 {
+      commands.append(
+        command(title: L10n.string("Revert to Original"), shortcut: nil, systemImageName: "arrow.counterclockwise", section: 0) { [weak self] in
+          self?.closeCommandPalette()
+          self?.coordinator.revertToOriginal(item)
+        }
+      )
+      let isItemHidden = hidesSensitiveContent(of: item)
+      let sectionTitle = L10n.string("Saved versions")
+      for summary in revisions {
+        let sequence = summary.sequence
+        commands.append(
+          CommandPaletteCommand(
+            title: summary.paletteHeading,
+            description: summary.displaySnippet(isItemHidden: isItemHidden),
+            shortcut: nil,
+            image: nil,
+            systemImageName: "clock.arrow.circlepath",
+            showsIcon: false,
+            sectionTitle: sectionTitle,
+            section: 1,
+            isDestructive: false,
+            isChecked: false,
+            action: { [weak self] in
+              self?.closeCommandPalette()
+              self?.coordinator.revert(item, toSequence: sequence)
+            }
+          )
+        )
+      }
+    }
+    commands.append(
+      command(
+        title: L10n.string("Clear Change History"),
+        shortcut: nil,
+        systemImageName: "trash",
+        section: 2,
+        isDestructive: true
+      ) { [weak self] in
+        self?.closeCommandPalette()
+        self?.coordinator.clearChangeHistory(for: item)
+      }
+    )
+    return commands
   }
 
   private func splitCommand(for item: ClipboardItem, section: Int) -> CommandPaletteCommand {

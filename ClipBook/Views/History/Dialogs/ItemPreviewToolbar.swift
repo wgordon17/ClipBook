@@ -30,9 +30,9 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
   private static let toolbarIdentifierPrefix = "ItemPreviewToolbar"
   private static let favoriteIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarFavorite")
   private static let sensitiveContentIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarSensitiveContent")
-  private static let tagsIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarTags")
+  static let tagsIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarTags")
   private static let svgPresentationIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarSVGPresentation")
-  private static let moreActionsIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarMoreActions")
+  static let moreActionsIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarMoreActions")
   private static let editIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarEdit")
   private static let restoreIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarRestore")
   private static let copyTextFromImageIdentifier = NSToolbarItem.Identifier("ItemPreviewToolbarCopyTextFromImage")
@@ -496,17 +496,17 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
     return sensitiveContent.isMasked ? [Self.sensitiveContentIdentifier] + identifiers : identifiers
   }
 
-  private static func actionIdentifiers(for item: ClipboardItem) -> [NSToolbarItem.Identifier] {
+  static func actionIdentifiers(for item: ClipboardItem) -> [NSToolbarItem.Identifier] {
     switch item.kind {
     case .text, .richText:
       return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
     case .color:
-      return [favoriteIdentifier, tagsIdentifier, editIdentifier]
+      return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
     case .email:
-      return [favoriteIdentifier, tagsIdentifier, editIdentifier]
+      return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
     case .link:
       // Open in ... goes last, so the labelled item ends the toolbar.
-      return [tagsIdentifier, editIdentifier, openInApplicationIdentifier]
+      return [tagsIdentifier, moreActionsIdentifier, editIdentifier, openInApplicationIdentifier]
     case .image:
       var identifiers: [NSToolbarItem.Identifier] = []
       if item.canCopyTextFromImage {

@@ -399,6 +399,7 @@ final class TestCoordinatorHarness {
     let clipboardMonitor: PasteboardMonitor
     let globalShortcuts: GlobalShortcutService
     let updateService: TestNoOpUpdateService
+    let licensingService: LicensingService
     let pasteboard: NSPasteboard
     let userDefaultsSuiteName: String
     let supportDirectory: URL
@@ -413,10 +414,12 @@ final class TestCoordinatorHarness {
         clipboardMonitor: PasteboardMonitor,
         globalShortcuts: GlobalShortcutService,
         updateService: TestNoOpUpdateService,
+        licensingService: LicensingService,
         pasteboard: NSPasteboard,
         userDefaultsSuiteName: String,
         supportDirectory: URL
     ) {
+        self.licensingService = licensingService
         self.coordinator = coordinator
         self.model = model
         self.historyStore = historyStore
@@ -709,7 +712,8 @@ enum TestSupport {
         recognizeImageData: @escaping @Sendable (Data) -> RecognizedImageContent,
         recognizeImageFile: @escaping @Sendable (URL) -> RecognizedImageContent,
         bindsMonitorDelegate: Bool,
-        configureInitialPreferences: ((inout AppPreferences) -> Void)?
+        configureInitialPreferences: ((inout AppPreferences) -> Void)?,
+        licensingBackend: (any LicensingService.Backend)? = nil
     ) throws -> (harness: TestCoordinatorHarness, pasteService: PasteService) {
         ensureAppKitInitialized()
         let fileManager = FileManager.default
@@ -751,7 +755,7 @@ enum TestSupport {
 
         let globalShortcuts = GlobalShortcutService(isEnabled: false)
         let updateService = TestNoOpUpdateService()
-        let licensingService = LicensingService()
+        let licensingService = LicensingService(backend: licensingBackend)
         let clipboardMonitor = PasteboardMonitor(
             historyStore: wiredStore,
             fileManager: fileManager,
@@ -791,6 +795,7 @@ enum TestSupport {
             clipboardMonitor: clipboardMonitor,
             globalShortcuts: globalShortcuts,
             updateService: updateService,
+            licensingService: licensingService,
             pasteboard: pasteboard,
             userDefaultsSuiteName: suiteName,
             supportDirectory: resolvedSupportDir
@@ -807,7 +812,8 @@ enum TestSupport {
         recognizeImageData: @escaping @Sendable (Data) -> RecognizedImageContent = ImageTextRecognizer.recognizeContent(ofPNGData:),
         recognizeImageFile: @escaping @Sendable (URL) -> RecognizedImageContent = ImageTextRecognizer.recognizeContent(ofImageAt:),
         bindsMonitorDelegate: Bool = false,
-        configureInitialPreferences: ((inout AppPreferences) -> Void)? = nil
+        configureInitialPreferences: ((inout AppPreferences) -> Void)? = nil,
+        licensingBackend: (any LicensingService.Backend)? = nil
     ) throws -> TestCoordinatorHarness {
         try buildCoordinatorHarness(
             supportDirectory: supportDirectory,
@@ -819,7 +825,8 @@ enum TestSupport {
             recognizeImageData: recognizeImageData,
             recognizeImageFile: recognizeImageFile,
             bindsMonitorDelegate: bindsMonitorDelegate,
-            configureInitialPreferences: configureInitialPreferences
+            configureInitialPreferences: configureInitialPreferences,
+            licensingBackend: licensingBackend
         ).harness
     }
 

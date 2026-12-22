@@ -26,7 +26,12 @@ final class ItemPreviewActionsMenu: NSObject {
   // preview can stay open and simply refresh once the change lands.
   private static let inPlaceActionSelectors: Set<Selector> = [
     #selector(HistoryContentViewController.applyTransformMenuItem(_:)),
-    #selector(HistoryContentViewController.sensitiveMenuItem(_:))
+    #selector(HistoryContentViewController.sensitiveMenuItem(_:)),
+    #selector(HistoryContentViewController.revertLastChangeMenuItem(_:)),
+    #selector(HistoryContentViewController.revertToOriginalMenuItem(_:)),
+    #selector(HistoryContentViewController.revertToRevisionMenuItem(_:)),
+    #selector(HistoryContentViewController.clearChangeHistoryMenuItem(_:)),
+    #selector(HistoryContentViewController.updateLinkMenuItem(_:))
   ]
 
   private static let excludedActionSelectors: Set<Selector> = [
@@ -44,7 +49,8 @@ final class ItemPreviewActionsMenu: NSObject {
     #selector(HistoryContentViewController.copyTextFromQRCodeMenuItem(_:)),
     #selector(HistoryContentViewController.saveImageAsFileMenuItem(_:)),
     #selector(HistoryContentViewController.showInFinderMenuItem(_:)),
-    #selector(HistoryContentViewController.openInAssociatedApplicationMenuItem(_:))
+    #selector(HistoryContentViewController.openInAssociatedApplicationMenuItem(_:)),
+    #selector(HistoryContentViewController.openInBrowserMenuItem(_:))
   ]
 
   private let makeItemMenu: (ClipboardItem) -> NSMenu

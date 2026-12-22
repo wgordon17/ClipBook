@@ -7470,6 +7470,492 @@ extension SharedProcessStateTests {
             details.update(item: Self.item(modified: false))
             #expect(!Self.titles(of: details).contains(title))
         }
+
+        // MARK: - Revert menus, Command Palette and Preview Sheet
+
+        @MainActor
+        private final class StubLicensingBackend: LicensingService.Backend {
+            var state: LicensingService.State = .unavailable
+
+            func refresh(licenseKey: String) -> LicensingService.State { state }
+            func recordTrialUsage(licenseKey: String) {}
+            func activate(licenseKey: String) async throws {}
+            func deactivate(licenseKey: String) async throws {}
+            func sendFeedback(text: String) async {}
+        }
+
+        /// The kinds of item the context menu and the palette build differently.
+        enum Scenario: String, CaseIterable, CustomTestStringConvertible {
+            case text, link, image, singleFile, multipleFiles, missingFile
+
+            var testDescription: String { rawValue }
+
+            @MainActor
+            func makeItem(in harness: TestCoordinatorHarness, name: String) throws -> ClipboardItem {
+                switch self {
+                case .text:
+                    return ClipboardItem.fixture(kind: .text, text: "text \(name)")
+                case .link:
+                    return ClipboardItem.fixture(kind: .link, text: "https://example.com/\(name)")
+                case .image:
+                    let id = UUID()
+                    let png = try TestSupport.makePNGData(pixelWidth: 8, pixelHeight: 8, color: .systemGreen)
+                    let url = try harness.historyStore.writeManagedAsset(pngData: png, role: .image, clipID: id, encrypted: false)
+                    var item = ClipboardItem.fixture(id: id, kind: .image, text: nil, assetPath: url.path)
+                    item.imageWidth = 8
+                    item.imageHeight = 8
+                    return item
+                case .singleFile:
+                    let url = harness.supportDirectory.appendingPathComponent("\(name).dat")
+                    try Data("file".utf8).write(to: url)
+                    return ClipboardItem.fixture(kind: .file, text: nil, filePaths: [url.path])
+                case .multipleFiles:
+                    let paths = try (0..<2).map { index -> String in
+                        let url = harness.supportDirectory.appendingPathComponent("\(name)-\(index).dat")
+                        try Data("file".utf8).write(to: url)
+                        return url.path
+                    }
+                    return ClipboardItem.fixture(kind: .file, text: nil, filePaths: paths)
+                case .missingFile:
+                    return ClipboardItem.fixture(kind: .file, text: nil, filePaths: ["/nonexistent/\(name).dat"])
+                }
+            }
+        }
+
+        @MainActor
+        private final class RevertFixture {
+            let harness: TestCoordinatorHarness
+            let viewController: HistoryContentViewController
+            let builder: HistoryItemContextMenu
+            let backend: StubLicensingBackend
+
+            init() throws {
+                TestSupport.ensureAppKitInitialized()
+                backend = StubLicensingBackend()
+                harness = try TestSupport.makeTestCoordinator(licensingBackend: backend)
+                viewController = HistoryContentViewController(model: harness.model, coordinator: harness.coordinator)
+                _ = viewController.view
+                builder = HistoryItemContextMenu(
+                    target: viewController,
+                    availableTags: [],
+                    preferences: harness.model.preferences
+                )
+            }
+
+            /// Stores an item and renames it `changes` times, which saves one revision per change.
+            func seed(_ scenario: Scenario, name: String, changes: Int) throws -> ClipboardItem {
+                let item = try scenario.makeItem(in: harness, name: name)
+                try harness.seedHistory([item])
+                for index in 0..<changes {
+                    harness.coordinator.rename(try #require(harness.currentItem(item.id)), title: "\(name) \(index)")
+                }
+                return try #require(harness.currentItem(item.id))
+            }
+
+            func select(_ item: ClipboardItem) {
+                harness.model.selectedItemID = item.id
+                harness.model.selectedItemIDs = [item.id]
+                harness.model.selectedItemIDsInSelectionOrder = [item.id]
+            }
+
+            func makeReadOnly() {
+                backend.state = .trialExpired
+                harness.licensingService.refresh(licenseKey: "")
+            }
+
+            func cleanup() {
+                TestSupport.drainDelayedPerforms([viewController] + viewController.children)
+                harness.cleanup()
+            }
+        }
+
+        private static let revertSelectors: [Selector] = [
+            #selector(HistoryContentViewController.revertLastChangeMenuItem(_:)),
+            #selector(HistoryContentViewController.revertToOriginalMenuItem(_:)),
+            #selector(HistoryContentViewController.revertToRevisionMenuItem(_:)),
+            #selector(HistoryContentViewController.clearChangeHistoryMenuItem(_:))
+        ]
+
+        @MainActor
+        private static func revertItem(in menu: NSMenu) -> NSMenuItem? {
+            menu.items.first { $0.title == L10n.string("Revert") && $0.submenu != nil }
+        }
+
+        private static func allItems(in menu: NSMenu) -> [NSMenuItem] {
+            menu.items.flatMap { [$0] + ($0.submenu.map(allItems(in:)) ?? []) }
+        }
+
+        @MainActor
+        private static func actions(of revertItem: NSMenuItem) -> [Selector] {
+            (revertItem.submenu?.items ?? []).compactMap(\.action)
+        }
+
+        // MARK: Context menu
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func theRevertSubmenuFollowsTheNumberOfSavedVersions(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let unchanged = try fixture.seed(scenario, name: "none", changes: 0)
+            let once = try fixture.seed(scenario, name: "once", changes: 1)
+            let twice = try fixture.seed(scenario, name: "twice", changes: 2)
+            try #require(!unchanged.hasRevisions)
+            try #require(once.revisionCount == 1)
+            try #require(twice.revisionCount == 2)
+
+            #expect(Self.revertItem(in: fixture.builder.makeMenu(for: unchanged)) == nil)
+
+            let onceMenu = fixture.builder.makeMenu(for: once)
+            let onceRevert = try #require(Self.revertItem(in: onceMenu))
+            let onceActions = Self.actions(of: onceRevert)
+            #expect(onceActions.first == #selector(HistoryContentViewController.revertLastChangeMenuItem(_:)))
+            #expect(onceActions.contains(#selector(HistoryContentViewController.clearChangeHistoryMenuItem(_:))))
+            #expect(!onceActions.contains(#selector(HistoryContentViewController.revertToOriginalMenuItem(_:))))
+            #expect(!onceActions.contains(#selector(HistoryContentViewController.revertToRevisionMenuItem(_:))))
+
+            let twiceRevert = try #require(Self.revertItem(in: fixture.builder.makeMenu(for: twice)))
+            let twiceActions = Self.actions(of: twiceRevert)
+            #expect(twiceActions.first == #selector(HistoryContentViewController.revertLastChangeMenuItem(_:)))
+            #expect(twiceActions.contains(#selector(HistoryContentViewController.revertToOriginalMenuItem(_:))))
+            #expect(twiceActions.filter { $0 == #selector(HistoryContentViewController.revertToRevisionMenuItem(_:)) }.count == 2)
+            #expect(twiceActions.last == #selector(HistoryContentViewController.clearChangeHistoryMenuItem(_:)))
+            for subitem in twiceRevert.submenu?.items ?? [] where subitem.action != nil {
+                #expect(subitem.target === fixture.viewController)
+            }
+        }
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func theRevertItemSitsRightAfterTransformOrRename(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let item = try fixture.seed(scenario, name: "placed", changes: 1)
+            let menu = fixture.builder.makeMenu(for: item)
+            let revertIndex = try #require(menu.items.firstIndex { $0.title == L10n.string("Revert") && $0.submenu != nil })
+
+            let transformIndex = menu.items.firstIndex {
+                $0.submenu?.items.first?.action == #selector(HistoryContentViewController.applyTransformMenuItem(_:))
+            }
+            let renameIndex = menu.items.firstIndex {
+                $0.action == #selector(HistoryContentViewController.renameMenuItem(_:))
+            }
+            let anchor = try #require(transformIndex ?? renameIndex, "the menu has a Transform or Rename item")
+            #expect(revertIndex == anchor + 1)
+            if let deleteIndex = menu.items.lastIndex(where: {
+                $0.action == #selector(HistoryContentViewController.deleteMenuItem(_:))
+            }) {
+                #expect(revertIndex < deleteIndex)
+            }
+        }
+
+        @Test
+        @MainActor
+        func versionsHoldingASecretAreMaskedEvenWhenTheItemIsNotSensitive() throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let secret = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+            let item = ClipboardItem.fixture(kind: .text, text: "token \(secret) end")
+            try fixture.harness.seedHistory([item])
+            fixture.harness.coordinator.editContent(try #require(fixture.harness.currentItem(item.id)), text: "plain visible one")
+            fixture.harness.coordinator.editContent(try #require(fixture.harness.currentItem(item.id)), text: "plain visible two")
+
+            var current = try #require(fixture.harness.currentItem(item.id))
+            let summaries = fixture.harness.coordinator.fetchRevisions(for: current)
+            try #require(summaries.count == 2)
+            let secretSummary = try #require(summaries.first { $0.isSensitive })
+            let plainSummary = try #require(summaries.first { !$0.isSensitive })
+
+            // The item itself says nothing in it is sensitive.
+            current.sensitivity = .notSensitive
+            try #require(current.sensitivity == .notSensitive)
+            let revert = try #require(Self.revertItem(in: fixture.builder.makeMenu(for: current)))
+            let versionTitles = (revert.submenu?.items ?? [])
+                .filter { $0.action == #selector(HistoryContentViewController.revertToRevisionMenuItem(_:)) }
+                .map(\.title)
+            #expect(versionTitles.count == 2)
+            #expect(versionTitles.contains(secretSummary.menuTitle(isItemHidden: false)))
+            #expect(secretSummary.menuTitle(isItemHidden: false).hasSuffix(SensitiveContent.wholeMask))
+            #expect(versionTitles.contains(plainSummary.menuTitle(isItemHidden: false)))
+            #expect(versionTitles.allSatisfy { !$0.contains(secret) })
+
+            let paletteCommands = fixture.viewController.makeRevertCommandPaletteCommands(for: current)
+            let maskedCommand = try #require(paletteCommands.first { $0.title == secretSummary.paletteHeading })
+            #expect(maskedCommand.description == SensitiveContent.wholeMask)
+            let plainCommand = try #require(paletteCommands.first { $0.title == plainSummary.paletteHeading })
+            #expect(plainCommand.description == "plain visible one")
+            #expect(paletteCommands.allSatisfy { $0.title != secret && $0.description?.contains(secret) != true })
+        }
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func readOnlyHistoryDisablesTheRevertActions(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let item = try fixture.seed(scenario, name: "locked", changes: 2)
+            for selector in Self.revertSelectors {
+                #expect(fixture.viewController.isMenuActionAvailable(selector, representedObject: item), "\(selector) while editable")
+            }
+
+            fixture.makeReadOnly()
+            try #require(fixture.harness.coordinator.isHistoryReadOnly)
+            let revert = try #require(Self.revertItem(in: fixture.builder.makeMenu(for: item)))
+            for subitem in revert.submenu?.items ?? [] {
+                guard let action = subitem.action else { continue }
+                #expect(
+                    !fixture.viewController.isMenuActionAvailable(action, representedObject: subitem.representedObject),
+                    "\(action) while read-only"
+                )
+            }
+
+            fixture.select(item)
+            let titles = fixture.viewController.availableCommandPaletteCommands().map(\.title)
+            #expect(!titles.contains(L10n.string("Revert...")))
+        }
+
+        // MARK: Command Palette
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func thePaletteOffersRevertOnlyForAnItemWithSavedVersions(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let unchanged = try fixture.seed(scenario, name: "plain", changes: 0)
+            let changed = try fixture.seed(scenario, name: "changed", changes: 1)
+            let revertTitle = L10n.string("Revert...")
+
+            fixture.select(unchanged)
+            #expect(!fixture.viewController.availableCommandPaletteCommands().contains { $0.title == revertTitle })
+            #expect(fixture.viewController.makeRevertCommandPaletteCommands(for: unchanged).isEmpty)
+
+            fixture.select(changed)
+            let commands = fixture.viewController.availableCommandPaletteCommands()
+            let revertIndex = try #require(commands.firstIndex { $0.title == revertTitle })
+            #expect(commands[revertIndex].section == (scenario == .link ? 2 : 1))
+            #expect(commands[revertIndex].systemImageName == "arrow.uturn.backward.circle")
+            let anchorIndex = try #require(
+                commands.firstIndex { $0.title == L10n.string("Transform...") }
+                    ?? commands.firstIndex { $0.title == L10n.string("Rename...") }
+            )
+            #expect(revertIndex == anchorIndex + 1)
+        }
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func theRevertPaletteListsTheSavedVersionsInSections(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let once = try fixture.seed(scenario, name: "once", changes: 1)
+            let twice = try fixture.seed(scenario, name: "twice", changes: 2)
+
+            let onceCommands = fixture.viewController.makeRevertCommandPaletteCommands(for: once)
+            #expect(onceCommands.map(\.title) == [L10n.string("Revert Last Change"), L10n.string("Clear Change History")])
+            #expect(onceCommands.map(\.section) == [0, 2])
+            #expect(onceCommands.last?.isDestructive == true)
+
+            let summaries = fixture.harness.coordinator.fetchRevisions(for: twice)
+            let commands = fixture.viewController.makeRevertCommandPaletteCommands(for: twice)
+            #expect(commands.count == 3 + summaries.count)
+            #expect(commands.prefix(2).map(\.title) == [L10n.string("Revert Last Change"), L10n.string("Revert to Original")])
+            #expect(commands.prefix(2).allSatisfy { $0.section == 0 })
+            let versions = commands.filter { $0.section == 1 }
+            #expect(versions.map(\.title) == summaries.map(\.paletteHeading))
+            #expect(versions.allSatisfy { $0.sectionTitle == L10n.string("Saved versions") })
+            #expect(commands.last?.title == L10n.string("Clear Change History"))
+            #expect(commands.last?.section == 2)
+            #expect(commands.last?.isDestructive == true)
+        }
+
+        @Test
+        @MainActor
+        func theTrashOffersNoRevertCommand() throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            var trashed = try fixture.seed(.text, name: "trashed", changes: 1)
+            trashed.deletedAt = Date()
+            fixture.harness.model.trashedItems = [trashed]
+            fixture.harness.model.selectedHistoryFilterContentTypes = [.trash]
+            try #require(fixture.harness.model.isShowingTrash)
+            fixture.select(trashed)
+
+            let titles = fixture.viewController.availableCommandPaletteCommands().map(\.title)
+            #expect(titles.contains(L10n.string("Put Back")))
+            #expect(!titles.contains(L10n.string("Revert...")))
+        }
+
+        // MARK: Preview toolbar and More Actions menu
+
+        @Test
+        @MainActor
+        func everyKindOfItemGetsTheMoreActionsToolbarItem() {
+            TestSupport.ensureAppKitInitialized()
+            let items = [
+                ClipboardItem.fixture(kind: .text),
+                ClipboardItem.fixture(kind: .richText, html: "<b>x</b>"),
+                ClipboardItem.fixture(kind: .link, text: "https://example.com"),
+                ClipboardItem.fixture(kind: .email, text: "a@example.com"),
+                ClipboardItem.fixture(kind: .color, text: "#336699"),
+                ClipboardItem.fixture(kind: .image, text: nil),
+                ClipboardItem.fixture(kind: .file, text: nil, filePaths: ["/nonexistent/one.dat"]),
+                ClipboardItem.fixture(kind: .file, text: nil, filePaths: ["/nonexistent/one.dat", "/nonexistent/two.dat"])
+            ]
+            #expect(Set(items.map(\.kind)) == Set(ClipboardKind.allCases))
+            for item in items {
+                #expect(
+                    ItemPreviewToolbar.actionIdentifiers(for: item).contains(ItemPreviewToolbar.moreActionsIdentifier),
+                    "\(item.kind) \(item.filePaths.count)"
+                )
+            }
+        }
+
+        @Test
+        @MainActor
+        func aReadOnlyPreviewToolbarKeepsTagsAndDropsMoreActions() {
+            TestSupport.ensureAppKitInitialized()
+            let controller = ItemPreviewDialogController(
+                item: ClipboardItem.fixture(kind: .text),
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                isReadOnly: true,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            let toolbar = controller.makeToolbar()
+            let identifiers = toolbar.delegate?.toolbarDefaultItemIdentifiers?(toolbar) ?? []
+            #expect(identifiers.contains(ItemPreviewToolbar.tagsIdentifier))
+            #expect(!identifiers.contains(ItemPreviewToolbar.moreActionsIdentifier))
+        }
+
+        @Test(arguments: Scenario.allCases)
+        @MainActor
+        func theMoreActionsMenuShowsRevertOnlyForAnItemWithSavedVersions(scenario: Scenario) throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let unchanged = try fixture.seed(scenario, name: "plain", changes: 0)
+            let changed = try fixture.seed(scenario, name: "changed", changes: 1)
+            let actionsMenu = ItemPreviewActionsMenu(
+                makeItemMenu: { [builder = fixture.builder] in builder.makeMenu(for: $0) },
+                dismissPreview: {}
+            )
+
+            #expect(Self.revertItem(in: actionsMenu.makeMenu(for: unchanged)) == nil)
+            let revert = try #require(Self.revertItem(in: actionsMenu.makeMenu(for: changed)))
+            let titles = (revert.submenu?.items ?? []).map(\.title)
+            #expect(titles.contains(L10n.string("Revert Last Change")))
+            #expect(titles.contains(L10n.string("Clear Change History")))
+        }
+
+        @Test
+        @MainActor
+        func theMoreActionsMenuOfALinkLeavesOutOpenInBrowser() throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let link = try fixture.seed(.link, name: "browse", changes: 0)
+            let fullMenu = fixture.builder.makeMenu(for: link)
+            let openInBrowser = try #require(
+                fullMenu.items.first { $0.action == #selector(HistoryContentViewController.openInBrowserMenuItem(_:)) }
+            )
+
+            let actionsMenu = ItemPreviewActionsMenu(
+                makeItemMenu: { [builder = fixture.builder] in builder.makeMenu(for: $0) },
+                dismissPreview: {}
+            )
+            let titles = Self.allItems(in: actionsMenu.makeMenu(for: link)).map(\.title)
+            #expect(!titles.contains(openInBrowser.title))
+        }
+
+        @Test
+        @MainActor
+        func revertingFromTheMoreActionsMenuUpdatesAnOpenPreviewInPlace() throws {
+            let fixture = try RevertFixture()
+            defer { fixture.cleanup() }
+            let harness = fixture.harness
+            let rtf = Data("{\\rtf1\\ansi Formatted body}".utf8)
+            let html = "<p>Formatted <b>body</b></p>"
+            let item = ClipboardItem.fixture(kind: .richText, text: "Formatted body", rtfData: rtf, html: html)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "https://example.com")
+            let edited = try #require(harness.currentItem(item.id))
+            try #require(edited.kind == .link)
+
+            let dialogController = ItemPreviewDialogController(
+                item: edited,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { [store = harness.historyStore] item, scope in
+                    try store.loadingContent(of: item, scope: scope)
+                }
+            )
+            defer { TestSupport.drainDelayedPerforms([dialogController]) }
+            var dismissCount = 0
+            let actionsMenu = ItemPreviewActionsMenu(
+                makeItemMenu: { [builder = fixture.builder] in builder.makeMenu(for: $0) },
+                dismissPreview: { dismissCount += 1 }
+            )
+            let menu = actionsMenu.makeMenu(for: edited)
+            let revertLast = try #require(
+                Self.allItems(in: menu).first { $0.title == L10n.string("Revert Last Change") }
+            )
+            NSApp.sendAction(try #require(revertLast.action), to: revertLast.target, from: revertLast)
+            dialogController.update(item: try #require(harness.currentItem(item.id)), revealsSensitiveContent: false)
+
+            #expect(dismissCount == 0)
+            #expect(dialogController.item.kind == .richText)
+            #expect(dialogController.item.hasFormatting)
+            #expect(try harness.historyStore.loadingContent(of: dialogController.item).html != nil)
+        }
+
+        // MARK: Preview Sheet undo and redo
+
+        @Test
+        @MainActor
+        func commandZInAnOpenPreviewSheetUndoesAndRedoesOnlyWhileNotEditing() async throws {
+            TestSupport.ensureAppKitInitialized()
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.preferences.hideOnFocusLoss = false
+            let item = ClipboardItem.fixture(kind: .text, text: "Undo me")
+            try harness.seedHistory([item])
+            harness.coordinator.rename(try #require(harness.currentItem(item.id)), title: "Renamed")
+            try #require(harness.currentItem(item.id)?.title == "Renamed")
+
+            let historyWindow = HistoryWindow(model: harness.model, coordinator: harness.coordinator)
+            historyWindow.window.alphaValue = 0
+            historyWindow.show()
+            defer { TestSupport.tearDownHistoryWindow(historyWindow) }
+
+            historyWindow.window.sendEvent(try TestSupport.keyDownEvent(keyCode: 49))
+            let sheet = try #require(historyWindow.window.attachedSheet)
+            let controller = try #require(sheet.contentViewController as? ItemPreviewDialogController)
+            defer {
+                TestSupport.drainDelayedPerforms([sheet, controller])
+                if historyWindow.window.attachedSheet === sheet {
+                    historyWindow.window.endSheet(sheet)
+                }
+                TestSupport.drainDelayedPerforms([sheet, controller])
+            }
+            try #require(!controller.isEditing)
+
+            let undo = try TestSupport.keyDownEvent(keyCode: 6, modifiers: [.command], windowNumber: sheet.windowNumber)
+            let redo = try TestSupport.keyDownEvent(keyCode: 6, modifiers: [.command, .shift], windowNumber: sheet.windowNumber)
+
+            sheet.sendEvent(undo)
+            #expect(harness.currentItem(item.id)?.title == nil)
+            sheet.sendEvent(redo)
+            #expect(harness.currentItem(item.id)?.title == "Renamed")
+
+            controller.beginEditing()
+            try #require(controller.isEditing)
+            sheet.sendEvent(undo)
+            #expect(harness.currentItem(item.id)?.title == "Renamed")
+
+            harness.coordinator.undoHistoryChange()
+            try #require(harness.currentItem(item.id)?.title == nil)
+            sheet.sendEvent(redo)
+            #expect(harness.currentItem(item.id)?.title == nil)
+        }
     }
 }
 

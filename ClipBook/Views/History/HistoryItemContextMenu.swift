@@ -11,6 +11,11 @@ struct HistoryTransformMenuSelection {
   let transform: ClipboardTextTransform
 }
 
+struct HistoryRevertMenuSelection {
+  let item: ClipboardItem
+  let sequence: Int
+}
+
 @MainActor
 final class HistoryItemContextMenu {
   private weak var target: HistoryContentViewController?
@@ -27,6 +32,9 @@ final class HistoryItemContextMenu {
     let menu = makeMenuForKind(of: item)
     addPasteAndDeleteItems(to: menu, for: item)
     addSensitiveContentItems(to: menu, for: item)
+    if item.hasRevisions {
+      addRevertMenuItem(to: menu, for: item)
+    }
     addShowInHistoryItem(to: menu, for: item)
     menu.showsItemImagesRegardlessOfSystemSetting()
     return menu
@@ -843,6 +851,91 @@ final class HistoryItemContextMenu {
       menu.insertItem(menuItem, at: index)
       index += 1
     }
+  }
+
+  // The saved versions are read when the menu is made, newest first. The titles of
+  // the versions hold text of the item, so they are set on the items as they are
+  // and never looked up as localization keys.
+  private func addRevertMenuItem(to menu: NSMenu, for item: ClipboardItem) {
+    guard let target else {
+      return
+    }
+
+    let revisions = target.revisionsForMenu(of: item)
+    guard !revisions.isEmpty else {
+      return
+    }
+
+    let title = L10n.string("Revert")
+    let revertItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+    revertItem.image = NSImage(systemSymbolName: "arrow.uturn.backward.circle", accessibilityDescription: title)
+
+    let submenu = NSMenu()
+    func addSubitem(_ subitem: NSMenuItem, representedObject: Any) {
+      subitem.target = target
+      subitem.representedObject = representedObject
+      submenu.addItem(subitem)
+    }
+
+    addSubitem(
+      NSMenuItem(
+        title: L10n.string("Revert Last Change"),
+        action: #selector(HistoryContentViewController.revertLastChangeMenuItem(_:)),
+        keyEquivalent: ""
+      ),
+      representedObject: item
+    )
+    if revisions.count >= 2 {
+      addSubitem(
+        NSMenuItem(
+          title: L10n.string("Revert to Original"),
+          action: #selector(HistoryContentViewController.revertToOriginalMenuItem(_:)),
+          keyEquivalent: ""
+        ),
+        representedObject: item
+      )
+      submenu.addItem(.separator())
+      let isItemHidden = target.hidesSensitiveContent(of: item)
+      for summary in revisions {
+        addSubitem(
+          NSMenuItem(
+            title: summary.menuTitle(isItemHidden: isItemHidden),
+            action: #selector(HistoryContentViewController.revertToRevisionMenuItem(_:)),
+            keyEquivalent: ""
+          ),
+          representedObject: HistoryRevertMenuSelection(item: item, sequence: summary.sequence)
+        )
+      }
+    }
+    submenu.addItem(.separator())
+    let clearItem = makeMenuItem(
+      title: L10n.string("Clear Change History"),
+      action: #selector(HistoryContentViewController.clearChangeHistoryMenuItem(_:)),
+      systemImageName: "trash",
+      isDestructive: true
+    )
+    addSubitem(clearItem, representedObject: item)
+    revertItem.submenu = submenu
+
+    let transformIndex = menu.items.firstIndex {
+      $0.submenu?.items.first?.action == #selector(HistoryContentViewController.applyTransformMenuItem(_:))
+    }
+    let renameIndex = menu.items.firstIndex {
+      $0.action == #selector(HistoryContentViewController.renameMenuItem(_:))
+    }
+    let index: Int
+    if let transformIndex {
+      index = transformIndex + 1
+    } else if let renameIndex {
+      index = renameIndex + 1
+    } else if let deleteIndex = menu.items.lastIndex(where: {
+      $0.action == #selector(HistoryContentViewController.deleteMenuItem(_:))
+    }) {
+      index = deleteIndex > 0 && menu.items[deleteIndex - 1].isSeparatorItem ? deleteIndex - 1 : deleteIndex
+    } else {
+      index = menu.numberOfItems
+    }
+    menu.insertItem(revertItem, at: index)
   }
 
   // Every paste item gets a paste-and-delete twin right after it.
