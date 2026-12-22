@@ -301,6 +301,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
     /// memory whole. `loadBundle` returns an item with its revisions, or nil for
     /// an item that is no longer there. With `skipsSensitiveItems`, an item that
     /// holds sensitive content is left out. The result counts what was written.
+    ///
+    /// When the history file would grow past what an import accepts with the
+    /// modification history included, the export is made again without it, so
+    /// it fails only when the items alone are too large.
     @discardableResult
     func export(
         itemIDs: [UUID],
@@ -312,6 +316,40 @@ nonisolated final class ClipBookArchiveService: Sendable {
         containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile,
         loadBundle: (UUID) throws -> ExportableItemBundle?,
         progress: ((ClipBookArchiveProgress) -> Void)? = nil
+    ) throws -> ClipBookArchiveExportResult {
+        func attempt(includingRevisions: Bool) throws -> ClipBookArchiveExportResult {
+            try exportOnce(
+                itemIDs: itemIDs,
+                tags: tags,
+                to: archiveURL,
+                passphrase: passphrase,
+                includesRevisionHistory: includingRevisions,
+                skipsSensitiveItems: skipsSensitiveItems,
+                containerFormat: containerFormat,
+                loadBundle: loadBundle,
+                progress: progress
+            )
+        }
+        guard includesRevisionHistory else {
+            return try attempt(includingRevisions: false)
+        }
+        do {
+            return try attempt(includingRevisions: true)
+        } catch ClipBookArchiveError.archiveLimitExceeded {
+            return try attempt(includingRevisions: false)
+        }
+    }
+
+    private func exportOnce(
+        itemIDs: [UUID],
+        tags: [Tag],
+        to archiveURL: URL,
+        passphrase: String?,
+        includesRevisionHistory: Bool,
+        skipsSensitiveItems: Bool,
+        containerFormat: ClipBookArchiveContainerFormat,
+        loadBundle: (UUID) throws -> ExportableItemBundle?,
+        progress: ((ClipBookArchiveProgress) -> Void)?
     ) throws -> ClipBookArchiveExportResult {
         let encoder = Self.makeEncoder()
         let pendingEncryption = try deriveExportEncryptionKeys(for: passphrase)
@@ -2555,6 +2593,8 @@ nonisolated final class ClipBookArchiveService: Sendable {
     /// out until it fits, numbered again from 0. The original stays unless not
     /// even it fits, and then the item is written without its history. Throws
     /// `archiveLimitExceeded` when the item does not fit without revisions.
+    /// The revisions left out here stay counted in the export's revision
+    /// budget, so later items are held to it a little more tightly than needed.
     static func fitEncodedItem(
         _ item: ClipBookArchiveItem,
         encoded: Data,

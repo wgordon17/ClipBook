@@ -4149,8 +4149,6 @@ extension SharedProcessStateTests {
 
             #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
-            harness.coordinator.undoHistoryChange()
-            #expect(try harness.historyStore.fetchRevisions(for: item.id).filter { $0.sequence > 0 }.count <= 5)
         }
 
         @Test
@@ -4190,6 +4188,33 @@ extension SharedProcessStateTests {
 
             #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitCountsEveryRedoOnTheWayAndOnlyDropsTheStepsOfTheItemThatWouldPassIt() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(10).rawValue
+            let crowded = Self.textItem("c0", at: 100)
+            let quiet = Self.textItem("q0", at: 200)
+            try harness.seedHistory([crowded, quiet])
+            for step in 1...7 {
+                harness.coordinator.editContent(try #require(harness.currentItem(crowded.id)), text: "c\(step)")
+                if step == 4 {
+                    harness.coordinator.editContent(try #require(harness.currentItem(quiet.id)), text: "q1")
+                }
+            }
+            // Undo twice: the store keeps four revisions after the crowded item's original.
+            harness.coordinator.undoHistoryChange()
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.historyStore.fetchRevisions(for: crowded.id).filter { $0.sequence > 0 }.count == 4)
+
+            // Each redo alone stays within 5; only the two together would pass it.
+            harness.coordinator.setRevisionHistoryLimit(5)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
+            #expect(Self.undoStepItemIDs(harness) == [quiet.id])
         }
 
         // MARK: Partial clear, revival and fork preferences

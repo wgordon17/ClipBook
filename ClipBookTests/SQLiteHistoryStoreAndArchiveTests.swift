@@ -7927,11 +7927,168 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let bare = try export(budget: 2_000, named: "Bare")
                 let json = try String(contentsOf: bare.appendingPathComponent("history.json"), encoding: .utf8)
                 #expect(json.contains("current body"))
-                #expect(!json.contains("revisions") && !json.contains("modifiedAt"))
+                #expect(!json.contains("revisions") && !json.contains("modifiedAt") && !json.contains("lastAction"))
 
                 #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
                     _ = try export(budget: 50, named: "Tiny")
                 }
+                #expect(!Self.fileManager.fileExists(atPath: workspace.appendingPathComponent("Tiny.clipbookarchive").path))
+            }
+        }
+
+        @Test
+        func anExportWhoseHistoryLeavesNoRoomForALaterItemIsMadeAgainWithoutHistory() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let first = ClipboardItem.fixture(text: "first body")
+                let second = ClipboardItem.fixture(text: "second body")
+                try source.upsert(first)
+                try source.upsert(second)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "first original"), Self.revisionSnapshot(1, text: "first edit")],
+                    for: first.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                func export(budget: UInt64, history: Bool, named name: String) throws -> String {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+                    try ClipBookArchiveService(
+                        supportDirectory: sourceSupport,
+                        kdfIterations: Self.testIterations,
+                        allowTestIterations: true,
+                        historyItemsByteBudget: budget
+                    ).export(
+                        itemIDs: [first.id, second.id],
+                        tags: [],
+                        to: url,
+                        includesRevisionHistory: history,
+                        containerFormat: .directoryBundle,
+                        loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                    )
+                    return try String(contentsOf: url.appendingPathComponent("history.json"), encoding: .utf8)
+                }
+
+                // The two items without history, between the brackets of the array.
+                let itemsBytes = UInt64(try export(budget: .max, history: false, named: "Plain").utf8.count - 2)
+                // The first item's original would take the room the second item needs.
+                let json = try export(budget: itemsBytes + 10, history: true, named: "Retried")
+                #expect(json.contains("first body") && json.contains("second body"))
+                #expect(!json.contains("revisions") && !json.contains("first original"))
+            }
+        }
+
+        static func archiveItem(revisionTexts: [String]) -> ClipBookArchiveItem {
+            let date = Date(timeIntervalSince1970: 1_700_000_000)
+            return ClipBookArchiveItem(
+                id: UUID(), kind: ClipboardKind.text.rawValue, title: nil, text: "current body",
+                qrCodeText: nil, rtfBase64: nil, html: nil, assetPath: nil, filePaths: [],
+                sourceAppName: nil, sourceBundleIdentifier: nil, copiedAt: date, firstCopiedAt: date,
+                byteSize: 12, isFavorite: false, tagIDs: [], tagNames: [], copyCount: 1,
+                linkPreviewDetails: nil, copySequenceID: nil, copySequenceOrder: nil,
+                favoriteOrder: nil, tagOrders: nil, sensitivity: nil,
+                modifiedAt: date, lastAction: ClipboardModificationAction.edit.rawValue, lastTransformRawValue: nil,
+                revisions: revisionTexts.enumerated().map { index, text in
+                    ClipBookArchiveRevision(
+                        sequence: index, action: index == 0 ? nil : ClipboardModificationAction.edit.rawValue,
+                        transformRawValue: nil, createdAt: date, kind: ClipboardKind.text.rawValue,
+                        title: nil, text: text, rtfBase64: nil, html: nil, sensitivity: nil
+                    )
+                }
+            )
+        }
+
+        @Test
+        func fittingAnItemKeepsTheOriginalAndTheNewestRevisionsThatFitTheBytesLeft() throws {
+            let encoder = ClipBookArchiveService.makeEncoder()
+            let texts = (0..<6).map { String(repeating: "\($0)", count: 200) }
+            let item = Self.archiveItem(revisionTexts: texts)
+            let encoded = try encoder.encode(item)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+
+            // An item that fits is written as it is.
+            #expect(try ClipBookArchiveService.fitEncodedItem(
+                item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(encoded.count)
+            ) == encoded)
+
+            var bare = item
+            bare.revisions = nil
+            let bareBytes = try encoder.encode(bare).count
+            let revisions = try #require(item.revisions)
+            // The original carries no action, so it encodes shorter than the revisions after it.
+            let originalBytes = try encoder.encode(revisions[0]).count
+            let laterBytes = try encoder.encode(revisions[5]).count
+            func fitted(_ remaining: Int) throws -> (data: Data, item: ClipBookArchiveItem) {
+                let data = try ClipBookArchiveService.fitEncodedItem(
+                    item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(remaining)
+                )
+                #expect(data.count <= remaining)
+                return (data, try decoder.decode(ClipBookArchiveItem.self, from: data))
+            }
+
+            // Room for the original and two more: the two newest are kept, numbered again.
+            let three = try fitted(bareBytes + 16 + originalBytes + (laterBytes + 1) * 2)
+            #expect(three.item.revisions?.map(\.text) == [texts[0], texts[4], texts[5]])
+            #expect(three.item.revisions?.map(\.sequence) == [0, 1, 2])
+            #expect(three.item.revisions?.first?.action == nil)
+            #expect(three.item.modifiedAt != nil)
+
+            // Room for the original alone.
+            let original = try fitted(bareBytes + 16 + originalBytes)
+            #expect(original.item.revisions?.map(\.text) == [texts[0]])
+            #expect(original.item.lastAction == ClipboardModificationAction.edit.rawValue)
+
+            // No room for the array: the item goes without its history.
+            let none = try fitted(bareBytes + 15)
+            #expect(none.item.revisions == nil)
+            #expect(none.item.modifiedAt == nil && none.item.lastAction == nil)
+
+            #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
+                _ = try ClipBookArchiveService.fitEncodedItem(
+                    item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(bareBytes - 1)
+                )
+            }
+        }
+
+        @Test
+        func anArchiveExportedWithAnUnreadableRevisionImportsTheRest() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "zero"), Self.revisionSnapshot(1, text: "one"), Self.revisionSnapshot(2, text: "two")],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                try Revisions.exec(
+                    at: TestSupport.historyDatabaseURL(in: sourceSupport),
+                    "UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))' WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;"
+                )
+                let archiveURL = workspace.appendingPathComponent("Skip.clipbookarchive")
+                _ = try Self.makeService(sourceSupport).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: archiveURL, into: dest)
+                #expect(result.itemIDs == [item.id])
+                let revisions = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(revisions.map(\.text) == ["zero", "two"])
+                #expect(revisions.map(\.summary.sequence) == [0, 1])
             }
         }
 
