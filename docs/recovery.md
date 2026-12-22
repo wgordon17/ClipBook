@@ -1,6 +1,6 @@
 # Offline History & Encrypted Archive Recovery
 
-ClipBook encrypts sensitive rows in `History.sqlite` (`PRAGMA user_version = 6`; `5` is still accepted and has no revision tables), managed `.enc` files under `Images/` and `LinkPreviews/`, and passphrase-protected `formatVersion = 2` `.clipbookarchive` exports using `HKDF-SHA256`, `PBKDF2-HMAC-SHA256`, and `AES-256-GCM` with authenticated associated data (AAD).
+ClipBook encrypts sensitive rows in `History.sqlite` (`PRAGMA user_version = 6`; `5` is still accepted and has no revision tables), managed `.enc` files under `Images/` and `LinkPreviews/`, and passphrase-protected `formatVersion = 3` `.clipbookarchive` exports (`2`, written by earlier versions, is still read) using `HKDF-SHA256`, `PBKDF2-HMAC-SHA256`, and `AES-256-GCM` with authenticated associated data (AAD).
 
 Because macOS ships LibreSSL (`openssl enc` does not support `AES-256-GCM` with AAD and lacks `openssl kdf`), offline recovery uses Python with [`cryptography`](https://pypi.org/project/cryptography/) via `uv run --with cryptography`. Revision bodies and archive entries can also be LZFSE-compressed; those recipes add [`pyliblzfse`](https://pypi.org/project/pyliblzfse/) (`uv run --with pyliblzfse --with cryptography`).
 
@@ -75,7 +75,9 @@ textHash TEXT, htmlHash TEXT, rtfHash TEXT,
 UNIQUE(clipId, sequence)
 ```
 
-Indexes: `idx_clip_revisions_clipId_seq (clipId, sequence DESC)`, and partial indexes on `expiresAt`, `isSensitive = 1`, `textHash`, `htmlHash`, `rtfHash`. `image` and `file` revisions keep no body, so their hashes are `NULL`.
+Indexes: the automatic index of `UNIQUE(clipId, sequence)`, which serves reads of a clip's revisions in either order, and partial indexes on `expiresAt`, `isSensitive = 1`, `textHash`, `htmlHash`, `rtfHash`. `image` and `file` revisions keep no body, so their hashes are `NULL`.
+
+**Downgrading is not supported.** A build that predates revisions opens a version 6 store without complaint, but it does not seal the revisions of an item marked sensitive, does not keep `confidentialContentKey` up to date, and leaves the blobs of a deleted clip behind. When ClipBook opens such a store again it deletes the orphaned blobs, seals the revisions held in the clear of every item marked sensitive, and sets a missing `confidentialContentKey` where the item's body can be read. Revisions written while the older build ran may have been readable in the meantime, so keep to one build.
 
 **`clip_revision_blobs`** (bodies, shared by every revision that names the same hash):
 
@@ -95,14 +97,14 @@ bytes BLOB NOT NULL
 - **Sealed `title`, `preview`, `integrity`** (when `clip_revisions.isEncrypted = 1`): `0x01 || combined` under `dbColumnAEADKey`, with the usual column AAD where `table` = `clip_revisions` and `column` = `title`, `preview`, or `integrity`, bound to `clipId`. A sensitive revision always has `isSensitive = 1`, `isEncrypted = 1`, and `integrity` set; any other revision has all three clear and `title`/`preview` in plaintext.
 - **Row-integrity plaintext** (the opened `integrity` column): `0x01` followed by five fields in order, each framed as `uint32_be(len) || utf8`: `kind`, `sensitivity` (empty if `NULL`), `textHash`, `htmlHash`, `rtfHash` (each empty if `NULL`).
 
-### Passphrase-Encrypted `.clipbookarchive` (`formatVersion = 2`)
+### Passphrase-Encrypted `.clipbookarchive` (`formatVersion = 3`; `2` is still read)
 - **Passphrase KDF:** Unicode NFC passphrase → `PBKDF2-HMAC-SHA256(salt=base64_decode(manifest.encryption.saltBase64), iterations=manifest.encryption.iterations, length=32)` → `archiveMasterKey`
 - **HKDF-SHA256 salt:** `manifest.encryption.archiveID.lower()` (UTF-8)
 - **AEAD key:** info = `clipbook.archive.aes256gcm.v2` (32 bytes)
 - **Encrypted entries** (`tags.json.enc`, `history.json.enc`, `assets/**/*.enc`) come in two layouts, told apart by the 8-byte magic:
-  - **`b"CBARC02\x00" || combined`** (written by earlier versions): the plaintext is the file as it is. **Entry AAD:** `0x02 || archive_uuid_16bytes || sha256(raw manifest.json bytes) || uint16_be(len(relativePath)) || relativePath_utf8`, where `relativePath` is the on-disk encrypted path including `.enc` (e.g. `"tags.json.enc"`, `"history.json.enc"`, `"assets/images/<id>.enc"`, `"assets/link-previews/<id>-preview.enc"`).
-  - **`b"CBARC03\x00" || combined`** (written now): the same AAD with the first byte `0x03`. The plaintext is a 9-byte frame followed by the body: `uint8(compression) || uint64_be(rawByteLength) || body`, where `compression` is `0` (body is the file) or `1` (body is a raw LZFSE stream that expands to `rawByteLength` bytes). An entry is at most 256 MB uncompressed.
-- **Container:** an archive written now is a single file holding an Apple Archive (LZFSE-compressed, starting with the bytes `pbze`) whose first entry is `manifest.json`, then `tags.json`/`tags.json.enc`, `history.json`/`history.json.enc`, and `assets/`. Both `formatVersion = 1` and `2` use it. Archives written by earlier versions are plain directories with the same contents and are still read.
+  - **`b"CBARC02\x00" || combined`** (in `formatVersion = 2` archives, written by earlier versions): the plaintext is the file as it is. **Entry AAD:** `0x02 || archive_uuid_16bytes || sha256(raw manifest.json bytes) || uint16_be(len(relativePath)) || relativePath_utf8`, where `relativePath` is the on-disk encrypted path including `.enc` (e.g. `"tags.json.enc"`, `"history.json.enc"`, `"assets/images/<id>.enc"`, `"assets/link-previews/<id>-preview.enc"`).
+  - **`b"CBARC03\x00" || combined`** (in `formatVersion = 3` archives, written now; an earlier version cannot open it and reports the archive version as unsupported): the same AAD with the first byte `0x03`. The plaintext is a 9-byte frame followed by the body: `uint8(compression) || uint64_be(rawByteLength) || body`, where `compression` is `0` (body is the file) or `1` (body is a raw LZFSE stream that expands to `rawByteLength` bytes). An entry is at most 256 MB uncompressed.
+- **Container:** an archive written now is a single file holding an Apple Archive (LZFSE-compressed, starting with the bytes `pbze`) whose first entry is `manifest.json`, then `tags.json`/`tags.json.enc`, `history.json`/`history.json.enc`, and `assets/`. `formatVersion` `1`, `2` and `3` all use it. Archives written by earlier versions are plain directories with the same contents and are still read.
 - **Modification history:** when an archive was exported with history included, each item in `history.json` carries `modifiedAt`, `lastAction`, `lastTransformRawValue`, and `revisions` (each with `sequence`, `action`, `transformRawValue`, `createdAt`, `kind`, `title`, `text`, `rtfBase64`, `html`, `sensitivity`, and `isSensitive` only when true). These fields are absent otherwise. Revision bodies are inline, so they need no separate decryption beyond the entry itself.
 
 ---
@@ -300,5 +302,5 @@ PY
 
 - **Extract only archives you made.** `aa extract` writes whatever paths an archive names. Run it only on a `.clipbookarchive` you exported yourself, and only into a new, empty directory (`mkdir -m 700`), never into a folder that holds other files. Treat an archive from anyone else as untrusted. ClipBook itself validates entry paths, sizes, and counts before it imports one.
 - **Row integrity is partial.** A sensitive revision's `integrity` seal binds its `kind`, `sensitivity`, and `textHash`/`htmlHash`/`rtfHash` to its clip. It does **not** bind `expiresAt`, `createdAt`, or the revision's `sequence` (its position), so someone who can write `History.sqlite` can change a revision's expiry or reorder revisions without the seal failing.
-- **Compressed length leaks.** Sealed data is compressed before it is sealed, and AES-GCM does not hide length. A sealed revision blob's size (`bytes`) and a v2 `CBARC03` entry's file size therefore reveal roughly how well the content compressed, which can hint at how repetitive it is. A merged item's sealed blobs are stored uncompressed to avoid this.
+- **Compressed length leaks.** Sealed data is compressed before it is sealed, and AES-GCM does not hide length. A sealed revision blob's size (`bytes`) and a `CBARC03` entry's file size therefore reveal roughly how well the content compressed, which can hint at how repetitive it is. A merged item's sealed blobs are stored uncompressed to avoid this.
 - **Revisions outlive retention.** Revisions follow their clip's lifetime. The per-kind **Keep history** periods do not trim them, so an item's Original can be older than the retention window.

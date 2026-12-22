@@ -147,7 +147,7 @@ final class AppCoordinator: ObservableObject {
   private nonisolated let orphanSweepGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
   private nonisolated let startupMaintenanceGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
   private var retentionTimer: Timer?
-  private var expiryTimer: Timer?
+  private(set) var expiryTimer: Timer?
   private var isRetentionPromptPresented = false
   private var isHistoryArchiveOperationRunning = false
   private var deferredRecognitionsDuringArchive: [(id: ClipboardItem.ID, content: RecognizedImageContent)] = []
@@ -169,7 +169,7 @@ final class AppCoordinator: ObservableObject {
   /// Undoes moving items to the Trash and putting them back. It belongs to
   /// the history rather than to a window, so a deletion can be undone the next
   /// time the history is opened.
-  private let historyUndoManager: UndoManager = {
+  let historyUndoManager: UndoManager = {
     let undoManager = UndoManager()
     undoManager.levelsOfUndo = 50
     undoManager.groupsByEvent = false
@@ -1928,14 +1928,14 @@ final class AppCoordinator: ObservableObject {
     } else {
       if !historyUndoManager.isRedoing {
         for case let redoToken? in redoGroupSlots {
-          sessionUndoEntriesByToken[redoToken] = nil
+          discardSessionUndoEntry(forToken: redoToken)
         }
         redoGroupSlots.removeAll()
       }
       undoGroupSlots.append(token)
       while undoGroupSlots.count > historyUndoManager.levelsOfUndo {
         if let droppedToken = undoGroupSlots.removeFirst() {
-          sessionUndoEntriesByToken[droppedToken] = nil
+          discardSessionUndoEntry(forToken: droppedToken)
         }
       }
     }
@@ -1984,10 +1984,22 @@ final class AppCoordinator: ObservableObject {
     }
 
     for token in purgedTokens {
-      sessionUndoEntriesByToken[token] = nil
+      discardSessionUndoEntry(forToken: token)
     }
     undoGroupSlots = undoGroupSlots.map { slot in slot.flatMap { purgedTokens.contains($0) ? nil : $0 } }
     redoGroupSlots = redoGroupSlots.map { slot in slot.flatMap { purgedTokens.contains($0) ? nil : $0 } }
+  }
+
+  /// Drops the entry of a step. An entry that holds sensitive content has the
+  /// buffers of its bodies overwritten first.
+  private func discardSessionUndoEntry(forToken token: UUID) {
+    guard var entry = sessionUndoEntriesByToken.removeValue(forKey: token) else {
+      return
+    }
+
+    if entry.holdsSensitiveState {
+      entry.zeroPayloads()
+    }
   }
 
   /// Forgets every undo and redo step, the ones that move items to the Trash
@@ -1996,7 +2008,9 @@ final class AppCoordinator: ObservableObject {
     historyUndoManager.removeAllActions()
     undoGroupSlots.removeAll()
     redoGroupSlots.removeAll()
-    sessionUndoEntriesByToken.removeAll()
+    for token in Array(sessionUndoEntriesByToken.keys) {
+      discardSessionUndoEntry(forToken: token)
+    }
   }
 
   /// The items whose steps hold more revisions than `limit` keeps.
@@ -2405,7 +2419,7 @@ final class AppCoordinator: ObservableObject {
     do {
       let updatedItems = historyStore.isOpen ? try historyStore.pruneRevisions(to: localLimit) : []
       model.replace(updatedItems)
-      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(itemIDsExceedingUndoLimit(localLimit)))
+      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)))
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
@@ -2623,7 +2637,12 @@ final class AppCoordinator: ObservableObject {
       model.replace(updatedItems)
       purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(itemIDsExceedingUndoLimit(newLimit)))
     } catch {
+      // The revisions the user chose to delete are still there, so the limit
+      // stays what it was and the choice can be made again.
+      model.forkPreferences.revisionHistoryLimit = previousLimit
+      model.objectWillChange.send()
       model.lastError = PersistenceErrorLocalization.message(for: error)
+      return
     }
     rescheduleExpiryTimer()
     saveForkPreferences()
@@ -2732,11 +2751,17 @@ final class AppCoordinator: ObservableObject {
     expiryTimer?.invalidate()
     expiryTimer = nil
     guard !isHistoryArchiveOperationRunning,
+          historyStore.isOpen,
           historyStore.lockState == .unlocked else {
       return
     }
 
-    let storeExpiry = try? historyStore.nextExpiryDate()
+    var storeExpiry: Date?
+    do {
+      storeExpiry = try historyStore.nextExpiryDate()
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
     let undoExpiry = sessionUndoEntriesByToken.values.compactMap(\.earliestExpiresAt).min()
     guard let nextExpiry = [storeExpiry, undoExpiry].compactMap({ $0 }).min() else {
       return
@@ -3435,7 +3460,7 @@ final class AppCoordinator: ObservableObject {
     } catch {
       // The step cannot be done, so nothing that came before it can be trusted.
       purgeSessionUndoEntries(for: [entry.itemID])
-      sessionUndoEntriesByToken[token] = nil
+      discardSessionUndoEntry(forToken: token)
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
   }
@@ -3489,10 +3514,18 @@ final class AppCoordinator: ObservableObject {
       }
 
       finishTrackedChange(from: result.previousItem, to: result.item)
+      guard let preRevertSnapshot = result.preRevertSnapshot else {
+        // The state the item had is too large to keep, so there is nothing to
+        // undo the revert with, and older steps would undo over it unknowingly.
+        purgeSessionUndoEntries(for: [item.id])
+        deleteExpiredItemsIfNeeded(after: result.item, entry: nil)
+        return
+      }
+
       let entry = SessionRevisionUndoEntry.revert(
         previousItem: result.previousItem,
         item: result.item,
-        preRevertSnapshot: result.preRevertSnapshot,
+        preRevertSnapshot: preRevertSnapshot,
         poppedRevisions: result.poppedRevisions
       )
       registerSessionRevisionUndo(entry)
@@ -4100,6 +4133,7 @@ final class AppCoordinator: ObservableObject {
       }
     }
     let wasAlreadyEncrypted = SensitiveContent.shouldEncryptAtRest(updated)
+    let previousExpiresAt = updated.expiresAt
     var candidate = updated
     candidate.linkPreviewDetails = LinkPreviewDetails(
       url: normalizedURL,
@@ -4153,6 +4187,11 @@ final class AppCoordinator: ObservableObject {
       let saved = try historyStore.saveAndReconcileItem(updated, convertingExternalAssets: false)
       if !wasAlreadyEncrypted && encryptAssets {
         invalidateRenderedTextCaches()
+      }
+      // A preview that reads as a secret gives the item an expiry, which
+      // undoing an earlier step would take away again.
+      if saved.expiresAt != previousExpiresAt {
+        purgeSessionUndoEntries(for: [itemID])
       }
       if saved.expiresAt != nil {
         deleteExpiredItems()
@@ -5096,13 +5135,19 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       return
     }
 
+    let activeItem = model.items.first(where: { $0.id == item.id })
+    let previous = activeItem ?? model.trashedItems.first(where: { $0.id == item.id })
     // A copy that brought an item back from the Trash starts it over, so the
-    // steps it had before it was deleted no longer apply.
-    if !item.isModified && !item.hasRevisions {
+    // steps it had before it was deleted no longer apply. Neither do the steps
+    // of an item the copy made more protected than they remember it: undoing
+    // one would put the weaker protection back.
+    if let activeItem {
+      if activeItem.sensitivity != item.sensitivity || activeItem.expiresAt != item.expiresAt {
+        purgeSessionUndoEntries(for: [item.id])
+      }
+    } else {
       purgeSessionUndoEntries(for: [item.id])
     }
-    let previous = model.items.first(where: { $0.id == item.id })
-      ?? model.trashedItems.first(where: { $0.id == item.id })
     if let previous {
       reconcileSideEffectsAfterItemMutation(previous: previous, updated: item)
       if previous.linkPreviewDetails != nil && item.linkPreviewDetails == nil {
@@ -5355,6 +5400,12 @@ extension AppCoordinator: PasteboardMonitorDelegate {
       }
 
       if let updated = outcome.updated {
+        // Text read from a picture can make the item sensitive or give it an
+        // expiry, which undoing an earlier step would take away again.
+        if let previous = outcome.previous,
+           previous.sensitivity != updated.sensitivity || previous.expiresAt != updated.expiresAt {
+          purgeSessionUndoEntries(for: [itemID])
+        }
         if !outcome.isTrashed || model.isShowingTrash {
           model.replace(updated)
         }

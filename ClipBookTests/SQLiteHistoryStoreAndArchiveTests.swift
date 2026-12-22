@@ -4355,7 +4355,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 )
 
                 let inspection = try sourceArchiveService.inspect(at: archiveURL)
-                #expect(inspection == ClipBookArchiveInspection(formatVersion: 2, isEncrypted: true))
+                #expect(inspection == ClipBookArchiveInspection(formatVersion: 3, isEncrypted: true))
 
                 // Enumerate every file in Backup.clipbookarchive normalizing symlinked /var -> /private/var paths.
                 let canonicalArchiveRoot = archiveURL.resolvingSymlinksInPath().standardizedFileURL
@@ -4395,7 +4395,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
                 let manifest = try decoder.decode(ClipBookArchiveManifest.self, from: manifestBytes)
-                #expect(manifest.formatVersion == 2)
+                #expect(manifest.formatVersion == 3)
                 #expect(manifest.encryption?.kdf == "PBKDF2-HMAC-SHA256")
                 #expect(manifest.encryption?.algorithm == "AES-256-GCM")
                 #expect(manifest.encryption?.iterations == 600_000)
@@ -5631,7 +5631,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
                 #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
                 for index in [
-                    "idx_clip_revisions_clipId_seq", "idx_clip_revisions_expiresAt", "idx_clip_revisions_sensitive",
+                    "idx_clip_revisions_expiresAt", "idx_clip_revisions_sensitive",
                     "idx_clip_revisions_textHash", "idx_clip_revisions_htmlHash", "idx_clip_revisions_rtfHash",
                 ] {
                     #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'index' AND name = '\(index)'") == 1, "\(index)")
@@ -5825,9 +5825,14 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 }
 
                 let revisionPlan = try store.explainQueryPlan("""
-                    SELECT sequence FROM clip_revisions WHERE clipId = '\(UUID().uuidString)' ORDER BY sequence DESC
+                    SELECT sequence, action, transformRawValue, createdAt, kind, title, byteSize, preview,
+                           isSensitive, sensitivity, isEncrypted, expiresAt, confidentialContentKey
+                    FROM clip_revisions
+                    WHERE clipId = '\(UUID().uuidString)'
+                    ORDER BY sequence DESC
                     """).joined(separator: "\n")
-                #expect(revisionPlan.contains("idx_clip_revisions_clipId_seq"))
+                #expect(revisionPlan.contains("sqlite_autoindex_clip_revisions_1"))
+                #expect(!revisionPlan.contains("TEMP B-TREE"))
             }
         }
 
@@ -6351,7 +6356,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(reverted.item.modifiedAt == nil)
                 #expect(reverted.item.revisionCount == nil)
                 #expect(reverted.poppedRevisions.count == 1)
-                #expect(try reverted.preRevertSnapshot.decodedSnapshot().text == "RICH BODY")
+                #expect(try #require(reverted.preRevertSnapshot).decodedSnapshot().text == "RICH BODY")
 
                 let header = try #require(try store.fetchAll().first { $0.id == item.id })
                 #expect(!header.isContentLoaded)
@@ -7261,8 +7266,8 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     #expect(singleBytes.count <= folderBytes + 2_048)
                 }
 
-                #expect(try service.inspect(at: singleURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 2 : 1, isEncrypted: encrypted))
-                #expect(try service.inspect(at: folderURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 2 : 1, isEncrypted: encrypted))
+                #expect(try service.inspect(at: singleURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 3 : 1, isEncrypted: encrypted))
+                #expect(try service.inspect(at: folderURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 3 : 1, isEncrypted: encrypted))
 
                 let extracted = workspace.appendingPathComponent("Extracted", isDirectory: true)
                 try Self.extract(singleURL, into: extracted)

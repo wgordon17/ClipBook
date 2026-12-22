@@ -175,7 +175,14 @@ nonisolated struct ClipBookEncryptedHistoryPayload: Codable, Equatable, Sendable
 
 nonisolated final class ClipBookArchiveService: Sendable {
     static let plainFormatVersion = 1
-    static let encryptedFormatVersion = 2
+    /// The version of the encrypted archives an export writes. Version 2 is the
+    /// one earlier builds wrote, with entries sealed as they are; it is still read.
+    static let encryptedFormatVersion = 3
+    static let legacyEncryptedFormatVersion = 2
+
+    static func isEncryptedFormatVersion(_ version: Int) -> Bool {
+        version == legacyEncryptedFormatVersion || version == encryptedFormatVersion
+    }
 
     // The most an archive may ask of memory and disk when it is read.
     static let maxArchiveEntryBytes = UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes)
@@ -186,6 +193,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
     static let maxTotalRevisions = 50_000
     static let maxRevisionPayloadBytes = 16 * 1024 * 1024
     static let maxTotalRevisionBytes = 512 * 1024 * 1024
+    /// What an export carries of revision content in all, kept well under
+    /// `maxArchiveEntryBytes` so history.json, which also holds the items and
+    /// the growth of encoding, stays under the per-entry cap.
+    static let maxExportedTotalRevisionBytes = 128 * 1024 * 1024
 
     /// An item as an export reads it from the store, with its revisions and
     /// the action that made its current state.
@@ -268,13 +279,13 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let (manifest, _) = try readValidatedManifest(at: archiveURL)
         return ClipBookArchiveInspection(
             formatVersion: manifest.formatVersion,
-            isEncrypted: manifest.formatVersion == Self.encryptedFormatVersion
+            isEncrypted: Self.isEncryptedFormatVersion(manifest.formatVersion)
         )
     }
 
     func verifyPassphrase(_ passphrase: String, at archiveURL: URL) throws {
         let (manifest, _) = try readValidatedManifest(at: archiveURL)
-        guard manifest.formatVersion == Self.encryptedFormatVersion,
+        guard Self.isEncryptedFormatVersion(manifest.formatVersion),
               let encryption = manifest.encryption else {
             throw ClipBookArchiveError.corruptedEncryptedArchive("manifest.json")
         }
@@ -376,6 +387,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 progress: progress
             ) { chunk in
                 historyPlaintext.append(chunk)
+                guard UInt64(historyPlaintext.count) <= Self.maxArchiveEntryBytes else {
+                    throw ClipBookArchiveError.archiveLimitExceeded
+                }
             }
             historyPlaintext.append(contentsOf: "],\"expectedAssets\":".utf8)
             historyPlaintext.append(try encoder.encode(exportSession.expectedAssets))
@@ -728,6 +742,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
         }
 
         try writeAllBytes(Data([0x5B]), to: fd) // '['
+        // An import refuses a history file over the per-entry cap, so one that
+        // grows past it is not written.
+        var writtenBytes = UInt64(2)
         let exportedCount = try streamEncodedHistoryItems(
             itemIDs: itemIDs,
             encoder: encoder,
@@ -735,6 +752,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
             exportSession: &exportSession,
             progress: progress
         ) { chunk in
+            writtenBytes += UInt64(chunk.count)
+            guard writtenBytes <= maxArchiveEntryBytes else {
+                throw ClipBookArchiveError.archiveLimitExceeded
+            }
             try writeAllBytes(chunk, to: fd)
         }
         try writeAllBytes(Data([0x5D]), to: fd) // ']'
@@ -848,7 +869,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         rawManifestBytes: Data,
         passphrase: String?
     ) throws -> ArchiveEncryptionContext? {
-        guard manifest.formatVersion == Self.encryptedFormatVersion else {
+        guard Self.isEncryptedFormatVersion(manifest.formatVersion) else {
             return nil
         }
         guard let encryption = manifest.encryption else {
@@ -930,6 +951,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let encryptionContext: ArchiveEncryptionContext?
         let includesRevisionHistory: Bool
         let skipsSensitiveItems: Bool
+        var revisionBudget = RevisionExportBudget()
         var expectedAssets: [String: String] = [:]
         var usedPlainFileNames: Set<String> = []
         var plainAssetsByDirectoryAndDigest: [String: [String: ExportedAssetReference]] = [:]
@@ -943,7 +965,11 @@ nonisolated final class ClipBookArchiveService: Sendable {
             }
 
             let exportedRevisions = includesRevisionHistory
-                ? ClipBookArchiveService.exportedRevisions(of: bundle, isEncrypted: encryptionContext != nil)
+                ? ClipBookArchiveService.exportedRevisions(
+                    of: bundle,
+                    isEncrypted: encryptionContext != nil,
+                    budget: &revisionBudget
+                )
                 : nil
 
             let exportedImage = try exportSourceAsset(
@@ -1388,7 +1414,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             throw ClipBookArchiveError.unsupportedVersion(manifest.formatVersion)
         }
 
-        let expectsEncryption = (manifest.formatVersion == Self.encryptedFormatVersion)
+        let expectsEncryption = Self.isEncryptedFormatVersion(manifest.formatVersion)
         guard (manifest.encryption != nil) == expectsEncryption else {
             throw ClipBookArchiveError.corruptedEncryptedArchive("manifest.json")
         }
@@ -2365,23 +2391,47 @@ nonisolated final class ClipBookArchiveService: Sendable {
         return false
     }
 
+    /// How many revisions, and how many bytes of their content, the items
+    /// exported so far carry.
+    nonisolated struct RevisionExportBudget: Sendable {
+        var revisionCount = 0
+        var payloadBytes = 0
+    }
+
+    /// The size an import counts a revision at.
+    static func revisionPayloadByteCount(title: String?, text: String?, html: String?, rtfByteCount: Int) -> Int {
+        (title?.utf8.count ?? 0) + (text?.utf8.count ?? 0) + (html?.utf8.count ?? 0) + rtfByteCount
+    }
+
     /// The revisions an export carries, numbered again from the original with
     /// none missing, or nil when none are left. A revision that expires is
     /// never exported. An archive without a passphrase also leaves out one that
     /// holds sensitive content, however the store marked it.
-    static func exportedRevisions(of bundle: ExportBundle, isEncrypted: Bool) -> [ClipBookArchiveRevision]? {
+    ///
+    /// What is carried stays within what an import accepts, so the archive can
+    /// be imported again. A revision over the size cap of one revision is left
+    /// out. Then the oldest revisions after the original go until the item is
+    /// within the cap on its revisions and the archive, counting what earlier
+    /// items took, is within the caps on revisions and their size. The original
+    /// stays unless not even it fits.
+    static func exportedRevisions(
+        of bundle: ExportBundle,
+        isEncrypted: Bool,
+        budget: inout RevisionExportBudget
+    ) -> [ClipBookArchiveRevision]? {
         let owner = RevisionOwner(
             kind: bundle.item.kind,
             text: bundle.item.text,
             qrCodeText: bundle.item.qrCodeText,
             filePaths: bundle.item.filePaths
         )
-        let surviving = bundle.revisions.filter { snapshot in
+        var surviving: [(snapshot: ClipboardRevisionSnapshot, payloadBytes: Int)] = []
+        for snapshot in bundle.revisions {
             let summary = snapshot.summary
             guard summary.expiresAt == nil else {
-                return false
+                continue
             }
-            return isEncrypted || !revisionIsSensitive(
+            if !isEncrypted, revisionIsSensitive(
                 kind: summary.kind,
                 title: summary.title,
                 text: snapshot.text,
@@ -2390,12 +2440,42 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 sensitivity: summary.sensitivity,
                 declaredSensitive: summary.isSensitive,
                 owner: owner
+            ) {
+                continue
+            }
+            let payloadBytes = revisionPayloadByteCount(
+                title: summary.title,
+                text: snapshot.text,
+                html: snapshot.html,
+                rtfByteCount: snapshot.rtfData?.count ?? 0
             )
+            guard payloadBytes <= maxRevisionPayloadBytes else {
+                continue
+            }
+            surviving.append((snapshot, payloadBytes))
         }
         guard !surviving.isEmpty else {
             return nil
         }
-        return surviving.enumerated().map { index, snapshot in
+
+        let allowedCount = min(maxRevisionsPerItem, maxTotalRevisions - budget.revisionCount)
+        let allowedBytes = maxExportedTotalRevisionBytes - budget.payloadBytes
+        var firstKeptAfterOriginal = 1
+        var keptCount = surviving.count
+        var keptBytes = surviving.reduce(0) { $0 + $1.payloadBytes }
+        while (keptCount > allowedCount || keptBytes > allowedBytes), firstKeptAfterOriginal < surviving.count {
+            keptBytes -= surviving[firstKeptAfterOriginal].payloadBytes
+            keptCount -= 1
+            firstKeptAfterOriginal += 1
+        }
+        guard keptCount <= allowedCount, keptBytes <= allowedBytes else {
+            return nil
+        }
+        budget.revisionCount += keptCount
+        budget.payloadBytes += keptBytes
+
+        let kept = [surviving[0].snapshot] + surviving[firstKeptAfterOriginal...].map(\.snapshot)
+        return kept.enumerated().map { index, snapshot in
             let summary = snapshot.summary
             return ClipBookArchiveRevision(
                 sequence: index,
@@ -2467,10 +2547,12 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 rtfData = decoded
             }
 
-            let payloadBytes = (revision.title?.utf8.count ?? 0)
-                + (revision.text?.utf8.count ?? 0)
-                + (revision.html?.utf8.count ?? 0)
-                + (rtfData?.count ?? 0)
+            let payloadBytes = revisionPayloadByteCount(
+                title: revision.title,
+                text: revision.text,
+                html: revision.html,
+                rtfByteCount: rtfData?.count ?? 0
+            )
             guard payloadBytes <= maxRevisionPayloadBytes else {
                 throw ClipBookArchiveError.archiveLimitExceeded
             }
@@ -2678,7 +2760,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
         }
         if Darwin.rename(stagedPath, destinationPath) != 0 {
             let moveErrno = errno
-            _ = Darwin.rename(backupURL.path, destinationPath)
+            if Darwin.rename(backupURL.path, destinationPath) != 0 {
+                // The earlier archive stays where it was moved to.
+                NSLog("ClipBook could not put the earlier archive back; it is at \(backupURL.path)")
+            }
             throw POSIXError(POSIXErrorCode(rawValue: moveErrno) ?? .EIO)
         }
         secureRemoveDirectoryTree(at: backupURL)

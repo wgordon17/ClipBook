@@ -2175,17 +2175,15 @@ enum DomainAndSensitiveContentTests {
         // MARK: RevisionBlobCodec
 
         private func assertRoundTrips(_ data: Data, expectedCompression: RevisionBlobCompression? = nil) throws {
-            let encoded = try RevisionBlobCodec.encode(data)
-            #expect(encoded.rawByteLength == data.count)
-            #expect(encoded.sha256Hex == ContentDigest.sha256(data))
+            let encoded = try RevisionBlobCodec.encodeBody(data)
             if let expectedCompression {
                 #expect(encoded.compression == expectedCompression)
             }
             let decoded = try RevisionBlobCodec.decode(
                 bytes: encoded.bytes,
                 compression: encoded.compression,
-                expectedRawByteLength: encoded.rawByteLength,
-                expectedSHA256Hex: encoded.sha256Hex
+                expectedRawByteLength: data.count,
+                expectedSHA256Hex: ContentDigest.sha256(data)
             )
             #expect(decoded == data)
         }
@@ -2238,7 +2236,7 @@ enum DomainAndSensitiveContentTests {
         @Test
         func codecStoresIncompressibleRandomBytesRaw() throws {
             let random = Self.randomBytes(count: 4_096)
-            let encoded = try RevisionBlobCodec.encode(random)
+            let encoded = try RevisionBlobCodec.encodeBody(random)
             #expect(encoded.compression == .raw)
             #expect(encoded.bytes == random)
             try assertRoundTrips(random, expectedCompression: .raw)
@@ -2247,7 +2245,7 @@ enum DomainAndSensitiveContentTests {
         @Test
         func codecReportsLengthAndChecksumMismatches() throws {
             let data = Data(Self.compressibleHTML(byteCount: 4_096).utf8)
-            let encoded = try RevisionBlobCodec.encode(data)
+            let encoded = try RevisionBlobCodec.encodeBody(data)
 
             for compression in [(encoded.compression, encoded.bytes), (.raw, data)] {
                 #expect(throws: RevisionBlobCodecError.lengthMismatch) {
@@ -2277,7 +2275,7 @@ enum DomainAndSensitiveContentTests {
             #expect(try RevisionBlobCodec.decode(bytes: raw, compression: .raw, maxOutputBytes: 1_000) == raw)
 
             let large = Data(Self.compressibleHTML(byteCount: 300 * 1024).utf8)
-            let encoded = try RevisionBlobCodec.encode(large)
+            let encoded = try RevisionBlobCodec.encodeBody(large)
             #expect(encoded.compression == .lzfse)
             #expect(encoded.bytes.count < large.count)
             #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
@@ -2295,7 +2293,7 @@ enum DomainAndSensitiveContentTests {
         func codecRejectsInputAboveTheDefaultOutputLimit() {
             let oversized = Data(count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
             #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
-                try RevisionBlobCodec.encode(oversized)
+                try RevisionBlobCodec.encodeBody(oversized)
             }
             #expect(throws: RevisionBlobCodecError.outputLimitExceeded) {
                 try EncodedRevisionPayload.encode(text: nil, html: nil, rtfData: oversized)
@@ -2320,7 +2318,7 @@ enum DomainAndSensitiveContentTests {
             }
 
             let data = Data(Self.compressibleHTML(byteCount: 64 * 1024).utf8)
-            let encoded = try RevisionBlobCodec.encode(data)
+            let encoded = try RevisionBlobCodec.encodeBody(data)
             #expect(encoded.compression == .lzfse)
             let truncated = encoded.bytes.prefix(encoded.bytes.count / 2)
             #expect(throws: RevisionBlobCodecError.corruptedData) {

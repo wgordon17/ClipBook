@@ -16,13 +16,6 @@ nonisolated enum RevisionBlobCodec {
     private static let rawThreshold = 128
     private static let chunkSize = 64 * 1024
 
-    static func encode(
-        _ data: Data
-    ) throws -> (compression: RevisionBlobCompression, bytes: Data, sha256Hex: String, rawByteLength: Int) {
-        let body = try encodeBody(data)
-        return (body.compression, body.bytes, ContentDigest.sha256(data), data.count)
-    }
-
     /// Compresses `data` when that makes it smaller and keeps it as it is
     /// otherwise.
     static func encodeBody(
@@ -157,11 +150,11 @@ nonisolated extension EncodedRevisionPayload {
 
 nonisolated extension EncodedRevisionPayload.Slot {
     fileprivate static func encode(_ data: Data) throws -> EncodedRevisionPayload.Slot {
-        let encoded = try RevisionBlobCodec.encode(data)
+        let encoded = try RevisionBlobCodec.encodeBody(data)
         return EncodedRevisionPayload.Slot(
             compression: encoded.compression,
             bytes: encoded.bytes,
-            rawByteLength: encoded.rawByteLength
+            rawByteLength: data.count
         )
     }
 

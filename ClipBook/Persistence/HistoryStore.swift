@@ -137,7 +137,10 @@ nonisolated protocol HistoryStore: Sendable {
     /// Puts the item back in the state of the revision at `targetSequence`, and
     /// removes that revision and every later one. Returns the state the item
     /// had and the revisions removed, so the revert can be undone, or nil when
-    /// the item is not in the history or has no such revision.
+    /// the item is not in the history or has no such revision. A later revision
+    /// that cannot be read is removed too and is not among those returned. The
+    /// state the item had is nil when its body is too large to keep, and then
+    /// the revert cannot be undone.
     func revert(
         clipID: UUID,
         toSequence targetSequence: Int,
@@ -145,7 +148,7 @@ nonisolated protocol HistoryStore: Sendable {
     ) throws -> (
         previousItem: ClipboardItem,
         item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot,
+        preRevertSnapshot: EncodedRevisionSnapshot?,
         poppedRevisions: [EncodedRevisionSnapshot]
     )?
     /// Puts an item back in the state a session's undo or redo holds. Returns
@@ -297,7 +300,7 @@ nonisolated extension HistoryStore {
     func revert(clipID: UUID, toSequence targetSequence: Int) throws -> (
         previousItem: ClipboardItem,
         item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot,
+        preRevertSnapshot: EncodedRevisionSnapshot?,
         poppedRevisions: [EncodedRevisionSnapshot]
     )? {
         try revert(clipID: clipID, toSequence: targetSequence, convertingExternalAssets: true)

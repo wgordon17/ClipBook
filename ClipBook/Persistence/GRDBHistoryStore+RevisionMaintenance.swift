@@ -139,17 +139,21 @@ nonisolated extension GRDBHistoryStore {
 
     // MARK: - Sealing revisions
 
-    /// Seals the revisions of the clip that are held in the clear, for when
-    /// the item is marked sensitive: the title, preview and integrity of each,
-    /// and its blobs, which are re-homed under keyed names. A revision that
-    /// cannot be read cannot be sealed and is deleted. The clip's own row is
-    /// left to the caller.
+    /// Marks every revision of the clip as sensitive, for when the item is
+    /// marked sensitive. A revision held in the clear is sealed: its title,
+    /// preview and integrity, and its blobs, which are re-homed under keyed
+    /// names. A revision that is sealed already but does not say it is
+    /// sensitive is written again, since the integrity seal covers what it
+    /// says. A revision that cannot be read cannot be sealed and is deleted.
+    /// The clip's own row is left to the caller.
     func markRevisionsSensitiveInTransaction(in db: Database, clipID: UUID, keys: ClipBookDerivedKeys) throws {
         let idString = clipID.uuidString
         let rows = try Row.fetchAll(db, sql: """
             SELECT \(Self.revisionRowColumns) FROM clip_revisions
-            WHERE clipId = ? AND isEncrypted = 0 ORDER BY sequence ASC
-            """, arguments: [idString])
+            WHERE clipId = ?
+              AND (isEncrypted = 0 OR sensitivity IS NULL OR sensitivity != ?)
+            ORDER BY sequence ASC
+            """, arguments: [idString, ItemSensitivity.sensitive.rawValue])
         guard !rows.isEmpty else {
             return
         }

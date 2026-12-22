@@ -179,9 +179,11 @@ nonisolated extension GRDBHistoryStore {
 
     /// Deletes the blobs no revision refers to and brings the revision header
     /// values of every item in line with its revision rows, after an
-    /// interrupted write or a store edited elsewhere. Run each time the store
-    /// is opened, once its key is known.
-    func sweepOrphanedRevisionBlobsAndRecomputeRevisionHeaders(in writer: any DatabaseWriter) {
+    /// interrupted write or a store edited elsewhere. A build that does not
+    /// know about revisions can mark an item sensitive without sealing its
+    /// revisions or giving it a confidential-content key, so those are made
+    /// good here too. Run each time the store is opened, once its key is known.
+    func sweepOrphanedRevisionBlobsAndRecomputeRevisionHeaders(in writer: any DatabaseWriter, keys: ClipBookDerivedKeys) {
         let revisionCountSQL = "(SELECT COUNT(*) FROM clip_revisions r WHERE r.clipId = clips.id)"
         let hasSensitiveSQL = """
             EXISTS (SELECT 1 FROM clip_revisions r
@@ -200,6 +202,38 @@ nonisolated extension GRDBHistoryStore {
                     WHERE revisionCount != \(revisionCountSQL)
                        OR hasSensitiveRevisions != \(hasSensitiveSQL)
                     """)
+                return .commit
+            }
+        }
+        sealRevisionsOfSensitiveClips(in: writer, keys: keys)
+    }
+
+    /// Seals the revisions held in the clear of every item marked sensitive,
+    /// one item at a time so an item that cannot be sealed does not hold up the
+    /// rest, and gives each sensitive item that has none its
+    /// confidential-content key.
+    private func sealRevisionsOfSensitiveClips(in writer: any DatabaseWriter, keys: ClipBookDerivedKeys) {
+        let idStrings = (try? writer.unsafeReentrantRead { db in
+            try String.fetchAll(db, sql: """
+                SELECT c.id FROM clips c
+                WHERE c.sensitivity = ?
+                  AND EXISTS (SELECT 1 FROM clip_revisions r WHERE r.clipId = c.id AND r.isEncrypted = 0)
+                """, arguments: [ItemSensitivity.sensitive.rawValue])
+        }) ?? []
+        for idString in idStrings {
+            guard let clipID = UUID(uuidString: idString) else {
+                continue
+            }
+            try? writer.unsafeReentrantWrite { db in
+                try db.inTransaction(.immediate) {
+                    try self.markRevisionsSensitiveInTransaction(in: db, clipID: clipID, keys: keys)
+                    return .commit
+                }
+            }
+        }
+        try? writer.unsafeReentrantWrite { db in
+            try db.inTransaction(.immediate) {
+                try self.populateMissingConfidentialContentKeys(in: db, keys: keys)
                 return .commit
             }
         }

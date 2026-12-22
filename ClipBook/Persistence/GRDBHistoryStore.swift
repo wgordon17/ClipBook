@@ -493,7 +493,8 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                     existingItem.copySequenceID = item.copySequenceID
                     existingItem.copySequenceOrder = item.copySequenceOrder
                 }
-                if existingItem.sensitivity == nil && item.sensitivity == .sensitive {
+                let raisedToSensitive = existingItem.sensitivity == nil && item.sensitivity == .sensitive
+                if raisedToSensitive {
                     existingItem.sensitivity = .sensitive
                 }
                 existingItem.copyCount += 1
@@ -532,6 +533,12 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                     qrCodeText: existingItem.qrCodeText
                 )
 
+                // An item that becomes sensitive through a copy seals the
+                // revisions it holds in the clear, as marking it does. A clip
+                // brought back from the Trash loses its revisions below.
+                if raisedToSensitive && !wasTrashed {
+                    try self.markRevisionsSensitiveInTransaction(in: db, clipID: existingItem.id, keys: keys)
+                }
                 let saved = try self.persistUpsert(
                     in: db,
                     item: existingItem,

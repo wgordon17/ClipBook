@@ -201,8 +201,6 @@ nonisolated extension GRDBHistoryStore {
                 bytes BLOB NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_clip_revisions_clipId_seq
-                ON clip_revisions(clipId, sequence DESC);
             CREATE INDEX IF NOT EXISTS idx_clip_revisions_expiresAt
                 ON clip_revisions(expiresAt) WHERE expiresAt IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_clip_revisions_sensitive

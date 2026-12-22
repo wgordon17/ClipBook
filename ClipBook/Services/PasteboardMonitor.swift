@@ -37,7 +37,7 @@ final class PasteboardMonitor {
             }
         }
     }
-    private var forkPreferences = ForkPreferences()
+    private(set) var forkPreferences = ForkPreferences()
     // Parsed from the setting when it changes rather than on every poll, ten
     // times a second.
     private var ignoredApplicationEntries = AppPreferences().ignoredApplicationEntries

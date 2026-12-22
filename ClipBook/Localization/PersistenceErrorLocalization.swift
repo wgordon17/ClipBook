@@ -9,6 +9,16 @@ enum PersistenceErrorLocalization {
         if let archiveError = error as? ClipBookArchiveError {
             return archiveMessage(for: archiveError)
         }
+        if let codecError = error as? RevisionBlobCodecError {
+            switch codecError {
+            case .outputLimitExceeded:
+                return L10n.string("This item is too large to keep a saved version of it.")
+            case .corruptedData, .lengthMismatch, .checksumMismatch:
+                // A saved version whose body cannot be read back is protected
+                // history data that does not verify.
+                return historyStoreMessage(for: .authenticationFailed)
+            }
+        }
         return error.localizedDescription
     }
 

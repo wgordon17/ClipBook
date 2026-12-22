@@ -293,7 +293,7 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     ) throws -> (
         previousItem: ClipboardItem,
         item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot,
+        preRevertSnapshot: EncodedRevisionSnapshot?,
         poppedRevisions: [EncodedRevisionSnapshot]
     )? {
         try base.revert(

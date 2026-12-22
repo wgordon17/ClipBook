@@ -8,19 +8,32 @@ nonisolated enum RevisionBlobCompression: Int, Codable, Hashable, Sendable {
     case lzfse = 1
 }
 
-/// The text, HTML and RTF of a revision, each held compressed so that a
-/// session's undo and redo states never keep large formatting buffers in
-/// memory in the clear.
+/// The text, HTML and RTF of a revision, each held compressed to keep large
+/// bodies small in memory. Compression is not protection: a short body, or one
+/// that does not shrink, is held as it is.
 nonisolated struct EncodedRevisionPayload: Hashable, Sendable {
     nonisolated struct Slot: Hashable, Sendable {
         let compression: RevisionBlobCompression
-        let bytes: Data
+        private(set) var bytes: Data
         let rawByteLength: Int
+
+        fileprivate mutating func zeroBytes() {
+            if !bytes.isEmpty {
+                bytes.resetBytes(in: 0..<bytes.count)
+            }
+        }
     }
 
-    let text: Slot?
-    let html: Slot?
-    let rtfData: Slot?
+    private(set) var text: Slot?
+    private(set) var html: Slot?
+    private(set) var rtfData: Slot?
+
+    /// Overwrites the bytes held, for when the payload is let go of.
+    mutating func zeroBytes() {
+        text?.zeroBytes()
+        html?.zeroBytes()
+        rtfData?.zeroBytes()
+    }
 }
 
 /// A revision and its body, with the body held compressed.

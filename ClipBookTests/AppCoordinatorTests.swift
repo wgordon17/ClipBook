@@ -1858,7 +1858,7 @@ extension SharedProcessStateTests {
                     return (try outcome.get(), recordedProgress)
                 }
 
-                // Mode A: .encrypted(passphrase:) exports formatVersion == 2 (5 non-expiring items, 2 tags).
+                // Mode A: .encrypted(passphrase:) exports formatVersion == 3 (5 non-expiring items, 2 tags).
                 let nfdPassphrase = "caf\u{0065}\u{0301}-coord"
                 let nfcPassphrase = "caf\u{00E9}-coord"
                 let encryptedArchiveURL = workspace.appendingPathComponent("ModeEncrypted.clipbookarchive", isDirectory: true)
@@ -1870,7 +1870,7 @@ extension SharedProcessStateTests {
                 #expect(encProgress.last == ClipBookArchiveProgress(completedItemCount: 5, totalItemCount: 5))
                 #expect(
                     try sourceHarness.coordinator.inspectArchive(at: encryptedArchiveURL)
-                        == ClipBookArchiveInspection(formatVersion: 2, isEncrypted: true)
+                        == ClipBookArchiveInspection(formatVersion: 3, isEncrypted: true)
                 )
 
                 // verifyArchivePassphrase (async throws): NFC succeeds, wrong throws .incorrectPassphrase, empty throws .emptyPassphrase.
@@ -3730,32 +3730,6 @@ extension SharedProcessStateTests {
             return item
         }
 
-        /// The coordinator keeps its expiry timer private, so it is read by reflection.
-        @MainActor
-        private static func expiryTimer(of coordinator: AppCoordinator) -> Timer? {
-            for child in Mirror(reflecting: coordinator).children where child.label == "expiryTimer" {
-                let optional = Mirror(reflecting: child.value)
-                return optional.children.first?.value as? Timer
-            }
-            return nil
-        }
-
-        @MainActor
-        private static func undoManager(of coordinator: AppCoordinator) -> UndoManager? {
-            for child in Mirror(reflecting: coordinator).children where child.label == "historyUndoManager" {
-                return child.value as? UndoManager
-            }
-            return nil
-        }
-
-        @MainActor
-        private static func forkPreferences(of monitor: PasteboardMonitor) -> ForkPreferences? {
-            for child in Mirror(reflecting: monitor).children where child.label == "forkPreferences" {
-                return child.value as? ForkPreferences
-            }
-            return nil
-        }
-
         /// Runs the expiry check and arms the timer for what is left, by way of a
         /// change that clears the expiry of `trigger`.
         @MainActor
@@ -3811,7 +3785,7 @@ extension SharedProcessStateTests {
 
             // The skipped step left nothing on the redo stack, so the slots and
             // the undo manager still agree, and the next pair is one key press each.
-            let undoManager = try #require(Self.undoManager(of: harness.coordinator))
+            let undoManager = harness.coordinator.historyUndoManager
             #expect(undoManager.canRedo == !harness.coordinator.redoGroupSlots.isEmpty)
             #expect(!undoManager.canUndo == harness.coordinator.undoGroupSlots.isEmpty)
 
@@ -3901,11 +3875,11 @@ extension SharedProcessStateTests {
             #expect(harness.coordinator.undoGroupSlots.count == 1)
 
             Self.runExpiryCheck(harness, using: trigger)
-            #expect(Self.expiryTimer(of: harness.coordinator)?.isValid == true)
+            #expect(harness.coordinator.expiryTimer?.isValid == true)
 
             #expect(harness.coordinator.clearHistory())
 
-            #expect(Self.expiryTimer(of: harness.coordinator) == nil)
+            #expect(harness.coordinator.expiryTimer == nil)
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
             #expect(try harness.trashedIDs().isEmpty)
             #expect(harness.model.items.map(\.id) == (keepsFavorites ? [favorite.id] : []))
@@ -3939,7 +3913,7 @@ extension SharedProcessStateTests {
             #expect(stored == harness.model.forkPreferences)
             #expect(stored.revisionHistoryLimit == 25)
             #expect(stored.includeRevisionsInExport)
-            #expect(Self.forkPreferences(of: harness.clipboardMonitor) == harness.model.forkPreferences)
+            #expect(harness.clipboardMonitor.forkPreferences == harness.model.forkPreferences)
         }
 
         @Test
@@ -4008,7 +3982,7 @@ extension SharedProcessStateTests {
 
             Self.runExpiryCheck(harness, using: trigger)
 
-            let fireDate = try #require(Self.expiryTimer(of: harness.coordinator)?.fireDate)
+            let fireDate = try #require(harness.coordinator.expiryTimer?.fireDate)
             #expect(abs(fireDate.timeIntervalSince(revisionExpiry)) < 2)
             #expect(try harness.historyStore.nextExpiryDate().map { abs($0.timeIntervalSince(revisionExpiry)) < 1 } == true)
         }
@@ -4062,8 +4036,9 @@ extension SharedProcessStateTests {
             #expect(!entry.exceedsUndoLimit(.unlimited))
             #expect(entry.exceedsUndoLimit(.off))
             #expect(entry.exceedsUndoLimit(.originalOnly))
-            #expect(entry.exceedsUndoLimit(.revisions(3)))
-            #expect(!entry.exceedsUndoLimit(.revisions(4)))
+            #expect(entry.exceedsUndoLimit(.revisions(1)))
+            #expect(!entry.exceedsUndoLimit(.revisions(2)))
+            #expect(!entry.exceedsUndoLimit(.revisions(3)))
 
             entry.clearExpiry()
             #expect(entry.earliestExpiresAt == nil)

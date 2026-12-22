@@ -240,15 +240,15 @@ nonisolated extension GRDBHistoryStore {
 
     // MARK: - Revision blobs
 
-    /// The bytes a blob holds, opened, decompressed and checked against its
-    /// identifier. Every way the blob can disagree with its row or its
-    /// identifier is an authentication failure.
-    func loadRevisionBlobPlaintext(
+    /// The row of a blob as it is stored: its bytes, how they are compressed and
+    /// how long they are once they are not. A blob that is missing, or that
+    /// disagrees with the identifier about being sealed, is an authentication
+    /// failure.
+    private func storedRevisionBlob(
         in db: Database,
         hash: String,
-        sealed: Bool,
-        keys: ClipBookDerivedKeys
-    ) throws -> Data {
+        sealed: Bool
+    ) throws -> (storedBytes: Data, compression: RevisionBlobCompression, rawByteLength: Int) {
         guard HistoryCrypto.isValidRevisionBlobHash(hash, encrypted: sealed) else {
             throw HistoryStoreError.authenticationFailed
         }
@@ -264,7 +264,19 @@ nonisolated extension GRDBHistoryStore {
               try Self.integerColumn(row, "isEncrypted") == (sealed ? 1 : 0) else {
             throw HistoryStoreError.authenticationFailed
         }
-        let rawByteLength = try Self.integerColumn(row, "rawByteLength")
+        return (storedBytes, compression, try Self.integerColumn(row, "rawByteLength"))
+    }
+
+    /// The bytes a blob holds, opened, decompressed and checked against its
+    /// identifier. Every way the blob can disagree with its row or its
+    /// identifier is an authentication failure.
+    func loadRevisionBlobPlaintext(
+        in db: Database,
+        hash: String,
+        sealed: Bool,
+        keys: ClipBookDerivedKeys
+    ) throws -> Data {
+        let (storedBytes, compression, rawByteLength) = try storedRevisionBlob(in: db, hash: hash, sealed: sealed)
 
         let compressed: Data
         if sealed {
@@ -323,7 +335,7 @@ nonisolated extension GRDBHistoryStore {
             compression = precompressed.compression
             bytes = precompressed.bytes
         } else {
-            let encoded = try RevisionBlobCodec.encode(plaintext)
+            let encoded = try RevisionBlobCodec.encodeBody(plaintext)
             compression = encoded.compression
             bytes = encoded.bytes
         }
@@ -447,6 +459,16 @@ nonisolated extension GRDBHistoryStore {
         ])
     }
 
+    /// A revision row read without its body: the summary, whether the row is
+    /// sealed, and the names of the blobs that hold the body.
+    private nonisolated struct DecodedRevisionRow {
+        var summary: ClipboardRevisionSummary
+        var sealed: Bool
+        var textHash: String?
+        var htmlHash: String?
+        var rtfHash: String?
+    }
+
     /// Reads a revision row with its body. A row is either not sensitive, not
     /// sealed and without integrity, or sensitive, sealed and with it; any
     /// other combination, a sealed row whose integrity does not match its
@@ -458,6 +480,40 @@ nonisolated extension GRDBHistoryStore {
         in db: Database,
         keys: ClipBookDerivedKeys
     ) throws -> ClipboardRevisionSnapshot {
+        try hydrateBody(of: try decodeRevisionRow(row, clipID: clipID, keys: keys), in: db, keys: keys)
+    }
+
+    private func hydrateBody(
+        of decoded: DecodedRevisionRow,
+        in db: Database,
+        keys: ClipBookDerivedKeys
+    ) throws -> ClipboardRevisionSnapshot {
+        func body(_ hash: String?) throws -> Data? {
+            guard let hash else {
+                return nil
+            }
+            return try loadRevisionBlobPlaintext(in: db, hash: hash, sealed: decoded.sealed, keys: keys)
+        }
+        func bodyString(_ hash: String?) throws -> String? {
+            guard let data = try body(hash) else {
+                return nil
+            }
+            return try Self.decodeUTF8String(data)
+        }
+
+        return ClipboardRevisionSnapshot(
+            summary: decoded.summary,
+            text: try bodyString(decoded.textHash),
+            html: try bodyString(decoded.htmlHash),
+            rtfData: try body(decoded.rtfHash)
+        )
+    }
+
+    private func decodeRevisionRow(
+        _ row: Row,
+        clipID: UUID,
+        keys: ClipBookDerivedKeys
+    ) throws -> DecodedRevisionRow {
         let sensitiveFlag = try Self.integerColumn(row, "isSensitive")
         let sealedFlag = try Self.integerColumn(row, "isEncrypted")
         let integrity = try Self.optionalBlobColumn(row, "integrity")
@@ -524,20 +580,7 @@ nonisolated extension GRDBHistoryStore {
             keys: keys
         )
 
-        func body(_ hash: String?) throws -> Data? {
-            guard let hash else {
-                return nil
-            }
-            return try loadRevisionBlobPlaintext(in: db, hash: hash, sealed: sealed, keys: keys)
-        }
-        func bodyString(_ hash: String?) throws -> String? {
-            guard let data = try body(hash) else {
-                return nil
-            }
-            return try Self.decodeUTF8String(data)
-        }
-
-        return ClipboardRevisionSnapshot(
+        return DecodedRevisionRow(
             summary: ClipboardRevisionSummary(
                 sequence: try Self.integerColumn(row, "sequence"),
                 action: try Self.optionalTextColumn(row, "action").flatMap(ClipboardModificationAction.init(rawValue:)),
@@ -552,9 +595,48 @@ nonisolated extension GRDBHistoryStore {
                 expiresAt: try Self.optionalDoubleColumn(row, "expiresAt").map(Date.init(timeIntervalSince1970:)),
                 confidentialContentKey: try Self.optionalBlobColumn(row, "confidentialContentKey")
             ),
-            text: try bodyString(textHash),
-            html: try bodyString(htmlHash),
-            rtfData: try body(rtfHash)
+            sealed: sealed,
+            textHash: textHash,
+            htmlHash: htmlHash,
+            rtfHash: rtfHash
+        )
+    }
+
+    /// A blob of a revision held in the clear, as it is stored, so it can be
+    /// held in memory without being decompressed and compressed again.
+    private func storedRevisionSlot(in db: Database, hash: String) throws -> EncodedRevisionPayload.Slot {
+        let blob = try storedRevisionBlob(in: db, hash: hash, sealed: false)
+        guard (0...RevisionBlobCodec.defaultMaxOutputBytes).contains(blob.rawByteLength),
+              blob.compression != .raw || blob.storedBytes.count == blob.rawByteLength else {
+            throw HistoryStoreError.authenticationFailed
+        }
+        return EncodedRevisionPayload.Slot(
+            compression: blob.compression,
+            bytes: blob.storedBytes,
+            rawByteLength: blob.rawByteLength
+        )
+    }
+
+    /// The revision of the row with its body held compressed. A revision held
+    /// in the clear keeps the compression its blobs are stored with; a sealed
+    /// one is opened first.
+    private func encodedRevisionSnapshot(
+        of row: Row,
+        clipID: UUID,
+        in db: Database,
+        keys: ClipBookDerivedKeys
+    ) throws -> EncodedRevisionSnapshot {
+        let decoded = try decodeRevisionRow(row, clipID: clipID, keys: keys)
+        guard !decoded.sealed else {
+            return try EncodedRevisionSnapshot.encode(try hydrateBody(of: decoded, in: db, keys: keys))
+        }
+        return EncodedRevisionSnapshot(
+            summary: decoded.summary,
+            payload: EncodedRevisionPayload(
+                text: try decoded.textHash.map { try storedRevisionSlot(in: db, hash: $0) },
+                html: try decoded.htmlHash.map { try storedRevisionSlot(in: db, hash: $0) },
+                rtfData: try decoded.rtfHash.map { try storedRevisionSlot(in: db, hash: $0) }
+            )
         )
     }
 
@@ -612,8 +694,7 @@ nonisolated extension GRDBHistoryStore {
             if let row = try Row.fetchOne(db, sql: """
                 SELECT \(Self.revisionRowColumns) FROM clip_revisions WHERE clipId = ? AND sequence = ?
                 """, arguments: [idString, sequence]) {
-                if let snapshot = try? hydrateRevisionRow(row, clipID: clipID, in: db, keys: keys),
-                   let encoded = try? EncodedRevisionSnapshot.encode(snapshot) {
+                if let encoded = try? encodedRevisionSnapshot(of: row, clipID: clipID, in: db, keys: keys) {
                     snapshots.append(encoded)
                 }
             }
@@ -630,6 +711,13 @@ nonisolated extension GRDBHistoryStore {
             && lhs.text == rhs.text
             && lhs.hasFormatting == rhs.hasFormatting
             && lhs.htmlDigest == rhs.htmlDigest
+            && lhs.html == rhs.html
+            && lhs.rtfData == rhs.rtfData
+    }
+
+    private static func hasSameBody(_ lhs: ClipboardItem, _ rhs: ClipboardItem) -> Bool {
+        lhs.kind == rhs.kind
+            && lhs.text == rhs.text
             && lhs.html == rhs.html
             && lhs.rtfData == rhs.rtfData
     }
@@ -688,13 +776,23 @@ nonisolated extension GRDBHistoryStore {
             let holdsBody = updated.kind != .image && updated.kind != .file
             let encoded: (previous: EncodedRevisionSnapshot, post: EncodedRevisionPayload)?
             do {
+                let encodedPrevious = try EncodedRevisionSnapshot.encode(previous)
+                // A change that leaves the body as it was, a rename, has the
+                // same payload after it as before it.
+                let keepsBody = holdsBody
+                    && loaded.kind != .image && loaded.kind != .file
+                    && loaded.text == updated.text
+                    && loaded.html == updated.html
+                    && loaded.rtfData == updated.rtfData
                 encoded = (
-                    previous: try EncodedRevisionSnapshot.encode(previous),
-                    post: try EncodedRevisionPayload.encode(
-                        text: holdsBody ? updated.text : nil,
-                        html: updated.html,
-                        rtfData: updated.rtfData
-                    )
+                    previous: encodedPrevious,
+                    post: keepsBody
+                        ? encodedPrevious.payload
+                        : try EncodedRevisionPayload.encode(
+                            text: holdsBody ? updated.text : nil,
+                            html: updated.html,
+                            rtfData: updated.rtfData
+                        )
                 )
             } catch is RevisionBlobCodecError {
                 encoded = nil
@@ -799,6 +897,12 @@ nonisolated extension GRDBHistoryStore {
     /// Puts the item back in the state of the revision at `targetSequence` and
     /// deletes that revision and every one after it. The item keeps its place
     /// in the history, its tags and its copy count.
+    ///
+    /// The revision it goes back to has to be readable. A later one that is not
+    /// is deleted all the same and is left out of the revisions returned. When
+    /// the body the item has now is too large to keep as a revision, the item
+    /// is still reverted, and there is no state to bring it back with, so the
+    /// snapshot and the revisions returned are empty.
     func revert(
         clipID: UUID,
         toSequence targetSequence: Int,
@@ -806,7 +910,7 @@ nonisolated extension GRDBHistoryStore {
     ) throws -> (
         previousItem: ClipboardItem,
         item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot,
+        preRevertSnapshot: EncodedRevisionSnapshot?,
         poppedRevisions: [EncodedRevisionSnapshot]
     )? {
         try withWrite { db, keys in
@@ -823,24 +927,38 @@ nonisolated extension GRDBHistoryStore {
                   try Self.integerColumn(firstRow, "sequence") == targetSequence else {
                 return nil
             }
-            let popped = try rows.map { try self.hydrateRevisionRow($0, clipID: clipID, in: db, keys: keys) }
-            let target = popped[0]
+            let target = try self.hydrateRevisionRow(firstRow, clipID: clipID, in: db, keys: keys)
+            var popped = [target]
+            for row in rows.dropFirst() {
+                do {
+                    popped.append(try self.hydrateRevisionRow(row, clipID: clipID, in: db, keys: keys))
+                } catch HistoryStoreError.authenticationFailed {
+                    continue
+                }
+            }
 
             let stored = try Self.storedRevisionHeaderValues(in: db, idString: idString)
             let bounds = try Self.revisionSequenceBounds(in: db, idString: idString)
-            let preRevertSnapshot = try EncodedRevisionSnapshot.encode(
-                Self.makeRevisionSnapshot(
-                    of: loaded,
-                    sequence: bounds.maxSequence + 1,
-                    action: stored.lastAction ?? .edit,
-                    transformRawValue: stored.lastTransformRawValue,
-                    createdAt: loaded.modifiedAt ?? loaded.copiedAt,
-                    confidentialContentKey: stored.confidentialContentKey
+            var preRevertSnapshot: EncodedRevisionSnapshot?
+            var poppedSnapshots: [EncodedRevisionSnapshot] = []
+            do {
+                preRevertSnapshot = try EncodedRevisionSnapshot.encode(
+                    Self.makeRevisionSnapshot(
+                        of: loaded,
+                        sequence: bounds.maxSequence + 1,
+                        action: stored.lastAction ?? .edit,
+                        transformRawValue: stored.lastTransformRawValue,
+                        createdAt: loaded.modifiedAt ?? loaded.copiedAt,
+                        confidentialContentKey: stored.confidentialContentKey
+                    )
                 )
-            )
-            let poppedSnapshots = try popped.map { try EncodedRevisionSnapshot.encode($0) }
+                poppedSnapshots = try popped.map { try EncodedRevisionSnapshot.encode($0) }
+            } catch is RevisionBlobCodecError {
+                preRevertSnapshot = nil
+                poppedSnapshots = []
+            }
 
-            let remainingCount = bounds.count - popped.count
+            let remainingCount = bounds.count - rows.count
             let keepsModification = targetSequence > 0 && remainingCount > 0
             let plan = RevisionRestorePlan(
                 restoresBodyAndFormatting: true,
@@ -851,7 +969,7 @@ nonisolated extension GRDBHistoryStore {
                 lastAction: keepsModification ? target.summary.action : nil,
                 lastTransformRawValue: keepsModification ? target.summary.transformRawValue : nil,
                 insertingRevisions: [],
-                deletingSequences: popped.map(\.summary.sequence)
+                deletingSequences: try rows.map { try Self.integerColumn($0, "sequence") }
             )
             let restored = try self.restoreRevisionState(
                 in: db,
@@ -960,6 +1078,16 @@ nonisolated extension GRDBHistoryStore {
             }
             restored.sensitivity = target.summary.sensitivity
             restored.expiresAt = restored.isKeptByUser ? nil : target.summary.expiresAt
+            // A state that holds the body the item holds now does not take back
+            // protection the item gained after that state was recorded.
+            if Self.hasSameBody(current, restored) {
+                if current.sensitivity == .sensitive {
+                    restored.sensitivity = .sensitive
+                }
+                restored.expiresAt = restored.isKeptByUser
+                    ? nil
+                    : [current.expiresAt, restored.expiresAt].compactMap { $0 }.min()
+            }
             if restored.kind != .link || restored.contentKey != current.contentKey {
                 restored.linkPreviewDetails = Self.linkPreviewDetailsWithLiveFiles(plan.linkPreviewDetails)
             }
@@ -1022,20 +1150,6 @@ nonisolated extension GRDBHistoryStore {
     }
 
     // MARK: - Reads for export
-
-    /// Every revision of the item with its body, the original first, and the
-    /// action that made the item's current state.
-    func fetchRevisionSnapshots(for clipID: UUID) throws -> (
-        revisions: [ClipboardRevisionSnapshot],
-        lastAction: ClipboardModificationAction?,
-        lastTransformRawValue: String?
-    ) {
-        try withRead { db, keys in
-            let revisions = try self.hydrateRevisionSnapshots(in: db, clipID: clipID, keys: keys)
-            let stored = try Self.storedRevisionHeaderValues(in: db, idString: clipID.uuidString)
-            return (revisions, stored.lastAction, stored.lastTransformRawValue)
-        }
-    }
 
     func fetchExportableItemBundle(
         id clipID: UUID,

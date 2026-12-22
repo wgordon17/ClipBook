@@ -8502,7 +8502,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Leeren"
+            "value" : "Löschen"
           }
         },
         "en-GB" : {
@@ -17887,7 +17887,7 @@
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Se você mantê-lo, Histórico de modificações será definido como %@. Caso contrário, as versões originais e revisões importadas serão excluídas."
+            "value" : "Se você o mantiver, Histórico de modificações será definido como %@. Caso contrário, as versões originais e revisões importadas serão excluídas."
           }
         },
         "zh-Hans" : {
@@ -17933,7 +17933,7 @@
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Se você mantê-lo, Histórico de modificações será definido como %@. Caso contrário, as revisões intermediárias mais antigas serão excluídas e a versão original de cada item será mantida."
+            "value" : "Se você o mantiver, Histórico de modificações será definido como %@. Caso contrário, as revisões intermediárias mais antigas serão excluídas e a versão original de cada item será mantida."
           }
         },
         "zh-Hans" : {
@@ -19459,7 +19459,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "結合済み"
+            "value" : "マージ済み"
           }
         },
         "pt-BR" : {
@@ -25573,7 +25573,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元に戻す"
+            "value" : "復帰"
           }
         },
         "pt-BR" : {
@@ -25619,7 +25619,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "直前の変更を元に戻す"
+            "value" : "直前の状態に復帰"
           }
         },
         "pt-BR" : {
@@ -25711,7 +25711,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "オリジナルに戻す"
+            "value" : "オリジナルに復帰"
           }
         },
         "pt-BR" : {
@@ -25757,7 +25757,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元に戻す..."
+            "value" : "復帰..."
           }
         },
         "pt-BR" : {
@@ -30248,6 +30248,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此项目已保存的修改历史中包含敏感内容。清除后将永久删除所有已保存的版本，且无法撤销。"
+          }
+        }
+      }
+    },
+    "This item is too large to keep a saved version of it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Objekt ist zu groß, um eine gespeicherte Version davon aufzubewahren."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This item is too large to keep a saved version of it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este elemento es demasiado grande para conservar una versión guardada."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo elemento è troppo grande per conservarne una versione salvata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この項目は大きすぎるため、保存済みバージョンを保持できません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este item é grande demais para manter uma versão salva."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此项目过大，无法保留已保存的版本。"
           }
         }
       }

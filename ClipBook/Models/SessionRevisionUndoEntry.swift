@@ -2,9 +2,12 @@ import Foundation
 
 /// What one undo or redo step of an item's change holds for the session: the
 /// item before and after the change, and every revision body the step could
-/// bring back. All bodies are held compressed, so no text, HTML or RTF of an
-/// item sits in memory in the clear. A step belongs to one item, and the
-/// coordinator drops it when the item or the revisions it relies on go away.
+/// bring back. Bodies are held compressed, which keeps them small and does not
+/// protect them: a body that is short or does not compress is held as it is,
+/// and the titles and previews of the revisions are held as text. Nothing is
+/// encrypted in memory. A step that holds sensitive content has the buffers of
+/// its bodies overwritten when it is dropped. A step belongs to one item, and
+/// the coordinator drops it when the item or the revisions it relies on go away.
 struct SessionRevisionUndoEntry {
     enum Direction {
         case undo
@@ -164,9 +167,11 @@ struct SessionRevisionUndoEntry {
             || heldSnapshots.contains { $0.summary.isSensitive || $0.summary.sensitivity == .sensitive }
     }
 
-    /// Whether the step holds more revisions than `limit` keeps. A history
-    /// that is off keeps none, but a change made while it was off records no
-    /// revision, so such a step stays.
+    /// Whether the step holds more revisions after the original than `limit`
+    /// keeps. A history that is off keeps none, but a change made while it was
+    /// off records no revision, so such a step stays. Revisions are counted,
+    /// not their sequence numbers, which only grow and leave gaps as the
+    /// oldest revisions are deleted.
     func exceedsUndoLimit(_ limit: RevisionHistoryLimit) -> Bool {
         switch limit {
         case .unlimited:
@@ -177,17 +182,33 @@ struct SessionRevisionUndoEntry {
                 || !clearedRevisions.isEmpty
                 || !evictedRevisions.isEmpty
         case .originalOnly:
-            return holdsRevision(above: 0)
+            return heldRevisionCountAfterOriginal > 0
         case .revisions(let count):
-            return holdsRevision(above: count)
+            return heldRevisionCountAfterOriginal > max(count, 0)
         }
     }
 
-    private func holdsRevision(above sequence: Int) -> Bool {
-        if let recordedSequence, recordedSequence > sequence {
-            return true
+    private var heldRevisionCountAfterOriginal: Int {
+        heldSnapshots.filter { $0.summary.sequence > 0 }.count
+    }
+
+    /// Overwrites the bodies the step holds, for when the step is dropped. The
+    /// state after a change can share its buffers with the one before it. The
+    /// first of the two to be overwritten leaves a cleared copy of its own, and
+    /// the second then clears the buffers themselves.
+    mutating func zeroPayloads() {
+        previousSnapshot?.payload.zeroBytes()
+        postPayload?.zeroBytes()
+        preRevertSnapshot?.payload.zeroBytes()
+        for index in evictedRevisions.indices {
+            evictedRevisions[index].payload.zeroBytes()
         }
-        return heldSnapshots.contains { $0.summary.sequence > sequence }
+        for index in poppedRevisions.indices {
+            poppedRevisions[index].payload.zeroBytes()
+        }
+        for index in clearedRevisions.indices {
+            clearedRevisions[index].payload.zeroBytes()
+        }
     }
 
     // MARK: - Restoring
