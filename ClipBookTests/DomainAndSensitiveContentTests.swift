@@ -2127,11 +2127,6 @@ enum DomainAndSensitiveContentTests {
             let spoofed = Self.summary(preview: "invoice\u{202E}fdp.exe\u{2066}\u{200F}\nline\u{0007}two")
             let snippet = spoofed.displaySnippet(isItemHidden: false)
             #expect(snippet == "invoicefdp.exe linetwo")
-            let scalars = snippet?.unicodeScalars.map(\.value) ?? []
-            #expect(!scalars.contains(0x202E))
-            #expect(!scalars.contains(0x2066))
-            #expect(!scalars.contains(0x200F))
-            #expect(!scalars.contains(0x0007))
         }
 
         @Test

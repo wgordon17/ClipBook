@@ -1761,7 +1761,7 @@ enum PasteboardAndServicesTests {
 
         @Test
         @MainActor
-        func copyAndMergeIntoLinkClearsPreviewDetailsAndScrubsManagedLinkPreviewFiles() async throws {
+        func copyAndMergeIntoLinkClearsPreviewDetailsAndLeavesPreviewFilesToTheCoordinator() async throws {
             let previewPNG = try TestSupport.makePNGData(pixelWidth: 40, pixelHeight: 24, color: .systemTeal)
             let faviconPNG = try TestSupport.makePNGData(pixelWidth: 16, pixelHeight: 16, color: .systemOrange)
 
@@ -1835,8 +1835,8 @@ enum PasteboardAndServicesTests {
                 let storedMerged = try #require(try fixture.store.fetchAll().first { $0.id == linkID })
                 #expect(storedMerged.linkPreviewDetails == nil)
 
-                // A merge no longer reconciles managed files in the store: the
-                // coordinator scrubs the preview files of an item that stops being a link.
+                // The store leaves the preview files in place; the coordinator
+                // removes them once the item stops being a link.
                 #expect(FileManager.default.fileExists(atPath: previewURL.path))
                 #expect(FileManager.default.fileExists(atPath: faviconURL.path))
             }
@@ -1846,8 +1846,6 @@ enum PasteboardAndServicesTests {
     @Suite(.serialized)
     struct CopyAndMergeRevisionTests {
         private static let start = Date()
-        private static let rtf = Data("{\\rtf1\\ansi Formatted body}".utf8)
-        private static let html = "<p>Formatted <b>body</b></p>"
 
         @MainActor
         private static func makeHarness(
@@ -1900,11 +1898,6 @@ enum PasteboardAndServicesTests {
             await harness.clipboardMonitor.pollAndWaitForDelivery()
         }
 
-        @MainActor
-        private static func full(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> ClipboardItem {
-            try harness.historyStore.loadingContent(of: try #require(harness.currentItem(id)), scope: .full)
-        }
-
         // MARK: Merging
 
         @Test
@@ -1914,7 +1907,7 @@ enum PasteboardAndServicesTests {
             let harness = try Self.makeHarness(clock: clock)
             defer { harness.cleanup() }
             let item = ClipboardItem.fixture(
-                kind: .richText, text: "Formatted body", rtfData: Self.rtf, html: Self.html, copiedAt: Self.seedDate()
+                kind: .richText, text: "Formatted body", rtfData: TestSupport.formattedRTF, html: TestSupport.formattedHTML, copiedAt: Self.seedDate()
             )
             try harness.seedHistory([item])
             #expect(harness.currentItem(item.id)?.isContentLoaded == false)
@@ -1922,7 +1915,7 @@ enum PasteboardAndServicesTests {
             await Self.doubleCopy(harness, clock, "appended")
 
             #expect(harness.pasteboard.string(forType: .string) == "Formatted body appended")
-            let merged = try Self.full(harness, item.id)
+            let merged = try harness.fullItem(item.id)
             #expect(merged.text == "Formatted body appended")
             #expect(!merged.hasFormatting)
             #expect(merged.modifiedAt != nil)
@@ -1931,17 +1924,17 @@ enum PasteboardAndServicesTests {
             let bundle = try #require(try harness.historyStore.fetchExportableItemBundle(id: item.id, includesRevisions: true))
             #expect(bundle.revisions.count == 1)
             #expect(bundle.revisions[0].text == "Formatted body")
-            #expect(bundle.revisions[0].html == Self.html)
-            #expect(bundle.revisions[0].rtfData == Self.rtf)
+            #expect(bundle.revisions[0].html == TestSupport.formattedHTML)
+            #expect(bundle.revisions[0].rtfData == TestSupport.formattedRTF)
             #expect(bundle.lastAction == .copyAndMerge)
 
             harness.coordinator.undoHistoryChange()
-            let undone = try Self.full(harness, item.id)
+            let undone = try harness.fullItem(item.id)
             #expect(undone.text == "Formatted body")
-            #expect(undone.html == Self.html)
-            #expect(undone.rtfData == Self.rtf)
+            #expect(undone.html == TestSupport.formattedHTML)
+            #expect(undone.rtfData == TestSupport.formattedRTF)
             harness.coordinator.redoHistoryChange()
-            #expect(try Self.full(harness, item.id).text == "Formatted body appended")
+            #expect(try harness.fullItem(item.id).text == "Formatted body appended")
         }
 
         @Test
@@ -1957,13 +1950,13 @@ enum PasteboardAndServicesTests {
             await Self.doubleCopy(harness, clock, "tail")
 
             let merged = try #require(harness.currentItem(item.id))
-            #expect(try Self.full(harness, item.id).text == "merge target tail")
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
             #expect(merged.copiedAt > before.copiedAt)
             #expect(merged.copyCount > before.copyCount)
 
             harness.coordinator.undoHistoryChange()
             let undone = try #require(harness.currentItem(item.id))
-            #expect(try Self.full(harness, item.id).text == "merge target")
+            #expect(try harness.fullItem(item.id).text == "merge target")
             // Dates round-trip through SQLite as seconds since 1970, which can move
             // them by a fraction of a microsecond.
             #expect(abs(undone.copiedAt.timeIntervalSince(before.copiedAt)) < 0.001)
@@ -1971,7 +1964,7 @@ enum PasteboardAndServicesTests {
 
             harness.coordinator.redoHistoryChange()
             let redone = try #require(harness.currentItem(item.id))
-            #expect(try Self.full(harness, item.id).text == "merge target tail")
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
             #expect(abs(redone.copiedAt.timeIntervalSince(merged.copiedAt)) < 0.001)
             #expect(redone.copyCount == merged.copyCount)
         }
@@ -1997,7 +1990,7 @@ enum PasteboardAndServicesTests {
             #expect(warned)
             await PasteboardMonitor.deliveryOfCaptures()
             #expect(highlightCount == 1)
-            #expect(try Self.full(harness, item.id).text?.hasSuffix("if (x\u{202E}) {}") == true)
+            #expect(try harness.fullItem(item.id).text?.hasSuffix("if (x\u{202E}) {}") == true)
         }
 
         @Test(arguments: [RevisionHistoryLimit.revisions(10), .originalOnly, .off])
@@ -2013,7 +2006,7 @@ enum PasteboardAndServicesTests {
 
             await Self.doubleCopy(harness, clock, "private words", concealed: true)
 
-            let merged = try Self.full(harness, item.id)
+            let merged = try harness.fullItem(item.id)
             #expect(merged.text == "public words private words")
             #expect(merged.sensitivity == .sensitive)
             #expect((harness.pasteboard.types ?? []).contains(PasteboardReader.concealedType))
@@ -2021,23 +2014,23 @@ enum PasteboardAndServicesTests {
             #expect(rows.count == (limit == .off ? 0 : 1))
             if limit == .off {
                 harness.coordinator.undoHistoryChange()
-                #expect(try Self.full(harness, item.id).text == "public words")
+                #expect(try harness.fullItem(item.id).text == "public words")
                 harness.coordinator.redoHistoryChange()
-                #expect(try Self.full(harness, item.id).text == "public words private words")
+                #expect(try harness.fullItem(item.id).text == "public words private words")
                 return
             }
             #expect(rows.first?.sensitivity == .notSensitive)
             #expect(rows.first?.isSensitive == false)
 
             harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
-            let reverted = try Self.full(harness, item.id)
+            let reverted = try harness.fullItem(item.id)
             #expect(reverted.text == "public words")
             #expect(reverted.sensitivity == .notSensitive)
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.full(harness, item.id).text == "public words private words")
-            #expect(try Self.full(harness, item.id).sensitivity == .sensitive)
+            #expect(try harness.fullItem(item.id).text == "public words private words")
+            #expect(try harness.fullItem(item.id).sensitivity == .sensitive)
             harness.coordinator.redoHistoryChange()
-            #expect(try Self.full(harness, item.id).text == "public words")
+            #expect(try harness.fullItem(item.id).text == "public words")
         }
 
         // MARK: Interleaved changes
@@ -2089,7 +2082,7 @@ enum PasteboardAndServicesTests {
             #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
             #expect(harness.currentItem(item.id)?.modifiedAt != nil)
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.full(harness, item.id).text == "merge target")
+            #expect(try harness.fullItem(item.id).text == "merge target")
         }
 
         @Test
@@ -2126,7 +2119,7 @@ enum PasteboardAndServicesTests {
 
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
             #expect(harness.currentItem(item.id)?.sensitivity == .sensitive)
-            #expect(try Self.full(harness, item.id).text == "merge target tail")
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
         }
 
         @Test
@@ -2146,12 +2139,12 @@ enum PasteboardAndServicesTests {
 
             #expect(harness.coordinator.sessionUndoEntriesByToken.values.allSatisfy { $0.itemID != item.id })
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
-            #expect(try Self.full(harness, item.id).text == "after E2")
+            #expect(try harness.fullItem(item.id).text == "after E2")
 
             // No step is left that could put older text over the newer content.
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.full(harness, item.id).text == "after E2")
-            #expect(try Self.full(harness, item.id).text != "pre-E1 text")
+            #expect(try harness.fullItem(item.id).text == "after E2")
+            #expect(try harness.fullItem(item.id).text != "pre-E1 text")
             #expect(harness.currentItem(item.id) != nil)
         }
 
@@ -2214,7 +2207,7 @@ enum PasteboardAndServicesTests {
 
             await Self.doubleCopy(harness, clock, "extra note")
 
-            let merged = try Self.full(harness, link.id)
+            let merged = try harness.fullItem(link.id)
             #expect(merged.kind == .text)
             #expect(merged.linkPreviewDetails == nil)
             #expect(merged.text == "https://example.com/article extra note")

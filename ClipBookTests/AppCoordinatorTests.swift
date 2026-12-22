@@ -3718,7 +3718,7 @@ extension SharedProcessStateTests {
 extension SharedProcessStateTests {
     @Suite(.serialized)
     struct ItemRevisionUndoTests {
-        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let baseDate = TestSupport.referenceDate
 
         private static func textItem(_ text: String, at offset: TimeInterval) -> ClipboardItem {
             .fixture(kind: .text, text: text, copiedAt: baseDate.addingTimeInterval(offset))
@@ -4277,18 +4277,15 @@ extension SharedProcessStateTests {
 extension SharedProcessStateTests {
     @Suite(.serialized)
     struct ItemRevisionCoordinatorTests {
-        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let baseDate = TestSupport.referenceDate
 
         private static func textItem(_ text: String, at offset: TimeInterval = 100) -> ClipboardItem {
             .fixture(kind: .text, text: text, copiedAt: baseDate.addingTimeInterval(offset))
         }
 
-        private static let rtf = Data("{\\rtf1\\ansi Formatted body}".utf8)
-        private static let html = "<p>Formatted <b>body</b></p>"
-
         private static func richItem(at offset: TimeInterval = 100) -> ClipboardItem {
             .fixture(
-                kind: .richText, text: "Formatted body", rtfData: rtf, html: html,
+                kind: .richText, text: "Formatted body", rtfData: TestSupport.formattedRTF, html: TestSupport.formattedHTML,
                 copiedAt: baseDate.addingTimeInterval(offset)
             )
         }
@@ -4296,11 +4293,6 @@ extension SharedProcessStateTests {
         @MainActor
         private static func revisions(_ harness: TestCoordinatorHarness, _ item: ClipboardItem) throws -> [ClipboardRevisionSummary] {
             try harness.historyStore.fetchRevisions(for: item.id)
-        }
-
-        @MainActor
-        private static func fullItem(_ harness: TestCoordinatorHarness, _ item: ClipboardItem) throws -> ClipboardItem {
-            try harness.historyStore.loadingContent(of: try #require(harness.currentItem(item.id)), scope: .full)
         }
 
         @MainActor
@@ -4337,15 +4329,15 @@ extension SharedProcessStateTests {
 
             harness.coordinator.revertLastChange(for: current)
             #expect(harness.currentItem(item.id)?.title == nil)
-            #expect(try Self.fullItem(harness, item).text == "EDITED WORDS")
+            #expect(try harness.fullItem(item.id).text == "EDITED WORDS")
             #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
 
             harness.coordinator.revert(try #require(harness.currentItem(item.id)), toSequence: 1)
-            #expect(try Self.fullItem(harness, item).text == "edited words")
+            #expect(try harness.fullItem(item.id).text == "edited words")
             #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
 
             harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
-            let original = try Self.fullItem(harness, item)
+            let original = try harness.fullItem(item.id)
             #expect(original.text == "original words")
             #expect(original.modifiedAt == nil)
             #expect(original.revisionCount == nil)
@@ -4359,7 +4351,7 @@ extension SharedProcessStateTests {
             defer { harness.cleanup() }
             let shouting = Self.textItem("ALREADY UPPER")
             let rich = ClipboardItem.fixture(
-                kind: .richText, text: "ALREADY UPPER RICH", rtfData: Self.rtf, html: Self.html,
+                kind: .richText, text: "ALREADY UPPER RICH", rtfData: TestSupport.formattedRTF, html: TestSupport.formattedHTML,
                 copiedAt: Self.baseDate.addingTimeInterval(200)
             )
             try harness.seedHistory([shouting, rich])
@@ -4373,10 +4365,10 @@ extension SharedProcessStateTests {
                 #expect(try Self.revisions(harness, item).isEmpty)
                 #expect(harness.currentItem(item.id)?.modifiedAt == nil)
             }
-            let keptRich = try Self.fullItem(harness, rich)
+            let keptRich = try harness.fullItem(rich.id)
             #expect(keptRich.kind == .richText)
-            #expect(keptRich.html == Self.html)
-            #expect(keptRich.rtfData == Self.rtf)
+            #expect(keptRich.html == TestSupport.formattedHTML)
+            #expect(keptRich.rtfData == TestSupport.formattedRTF)
             #expect(harness.coordinator.undoGroupSlots.isEmpty)
         }
 
@@ -4427,7 +4419,7 @@ extension SharedProcessStateTests {
             harness.coordinator.undoHistoryChange()
 
             let undone = try #require(harness.currentItem(item.id))
-            #expect(try Self.fullItem(harness, item).text == "copy me")
+            #expect(try harness.fullItem(item.id).text == "copy me")
             #expect(undone.copyCount == copied.copyCount)
             // Dates round-trip through SQLite as seconds since 1970, which can move
             // them by a fraction of a microsecond.
@@ -4449,7 +4441,7 @@ extension SharedProcessStateTests {
 
             let reverted = try #require(harness.currentItem(item.id))
             #expect(reverted.searchRevision != edited.searchRevision)
-            #expect(try Self.fullItem(harness, item).text?.utf8.count == 12_000)
+            #expect(try harness.fullItem(item.id).text?.utf8.count == 12_000)
         }
 
         @Test
@@ -4469,10 +4461,10 @@ extension SharedProcessStateTests {
             #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
             harness.coordinator.undoHistoryChange()
             #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
-            #expect(try Self.fullItem(harness, item).text == "tagged text edited")
+            #expect(try harness.fullItem(item.id).text == "tagged text edited")
             harness.coordinator.redoHistoryChange()
             #expect(harness.currentItem(item.id)?.tagOrders == [tag.id: 6])
-            #expect(try Self.fullItem(harness, item).text == "tagged text")
+            #expect(try harness.fullItem(item.id).text == "tagged text")
         }
 
         // MARK: Rich text and pasteboard
@@ -4488,8 +4480,8 @@ extension SharedProcessStateTests {
 
             func expectFormatted(_ step: String) throws {
                 let formats = try Self.copiedFormats(harness, item)
-                #expect(formats.rtf == Self.rtf, "\(step)")
-                #expect(formats.html == Self.html, "\(step)")
+                #expect(formats.rtf == TestSupport.formattedRTF, "\(step)")
+                #expect(formats.html == TestSupport.formattedHTML, "\(step)")
             }
             func expectPlain(_ step: String, text: String) throws {
                 let formats = try Self.copiedFormats(harness, item)
@@ -4524,8 +4516,8 @@ extension SharedProcessStateTests {
 
             func expectFormatted(_ step: String) throws {
                 let formats = try Self.copiedFormats(harness, item)
-                #expect(formats.rtf == Self.rtf, "\(step)")
-                #expect(formats.html == Self.html, "\(step)")
+                #expect(formats.rtf == TestSupport.formattedRTF, "\(step)")
+                #expect(formats.html == TestSupport.formattedHTML, "\(step)")
             }
             harness.coordinator.rename(try #require(harness.currentItem(item.id)), title: "Renamed rich")
             #expect(harness.currentItem(item.id)?.title == "Renamed rich")
@@ -4787,13 +4779,13 @@ extension SharedProcessStateTests {
             harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
 
             #expect(harness.model.lastError == nil)
-            #expect(try Self.fullItem(harness, item).text == "small original")
+            #expect(try harness.fullItem(item.id).text == "small original")
             #expect(try Self.revisions(harness, item).isEmpty)
             #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
 
             // Neither the revert nor the step before it can be undone, so undo changes nothing.
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullItem(harness, item).text == "small original")
+            #expect(try harness.fullItem(item.id).text == "small original")
         }
 
         @Test
@@ -4827,12 +4819,12 @@ extension SharedProcessStateTests {
             #expect(try Self.revisions(harness, item).isEmpty)
             #expect(harness.currentItem(item.id)?.modifiedAt == nil)
             #expect(harness.currentItem(item.id)?.revisionCount == nil)
-            #expect(try Self.fullItem(harness, item).text == "clearable two")
+            #expect(try harness.fullItem(item.id).text == "clearable two")
 
             harness.coordinator.undoHistoryChange()
             #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
             #expect(harness.currentItem(item.id)?.modifiedAt != nil)
-            #expect(try Self.fullItem(harness, item).text == "clearable two")
+            #expect(try harness.fullItem(item.id).text == "clearable two")
 
             harness.coordinator.redoHistoryChange()
             #expect(try Self.revisions(harness, item).isEmpty)
@@ -4867,7 +4859,7 @@ extension SharedProcessStateTests {
             #expect(harness.coordinator.itemIDsHoldingSensitiveUndoState().isEmpty)
 
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullItem(harness, item).text == "redacted")
+            #expect(try harness.fullItem(item.id).text == "redacted")
             #expect(try Self.revisions(harness, item).isEmpty)
         }
 
@@ -4892,7 +4884,7 @@ extension SharedProcessStateTests {
 
             harness.coordinator.undoHistoryChange()
 
-            #expect(try Self.fullItem(harness, first).text == "first item")
+            #expect(try harness.fullItem(first.id).text == "first item")
             #expect(harness.currentItem(first.id)?.modifiedAt == nil)
             #expect(harness.currentItem(second.id) == nil)
         }
@@ -4909,13 +4901,13 @@ extension SharedProcessStateTests {
             harness.coordinator.editContent(item, text: "untracked edited")
             #expect(try Self.revisions(harness, item).isEmpty)
             #expect(harness.currentItem(item.id)?.modifiedAt != nil)
-            #expect(try Self.fullItem(harness, item).text == "untracked edited")
+            #expect(try harness.fullItem(item.id).text == "untracked edited")
 
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullItem(harness, item).text == "untracked")
+            #expect(try harness.fullItem(item.id).text == "untracked")
             #expect(try Self.revisions(harness, item).isEmpty)
             harness.coordinator.redoHistoryChange()
-            #expect(try Self.fullItem(harness, item).text == "untracked edited")
+            #expect(try harness.fullItem(item.id).text == "untracked edited")
         }
     }
 }
@@ -4924,7 +4916,7 @@ extension SharedProcessStateTests {
     @Suite(.serialized)
     struct ItemRevisionSecretTests {
         private typealias SQL = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
-        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let baseDate = TestSupport.referenceDate
         private static let secret = "private words one"
 
         private static func expiry() -> Date {
@@ -4933,7 +4925,7 @@ extension SharedProcessStateTests {
 
         @MainActor
         private static func dbURL(_ harness: TestCoordinatorHarness) -> URL {
-            harness.supportDirectory.appendingPathComponent("History.sqlite")
+            TestSupport.historyDatabaseURL(in: harness.supportDirectory)
         }
 
         @MainActor
@@ -5464,7 +5456,7 @@ extension SharedProcessStateTests {
     @Suite(.serialized)
     struct ItemRevisionArchiveCoordinatorTests {
         private typealias Revisions = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
-        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let baseDate = TestSupport.referenceDate
         private static let secretToken = ["sk", "-proj-", String(repeating: "aB3dE5fG", count: 4)].joined()
         private static let sensitiveWords = "private words one"
         private static let passphrase = "coordinator-archive-passphrase"
@@ -5540,7 +5532,7 @@ extension SharedProcessStateTests {
         @MainActor
         private static func revisionRows(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> Int {
             try Revisions.count(
-                at: harness.supportDirectory.appendingPathComponent("History.sqlite"),
+                at: TestSupport.historyDatabaseURL(in: harness.supportDirectory),
                 "clip_revisions",
                 where: "clipId = '\(id.uuidString)'"
             )

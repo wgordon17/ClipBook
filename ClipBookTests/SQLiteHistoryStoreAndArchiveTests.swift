@@ -5625,7 +5625,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         func freshStoreIsCurrentVersionWithRevisionTablesAndIndexes() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
                 try store.upsert(ClipboardItem.fixture(text: "fresh"))
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
 
                 #expect(GRDBHistoryStore.currentSchemaVersion == 6)
                 #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
@@ -5644,6 +5644,67 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
         }
 
+        /// The columns of the table, in order, with their types, null constraints and defaults.
+        static func columnDefinitions(at dbURL: URL, table: String) throws -> String? {
+            try queryText(at: dbURL, """
+                SELECT group_concat(definition, '|') FROM (
+                    SELECT cid || ':' || name || ':' || type || ':' || "notnull" || ':' || ifnull(dflt_value, '~') || ':' || pk
+                        AS definition
+                    FROM pragma_table_info('\(table)') ORDER BY cid
+                );
+                """)
+        }
+
+        /// The statements that created the revision tables and every index, by name.
+        static func revisionObjectStatements(at dbURL: URL) throws -> String? {
+            try queryText(at: dbURL, """
+                SELECT group_concat(statement, '|') FROM (
+                    SELECT name || '=' || ifnull(sql, '') AS statement FROM sqlite_master
+                    WHERE (type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs')) OR type = 'index'
+                    ORDER BY name
+                );
+                """)
+        }
+
+        @Test
+        func aFreshStoreAndAnInPlaceUpgradeFromV5DefineTheRevisionSchemaAlike() throws {
+            try TestSupport.withTemporaryDirectory { root in
+                let masterKey = SymmetricKey(size: .bits256)
+                var definitions: [(clips: String?, revisions: String?, blobs: String?, statements: String?)] = []
+                for name in ["Fresh", "Upgraded"] {
+                    let directory = root.appendingPathComponent(name, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(text: "schema parity"))
+                    seed.close()
+                    if name == "Upgraded" {
+                        try Self.downgradeToV5(at: dbURL)
+                        let upgraded = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                        #expect(upgraded.lockState == .unlocked)
+                        upgraded.close()
+                    }
+                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                    definitions.append((
+                        try Self.columnDefinitions(at: dbURL, table: "clips"),
+                        try Self.columnDefinitions(at: dbURL, table: "clip_revisions"),
+                        try Self.columnDefinitions(at: dbURL, table: "clip_revision_blobs"),
+                        try Self.revisionObjectStatements(at: dbURL)
+                    ))
+                }
+                let fresh = definitions[0]
+                let upgraded = definitions[1]
+                #expect(fresh.clips != nil)
+                #expect(fresh.clips == upgraded.clips)
+                #expect(fresh.revisions != nil)
+                #expect(fresh.revisions == upgraded.revisions)
+                #expect(fresh.blobs != nil)
+                #expect(fresh.blobs == upgraded.blobs)
+                #expect(fresh.statements != nil)
+                #expect(fresh.statements == upgraded.statements)
+            }
+        }
+
         @Test
         func inPlaceUpgradeFromV5KeepsDataAndGivesSensitiveRowsAConfidentialKey() throws {
             try TestSupport.withTemporaryDirectory { directory in
@@ -5652,7 +5713,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let plainID = UUID()
                 let secretID = UUID()
                 let secretText = ["sk", "-proj-", "UPGRADE_CANARY_", "1234567890abcdef"].joined()
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
 
                 do {
                     let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
@@ -5704,7 +5765,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let text = ["sk", "-proj-", "FORMATTED_CANARY_", "abcdef1234567890"].joined()
                 let html = "<p><b>\(text)</b></p>"
                 let rtf = Data("{\\rtf1\\ansi \(text)}".utf8)
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
 
                 do {
                     let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
@@ -5748,13 +5809,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     try seed.upsert(ClipboardItem.fixture(id: secretID, text: "promoted secret", sensitivity: .sensitive))
                     seed.close()
 
-                    let seedURL = seedDirectory.appendingPathComponent("History.sqlite")
+                    let seedURL = TestSupport.historyDatabaseURL(in: seedDirectory)
                     try Self.exec(at: seedURL, "PRAGMA journal_mode = DELETE;")
                     if startsAtV5 {
                         try Self.downgradeToV5(at: seedURL)
                     }
                     let migratingURL = directory.appendingPathComponent("History.v5.migrating.sqlite")
-                    let liveURL = directory.appendingPathComponent("History.sqlite")
+                    let liveURL = TestSupport.historyDatabaseURL(in: directory)
                     try FileManager.default.copyItem(at: seedURL, to: migratingURL)
                     #expect(try Self.queryInt(at: migratingURL, "PRAGMA user_version;") == (startsAtV5 ? 5 : 6))
 
@@ -5779,7 +5840,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 try seed.upsert(ClipboardItem.fixture(text: "future store"))
                 seed.close()
 
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 try Self.exec(at: dbURL, "PRAGMA journal_mode = DELETE; PRAGMA user_version = 7;")
                 let bytesBefore = try Data(contentsOf: dbURL)
                 let listingBefore = try Self.fileListing(in: directory)
@@ -5847,7 +5908,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let keys = ClipBookDerivedKeys(masterKey: masterKey)
                 let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
                 defer { store.close() }
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = ClipboardItem.fixture(text: "keep my columns")
                 let untouched = ClipboardItem.fixture(text: "no key yet")
                 try store.upsert(item)
@@ -5913,7 +5974,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func capturingTrashedContentClearsItsRevisionsBlobsAndHeaderColumns() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let trashed = ClipboardItem.fixture(text: "revive me")
                 let other = ClipboardItem.fixture(text: "another clip")
                 try store.upsert(trashed)
@@ -5954,7 +6015,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func deletingClipsCollectsOnlyBlobsNoRevisionStillReferences() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let first = ClipboardItem.fixture(text: "gc first")
                 let second = ClipboardItem.fixture(text: "gc second")
                 try store.upsert(first)
@@ -5996,7 +6057,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func clearKeepingFavoritesCollectsEveryUnreferencedBlobAndKeepsKeptRevisions() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let favorite = ClipboardItem.fixture(text: "kept favorite", isFavorite: true)
                 let plain = ClipboardItem.fixture(text: "plain loser")
                 try store.upsert(favorite)
@@ -6020,7 +6081,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         func openingTheStoreSweepsOrphanBlobsAndRecomputesRevisionHeaders() throws {
             try TestSupport.withTemporaryDirectory { directory in
                 let masterKey = SymmetricKey(size: .bits256)
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let mixed = ClipboardItem.fixture(text: "mixed revisions")
                 let sealedOnly = ClipboardItem.fixture(text: "sealed revision")
                 let clean = ClipboardItem.fixture(text: "clean revisions")
@@ -6119,7 +6180,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func fetchRevisionsOrdersLatestFirstAndMasksSealedRows() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = ClipboardItem.fixture(text: "revisions")
                 try store.upsert(item)
                 try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 0, title: "Plain title", preview: "Plain preview")
@@ -6152,7 +6213,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func fetchActiveItemHeaderReturnsHeadersOfActiveItemsOnly() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let active = ClipboardItem.fixture(text: "active header")
                 let trashed = ClipboardItem.fixture(text: "trashed header")
                 try store.upsert(active)
@@ -6221,7 +6282,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func redactedSecretRevisionIsSealedAndLeavesNoCanaryInTheDatabaseFiles() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let textCanary = ["sk", "-proj-", "REVCANARY_TEXT_", "0123456789abcdef"].joined()
                 let titleCanary = ["TITLE", "_REVCANARY_", "9876543210zyxwvu"].joined()
                 let htmlCanary = ["https://leak.example/", "REVCANARY_HREF_", "5566778899aabbcc"].joined()
@@ -6274,7 +6335,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             let bodyB = ["sk", "-proj-", "TAMPER_B_", "fedcba9876543210"].joined()
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let id = try seeded(store, bodyA)
                 #expect(try store.fetchExportableItemBundle(id: id, includesRevisions: true)?.revisions.count == 1)
 
@@ -6289,7 +6350,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let id = try seeded(store, bodyA)
                 // (b) a sealed row cannot be turned into a plain one.
                 try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 0 WHERE clipId = '\(id.uuidString)';")
@@ -6299,7 +6360,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let idA = try seeded(store, bodyA)
                 let idB = try seeded(store, bodyB)
                 // (c) a blob name moved from one clip to another does not verify.
@@ -6314,7 +6375,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let id = try seeded(store, bodyA)
                 // (c) the sensitivity of a sealed row is bound to it.
                 try Self.exec(at: dbURL, "UPDATE clip_revisions SET sensitivity = 'notSensitive' WHERE clipId = '\(id.uuidString)';")
@@ -6328,7 +6389,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func revertingRichTextRestoresBodyFormattingAndKeepsTagsFavoriteAndPlace() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let tag = try store.createTag(name: "Work", color: "#3B85ED")
                 let html = "<p>Rich <b>body</b></p>"
                 let rtf = Data("{\\rtf1\\ansi Rich body}".utf8)
@@ -6458,7 +6519,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             ]
             for (limit, mutations, expectedSequences) in cases {
                 try TestSupport.withTemporaryHistoryStore { store, directory in
-                    let dbURL = directory.appendingPathComponent("History.sqlite")
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
                     let item = ClipboardItem.fixture(text: "original text")
                     try store.upsert(item)
                     for step in 1...mutations {
@@ -6482,7 +6543,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func unchangedMutationWritesNothing() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = ClipboardItem.fixture(title: "Same", text: "same body")
                 try store.upsert(item)
                 let outcome = try Self.mutate(store, item.id) { $0.text = "same body" }
@@ -6503,7 +6564,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func bodiesAboveTheRevisionLimitAreChangedWithoutBeingRecorded() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = ClipboardItem.fixture(text: "small start")
                 try store.upsert(item)
                 let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
@@ -6524,7 +6585,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func sealedMergeRevisionsAreStoredRawWhileOtherSealedRevisionsAreCompressed() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let secret = ["sk", "-proj-", "MERGE_BLOB_", "0123456789abcdef"].joined()
                 let item = ClipboardItem.fixture(
                     text: String(repeating: "\(secret) padding padding ", count: 40), sensitivity: .sensitive
@@ -6554,7 +6615,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func plainRevisionBlobsAreCompressedAndSharedAcrossClipsAndAHealedBlobIsRewritten() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let html = String(repeating: "<p class=\"row\">shared formatting body</p>\n", count: 800)
                 #expect(html.utf8.count >= 32 * 1024)
                 func clip(_ text: String) throws -> ClipboardItem {
@@ -6638,7 +6699,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func exportableBundleIsNilForTrashedOrExpiringItems() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let live = ClipboardItem.fixture(text: "exportable")
                 let trashed = ClipboardItem.fixture(text: "trashed")
                 let expiring = ClipboardItem.fixture(text: "expiring")
@@ -6664,7 +6725,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             let corruptHash = String(repeating: "a", count: 300)
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "base", mutations: 4)
                 #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2, 3])
                 try Self.exec(at: dbURL, """
@@ -6684,7 +6745,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "base", mutations: 3)
                 try Self.exec(at: dbURL, """
                     UPDATE clip_revisions SET textHash = '\(corruptHash)'
@@ -6703,7 +6764,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func revertingAnItemWhoseBodyIsTooLargeToKeepStillRevertsAndReturnsNoSnapshot() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = ClipboardItem.fixture(text: "small start")
                 try store.upsert(item)
                 try Self.mutate(store, item.id) { $0.text = "small middle" }
@@ -6727,7 +6788,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func markingAnItemSensitiveStampsRevisionsThatWereAlreadySealedSoARevertKeepsItSensitive() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let secret = ["sk", "-proj-", "STAMP_CANARY_", "0123456789abcdef"].joined()
                 // The item says nothing about its sensitivity, so a revision that
                 // holds the secret is sealed without being stamped as sensitive.
@@ -6760,7 +6821,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         func openingTheStoreSealsPlainRevisionsOfSensitiveClipsAndRepairsTheirConfidentialKey() throws {
             try TestSupport.withTemporaryDirectory { directory in
                 let masterKey = SymmetricKey(size: .bits256)
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let textCanary = "SWEEPCANARY_TEXT_0123456789abcdef"
                 let titleCanary = "SWEEPCANARY_TITLE_fedcba9876543210"
                 let marked = ClipboardItem.fixture(title: titleCanary, text: textCanary)
@@ -6832,7 +6893,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func markingAnItemSensitiveSealsItsPlainRevisionsAndScrubsEarlierPlaintext() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let textCanary = "PLAINCANARY_TEXT_0123456789abcdef"
                 let titleCanary = "PLAINCANARY_TITLE_fedcba9876543210"
                 let htmlCanary = "PLAINCANARY_HTML_aabbccddeeff0011"
@@ -6875,7 +6936,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func sealingRevisionsPromotesTheEarliestSurvivorWhenTheOriginalIsUnreadable() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "seal me", mutations: 3)
                 #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
                 try Self.exec(at: dbURL, """
@@ -6902,7 +6963,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
             // Hydrating a sensitive revision needs confirmation, and nothing is deleted.
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: secret, sensitivity: .sensitive, mutations: 2)
                 #expect(throws: HistoryStoreError.requiresSensitiveConfirmation) {
                     _ = try store.clearRevisions(for: item.id, hydratingSnapshots: true)
@@ -6924,7 +6985,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
             // Hydrating plain revisions skips damaged ones and still deletes them.
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "plain clear", mutations: 3)
                 let damaged = "p:" + String(repeating: "0", count: 64)
                 try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(damaged)' WHERE sequence = 1;")
@@ -6942,7 +7003,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 (.revisions(2), [0, 4, 5]),
             ] {
                 try TestSupport.withTemporaryHistoryStore { store, directory in
-                    let dbURL = directory.appendingPathComponent("History.sqlite")
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
                     let item = try Self.seedRevised(store, mutations: 6)
                     #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2, 3, 4, 5])
                     let headers = try store.pruneRevisions(to: limit)
@@ -6956,7 +7017,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, mutations: 3)
                 #expect(try store.pruneRevisions(to: .unlimited).isEmpty)
                 let headers = try store.pruneRevisions(to: .off)
@@ -6992,7 +7053,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func purgingSensitiveRevisionsBatchesPastFiveHundredIDsAndPromotesTheOldestSurvivor() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let first = try Self.seedRevised(store, text: "first", mutations: 3)
                 let second = try Self.seedRevised(store, text: "second", mutations: 3)
                 let bystander = try Self.seedRevised(store, text: "bystander", mutations: 3)
@@ -7029,7 +7090,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func sharedPlainBlobsAreReclaimedOnceEveryClipHoldingThemIsDeleted() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let html = String(repeating: "<p class=\"row\">reclaimed formatting body</p>\n", count: 800)
                 let first = try Self.seedRevised(store, text: "one", kind: .richText, html: html, mutations: 1)
                 let second = try Self.seedRevised(store, text: "two", kind: .richText, html: html, mutations: 1)
@@ -7046,7 +7107,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func revisionExpiriesDriveTheNextExpiryAndCanBeCleared() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, mutations: 3)
                 let other = try Self.seedRevised(store, text: "other", mutations: 2)
                 #expect(try store.nextExpiryDate() == nil)
@@ -7070,7 +7131,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func purgingExpiredRevisionsKeepsTheClipPromotesTheOriginalAndClearsTheSensitiveFlag() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "expiring", mutations: 3)
                 let id = item.id.uuidString
                 try Self.exec(at: dbURL, """
@@ -7103,7 +7164,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func replacingRevisionsResequencesDenselySealsSensitiveSnapshotsAndWorksOnTrashedClips() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
-                let dbURL = directory.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let item = try Self.seedRevised(store, text: "replace me", mutations: 2)
                 try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_000_300))
                 let oldHash = try #require(try Self.queryText(at: dbURL, "SELECT textHash FROM clip_revisions WHERE sequence = 0;"))
@@ -7156,14 +7217,14 @@ extension SQLiteHistoryStoreAndArchiveTests {
             let secret = "private words one"
             func expiresAt(_ store: GRDBHistoryStore, _ directory: URL, _ id: UUID) throws -> Int? {
                 try Self.queryInt(
-                    at: directory.appendingPathComponent("History.sqlite"),
+                    at: TestSupport.historyDatabaseURL(in: directory),
                     "SELECT CAST(expiresAt AS INTEGER) FROM clips WHERE id = '\(id.uuidString)';"
                 )
             }
             func prepared(_ store: GRDBHistoryStore, _ directory: URL) throws -> UUID {
                 let item = ClipboardItem.fixture(text: secret, sensitivity: .sensitive)
                 try store.upsert(item)
-                try Self.exec(at: directory.appendingPathComponent("History.sqlite"), "UPDATE clips SET expiresAt = 4000000000 WHERE id = '\(item.id.uuidString)';")
+                try Self.exec(at: TestSupport.historyDatabaseURL(in: directory), "UPDATE clips SET expiresAt = 4000000000 WHERE id = '\(item.id.uuidString)';")
                 return item.id
             }
 
@@ -7212,6 +7273,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
         static func makeService(_ directory: URL) -> ClipBookArchiveService {
             ClipBookArchiveService(supportDirectory: directory, kdfIterations: testIterations, allowTestIterations: true)
+        }
+
+        /// A new folder named `name` in `workspace`, for a store or an archive service to use.
+        static func makeSupportDirectory(in workspace: URL, named name: String) throws -> URL {
+            let directory = workspace.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            return directory
         }
 
         static func permissions(of url: URL) throws -> Int {
@@ -7326,8 +7394,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
         /// The manifest, tags and history of a valid unencrypted archive holding one item.
         static func validBaseEntries(in workspace: URL) throws -> [CraftedEntry] {
-            let supportDirectory = workspace.appendingPathComponent("BaseSupport", isDirectory: true)
-            try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "BaseSupport")
             let store = makeStore(supportDirectory)
             defer { store.close() }
             let item = ClipboardItem.fixture(text: "crafted base item")
@@ -7502,8 +7569,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test(arguments: [false, true])
         func anItemWithMoreRevisionsThanAnImportTakesIsExportedTrimmedAndTheArchiveImportsAgain(encrypted: Bool) throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let item = ClipboardItem.fixture(text: "current body")
@@ -7529,8 +7595,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
                 )
 
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 let result = try Self.makeService(destSupport).import(
@@ -7591,7 +7656,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             } catch {
                 thrown = error
             }
-            let rows = try Revisions.count(at: destSupport.appendingPathComponent("History.sqlite"), "clip_revisions")
+            let rows = try Revisions.count(at: TestSupport.historyDatabaseURL(in: destSupport), "clip_revisions")
             return (thrown, try dest.fetchAll().count, rows)
         }
 
@@ -7685,8 +7750,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func encryptedExportsWriteFormatVersionThreeAndAVersionTwoArchiveStillImports() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let item = ClipboardItem.fixture(text: "version two body")
@@ -7759,8 +7823,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     try service.verifyPassphrase("not the passphrase", at: folder)
                 }
 
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 let result = try Self.makeService(destSupport).import(from: folder, into: dest, passphrase: passphrase)
@@ -7776,8 +7839,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test(arguments: [false, true])
         func singleFileExportIsPrivateCompactAndSmallerThanTheFolderForm(encrypted: Bool) throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
-                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
                 let store = Self.makeStore(supportDirectory)
                 defer { store.close() }
                 let body = String(repeating: "compressible clipboard text ", count: 6_000)
@@ -7859,14 +7921,12 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func exportPassingTheFolderOrFileLayoutReplacesTheOtherAndLeavesNoStagingSiblings() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
-                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
                 let store = Self.makeStore(supportDirectory)
                 defer { store.close() }
                 try store.upsert(ClipboardItem.fixture(text: "layout switch"))
                 let service = Self.makeService(supportDirectory)
-                let outputDirectory = workspace.appendingPathComponent("Out", isDirectory: true)
-                try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+                let outputDirectory = try Self.makeSupportDirectory(in: workspace, named: "Out")
                 let target = outputDirectory.appendingPathComponent("Archive.clipbookarchive")
 
                 try service.export(items: try store.fetchAll(), tags: [], to: target, containerFormat: .directoryBundle)
@@ -7882,8 +7942,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
                 #expect(try Self.listDirectory(outputDirectory) == ["Archive.clipbookarchive"])
                 #expect(try Self.listDirectory(supportDirectory).filter { $0.hasPrefix(".export-staging-") }.isEmpty)
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let destStore = Self.makeStore(destSupport)
                 defer { destStore.close() }
                 #expect(try Self.makeService(destSupport).import(from: target, into: destStore).itemCount == 1)
@@ -7972,8 +8031,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(fileManager.fileExists(atPath: staged.path))
 
                 // An export through the service is refused the same way.
-                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
-                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
                 let store = Self.makeStore(supportDirectory)
                 defer { store.close() }
                 try store.upsert(ClipboardItem.fixture(text: "link export"))
@@ -8109,8 +8167,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func revisionHistoryPrivacyMatrixStripsSensitiveRevisionsFromPlainArchivesAndKeepsThemSealedInEncryptedOnes() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let matrix = try Self.seedPrivacyMatrix(source, supportDirectory: sourceSupport)
@@ -8138,8 +8195,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(v1Revisions.contains("<b>one<\\/b>") || v1Revisions.contains("<b>one</b>"))
                 #expect(v1Revisions.contains("redacted first"))
 
-                let v1Support = workspace.appendingPathComponent("V1Dest", isDirectory: true)
-                try fileManager.createDirectory(at: v1Support, withIntermediateDirectories: true)
+                let v1Support = try Self.makeSupportDirectory(in: workspace, named: "V1Dest")
                 let v1Dest = Self.makeStore(v1Support)
                 defer { v1Dest.close() }
                 #expect(try Self.makeService(v1Support).import(from: v1URL, into: v1Dest).itemCount == 5)
@@ -8167,8 +8223,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     #expect(v2Bytes.range(of: Data(canary.utf8)) == nil, "\(canary) is cleartext in the v2 archive")
                 }
 
-                let v2Support = workspace.appendingPathComponent("V2Dest", isDirectory: true)
-                try fileManager.createDirectory(at: v2Support, withIntermediateDirectories: true)
+                let v2Support = try Self.makeSupportDirectory(in: workspace, named: "V2Dest")
                 let v2Dest = Self.makeStore(v2Support)
                 defer { v2Dest.close() }
                 #expect(try Self.makeService(v2Support).import(from: v2URL, into: v2Dest, passphrase: passphrase).itemCount == 5)
@@ -8195,7 +8250,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let v2Link = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.link.id, includesRevisions: true))
                 #expect(v2Link.revisions.first?.summary.title == Self.linkTitleCanary)
 
-                let dbURL = v2Support.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: v2Support)
                 var sensitivePattern: [String: [Bool]] = [:]
                 for (label, id) in [("text", matrix.text.id), ("html", matrix.html.id), ("image", matrix.image.id), ("link", matrix.link.id), ("plain", matrix.plain.id)] {
                     sensitivePattern[label] = try #require(try v2Dest.fetchExportableItemBundle(id: id, includesRevisions: true)).revisions.map(\.summary.isSensitive)
@@ -8226,8 +8281,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func droppingSensitiveRevisionsOnImportLeavesNoRowsAndNoBytesInTheDatabase() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let secret = Self.secretToken
@@ -8243,8 +8297,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let archiveURL = workspace.appendingPathComponent("Sensitive.clipbookarchive")
                 try Self.exportWithRevisions(source, ids: [item.id], service: Self.makeService(sourceSupport), to: archiveURL, passphrase: passphrase)
 
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 let result = try Self.makeService(destSupport).import(
@@ -8257,19 +8310,18 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let imported = try #require(try dest.fetchAll().first)
                 #expect(try dest.loadingContent(of: imported, scope: .full).text == "scrubbed")
                 #expect(imported.holdsSensitiveRevisionContent == false)
-                let dbURL = destSupport.appendingPathComponent("History.sqlite")
+                let dbURL = TestSupport.historyDatabaseURL(in: destSupport)
                 #expect(try Revisions.count(at: dbURL, "clip_revisions") == 0)
                 #expect(try Revisions.count(at: dbURL, "clip_revision_blobs") == 0)
                 dest.flushPendingFreePageRelease()
                 Self.expectNoPlaintext([secret], inDatabaseAt: destSupport)
 
                 // Without the flag the same archive keeps the sealed revision.
-                let keepSupport = workspace.appendingPathComponent("Keep", isDirectory: true)
-                try fileManager.createDirectory(at: keepSupport, withIntermediateDirectories: true)
+                let keepSupport = try Self.makeSupportDirectory(in: workspace, named: "Keep")
                 let keep = Self.makeStore(keepSupport)
                 defer { keep.close() }
                 _ = try Self.makeService(keepSupport).import(from: archiveURL, into: keep, passphrase: passphrase)
-                #expect(try Revisions.count(at: keepSupport.appendingPathComponent("History.sqlite"), "clip_revisions") == 1)
+                #expect(try Revisions.count(at: TestSupport.historyDatabaseURL(in: keepSupport), "clip_revisions") == 1)
             }
         }
 
@@ -8278,8 +8330,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func emptyAndNonArchiveFilesAreCorruptedNotMissing() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
-                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
                 let store = Self.makeStore(supportDirectory)
                 defer { store.close() }
                 let service = Self.makeService(supportDirectory)
@@ -8310,8 +8361,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let realBytes = try Data(contentsOf: realURL)
                 let truncatedURL = workspace.appendingPathComponent("Truncated.clipbookarchive")
                 try realBytes.prefix(realBytes.count / 2).write(to: truncatedURL)
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 var thrown: Error?
@@ -8398,10 +8448,8 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func launchSweepRemovesLeftoverStagingFoldersButNotLinksOrFiles() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let supportDirectory = workspace.appendingPathComponent("Support", isDirectory: true)
-                try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-                let outside = workspace.appendingPathComponent("Outside", isDirectory: true)
-                try fileManager.createDirectory(at: outside, withIntermediateDirectories: true)
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let outside = try Self.makeSupportDirectory(in: workspace, named: "Outside")
                 let sentinel = outside.appendingPathComponent("sentinel.txt")
                 try Data("keep me".utf8).write(to: sentinel)
 
@@ -8700,15 +8748,13 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func aFramedFolderArchiveImportsWithItsEncryptedImageReadableLocally() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
                 let folder = try Self.exportEncryptedFolder(in: workspace, name: "Framed", store: source, service: Self.makeService(sourceSupport))
 
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
@@ -8723,8 +8769,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func aFolderArchiveSealedEntirelyInTheLegacyLayoutStillImports() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
@@ -8763,8 +8808,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     #expect(bytes.prefix(8) == HistoryCrypto.archiveEntryMagic, "\(relative) should be a legacy entry")
                 }
 
-                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
-                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
                 let dest = Self.makeStore(destSupport)
                 defer { dest.close() }
                 let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
@@ -8782,8 +8826,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         @Test
         func importRefusesEntriesThatDeclareMoreThanTheCapOrExpandPastTheirDeclaredLength() throws {
             try TestSupport.withTemporaryDirectory { workspace in
-                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
-                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
                 let source = Self.makeStore(sourceSupport)
                 defer { source.close() }
                 try source.upsert(ClipboardItem.fixture(text: "tamper target"))

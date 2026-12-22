@@ -451,6 +451,11 @@ final class TestCoordinatorHarness {
         model.items.first { $0.id == id }
     }
 
+    /// The item with `id` as the model currently shows it, with its whole body loaded.
+    func fullItem(_ id: ClipboardItem.ID) throws -> ClipboardItem {
+        try historyStore.loadingContent(of: try #require(currentItem(id)), scope: .full)
+    }
+
     func trashedIDs() throws -> [ClipboardItem.ID] {
         try historyStore.fetchTrashedItems().map(\.id)
     }
@@ -479,6 +484,18 @@ final class TestCoordinatorHarness {
 }
 
 enum TestSupport {
+    /// A fixed moment that fixtures offset their copy times from.
+    static let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// The formatted body of the rich text items the revision suites use.
+    static let formattedRTF = Data("{\\rtf1\\ansi Formatted body}".utf8)
+    static let formattedHTML = "<p>Formatted <b>body</b></p>"
+
+    /// Where the history database of the store in `directory` lives.
+    static func historyDatabaseURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("History.sqlite", isDirectory: false)
+    }
+
     static let snapshotScale = 2
     /// Layer backing scale pinned for offscreen snapshots so layer-backed icons and SwiftUI views
     /// rasterize identically across 1x headless/external displays and 2x Retina displays.
