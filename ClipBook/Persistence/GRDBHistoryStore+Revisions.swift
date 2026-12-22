@@ -273,33 +273,6 @@ nonisolated extension GRDBHistoryStore {
         }
     }
 
-    /// Deletes the revisions a clip held before it went to the Trash, once a
-    /// new capture of its content brings it back, and clears the values the
-    /// revisions left on the row so the clip starts as an unmodified capture.
-    func resetRevisionStateOfRevivedClip(
-        in db: Database,
-        item: ClipboardItem,
-        keys: ClipBookDerivedKeys
-    ) throws -> ClipboardItem {
-        let idString = item.id.uuidString
-        let candidateHashes = try collectRevisionBlobHashes(in: db, clipIDStrings: [idString])
-        try db.execute(sql: "DELETE FROM clip_revisions WHERE clipId = ?", arguments: [idString])
-        let deletedRevisions = db.changesCount
-        try garbageCollectRevisionBlobs(in: db, candidateHashes: candidateHashes)
-        try db.execute(sql: """
-            UPDATE clips
-            SET modifiedAt = NULL, revisionCount = 0, hasSensitiveRevisions = 0,
-                lastAction = NULL, lastTransformRawValue = NULL, confidentialContentKey = ?
-            WHERE id = ?
-            """, arguments: [Self.confidentialContentKeyForInsert(of: item, keys: keys), idString])
-        if deletedRevisions > 0 {
-            markNeedsFreePageRelease()
-        }
-        var reset = item
-        reset.setRevisionMetadata(modifiedAt: nil, revisionCount: 0, hasSensitiveRevisions: false)
-        return reset
-    }
-
     // MARK: - Revision reads
 
     /// The revisions of the clip, the latest first, from the revision rows

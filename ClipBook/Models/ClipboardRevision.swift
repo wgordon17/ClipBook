@@ -291,14 +291,38 @@ nonisolated struct ClipboardRevisionCopyMetadata: Hashable, Sendable {
     var copyCount: Int
 }
 
+/// The stored state an item has to be in for an undo or a redo to apply. The
+/// step was recorded against that state, so an item that has changed since,
+/// through a change the step does not know about, is left as it is.
+nonisolated struct ClipboardRevisionExpectedState: Hashable, Sendable {
+    var storedContentKey: Data?
+    var modifiedAt: Date?
+    var revisionCount: Int?
+
+    init(of item: ClipboardItem) {
+        storedContentKey = item.storedContentKey
+        modifiedAt = item.modifiedAt
+        revisionCount = item.revisionCount
+    }
+
+    func matches(_ item: ClipboardItem) -> Bool {
+        storedContentKey == item.storedContentKey
+            && modifiedAt == item.modifiedAt
+            && revisionCount == item.revisionCount
+    }
+}
+
 /// What the store needs to put an item back in an earlier state, whether the
 /// user reverts it or undoes or redoes a change. `target` holds the state to
 /// return to, from which the kind, title, size, sensitivity, expiry and body
 /// are taken. It is nil when `restoresBodyAndFormatting` is false, and the
 /// store reads it only when that flag is true. Undoing or redoing the clearing
 /// of a non-sensitive change history carries only the cleared revisions.
+/// `expectedState` is the state the stored item has to be in, or the store
+/// restores nothing.
 nonisolated struct ClipboardRevisionRestoreRequest: Hashable, Sendable {
     var clipID: UUID
+    var expectedState: ClipboardRevisionExpectedState
     var restoresBodyAndFormatting: Bool
     var target: EncodedRevisionSnapshot?
     var linkPreviewDetails: LinkPreviewDetails?

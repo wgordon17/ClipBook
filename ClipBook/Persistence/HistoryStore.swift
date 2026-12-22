@@ -134,6 +134,11 @@ nonisolated protocol HistoryStore: Sendable {
         marksConfidentialContent: Bool,
         mutating mutate: (inout ClipboardItem) throws -> Void
     ) throws -> ClipMutationOutcome?
+    /// Whether the item's text, HTML or RTF is larger than a revision can hold,
+    /// so that a change to it, or a revert of it, could not be recorded. Read
+    /// from the sizes stored, without opening any body. It is false when there
+    /// is no such item.
+    func holdsBodyTooLargeToRecord(for clipID: UUID) throws -> Bool
     /// Puts the item back in the state of the revision at `targetSequence`, and
     /// removes that revision and every later one. Returns the state the item
     /// had and the revisions removed, so the revert can be undone, or nil when
@@ -147,7 +152,8 @@ nonisolated protocol HistoryStore: Sendable {
         convertingExternalAssets: Bool
     ) throws -> RevisionRevertResult?
     /// Puts an item back in the state a session's undo or redo holds. Returns
-    /// nil when the item is not in the history.
+    /// nil when the item is not in the history, or when it is no longer in the
+    /// state the request expects, which leaves it unchanged.
     func restoreMutationState(
         _ request: ClipboardRevisionRestoreRequest,
         convertingExternalAssets: Bool

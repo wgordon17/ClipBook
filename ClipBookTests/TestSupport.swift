@@ -305,6 +305,10 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
         )
     }
 
+    func holdsBodyTooLargeToRecord(for clipID: UUID) throws -> Bool {
+        try base.holdsBodyTooLargeToRecord(for: clipID)
+    }
+
     func revert(
         clipID: UUID,
         toSequence targetSequence: Int,

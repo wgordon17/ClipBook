@@ -4193,8 +4193,8 @@ extension SharedProcessStateTests {
 
             #expect(try harness.trashedIDs().isEmpty)
             let revived = try #require(harness.currentItem(item.id))
-            #expect(revived.modifiedAt == nil)
-            #expect(revived.revisionCount == nil)
+            #expect(revived.modifiedAt != nil)
+            #expect(revived.revisionCount == 1)
             #expect(Self.undoStepItemIDs(harness).isEmpty)
             #expect(try harness.fullItem(item.id).text == "Revival edited")
 
@@ -4202,7 +4202,8 @@ extension SharedProcessStateTests {
             harness.coordinator.undoHistoryChange()
             harness.coordinator.undoHistoryChange()
             #expect(try harness.fullItem(item.id).text == "Revival edited")
-            #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
+            // The item keeps its revisions, as Put Back does.
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
         }
 
         @Test
@@ -4797,7 +4798,10 @@ extension SharedProcessStateTests {
             #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
             harness.model.lastError = nil
 
-            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            // The revert is asked for first, as it would be on confirming the alert.
+            let oversized = try #require(harness.currentItem(item.id))
+            #expect(harness.coordinator.changeCannotBeRecorded(.revert(toSequence: 0), for: oversized))
+            harness.coordinator.applyTrackedChange(.revert(toSequence: 0), to: oversized, confirmed: true)
 
             #expect(harness.model.lastError == nil)
             #expect(try harness.fullItem(item.id).text == "small original")
@@ -4807,6 +4811,143 @@ extension SharedProcessStateTests {
             // Neither the revert nor the step before it can be undone, so undo changes nothing.
             harness.coordinator.undoHistoryChange()
             #expect(try harness.fullItem(item.id).text == "small original")
+        }
+
+        // MARK: Changes that cannot be recorded
+
+        @MainActor
+        private static func seedOversizedItem(_ harness: TestCoordinatorHarness) throws -> ClipboardItem {
+            let item = textItem("small original")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "small edited")
+            let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            _ = try harness.historyStore.applyTrackedMutation(
+                to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
+            ) { $0.text = huge }
+            harness.coordinator.loadHistory()
+            return try #require(harness.currentItem(item.id))
+        }
+
+        @Test
+        @MainActor
+        func aChangeThatCannotBeRecordedIsRecognizedBeforeItIsMade() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let small = Self.textItem("small body")
+            try harness.seedHistory([small])
+            let oversized = try Self.seedOversizedItem(harness)
+            let smallItem = try #require(harness.currentItem(small.id))
+
+            let changes: [AppCoordinator.TrackedChange] = [
+                .rename("Named"), .edit("replacement"), .transform(.upperCase), .revert(toSequence: 0)
+            ]
+            for change in changes {
+                #expect(harness.coordinator.changeCannotBeRecorded(change, for: oversized), "\(change)")
+                #expect(!harness.coordinator.changeCannotBeRecorded(change, for: smallItem), "\(change)")
+            }
+
+            // A small item is unrecordable when its new text is too large, and a blank edit never changes a revision.
+            let hugeText = String(repeating: "b", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            #expect(harness.coordinator.changeCannotBeRecorded(.edit(hugeText), for: smallItem))
+            #expect(!harness.coordinator.changeCannotBeRecorded(.edit("  \n"), for: oversized))
+        }
+
+        @Test
+        @MainActor
+        func theUnrecordableChangeAlertOffersContinueAndCancel() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+
+            let alert = harness.coordinator.makeUnrecordableChangeAlert()
+
+            #expect(alert.messageText == L10n.string("This change cannot be undone."))
+            #expect(alert.informativeText == L10n.string(
+                "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone."
+            ))
+            #expect(alert.buttons.map(\.title) == [L10n.string("Continue"), L10n.string("Cancel")])
+        }
+
+        @Test
+        @MainActor
+        func decliningAnUnrecordableChangeLeavesTheItemAndItsUndoStepsAlone() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let oversized = try Self.seedOversizedItem(harness)
+            let entriesBefore = harness.coordinator.sessionUndoEntriesByToken.count
+            let revisionsBefore = try harness.historyStore.fetchRevisions(for: oversized.id).map(\.sequence)
+
+            let changes: [AppCoordinator.TrackedChange] = [
+                .rename("Named"), .edit("replacement"), .transform(.upperCase), .revert(toSequence: 0)
+            ]
+            for change in changes {
+                harness.coordinator.applyTrackedChange(change, to: oversized, confirmed: false)
+            }
+
+            let current = try #require(harness.currentItem(oversized.id))
+            #expect(current.title == nil)
+            #expect(try harness.fullItem(oversized.id).text?.utf8.count == RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            #expect(try harness.historyStore.fetchRevisions(for: oversized.id).map(\.sequence) == revisionsBefore)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == entriesBefore)
+        }
+
+        @Test
+        @MainActor
+        func confirmingAnUnrecordableChangeMakesItWithoutAnUndoStepAndDropsOlderOnes() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let oversized = try Self.seedOversizedItem(harness)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            let revisionsBefore = try harness.historyStore.fetchRevisions(for: oversized.id).map(\.sequence)
+
+            harness.coordinator.applyTrackedChange(.rename("Named"), to: oversized, confirmed: true)
+
+            #expect(harness.model.lastError == nil)
+            #expect(harness.currentItem(oversized.id)?.title == "Named")
+            #expect(try harness.historyStore.fetchRevisions(for: oversized.id).map(\.sequence) == revisionsBefore)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(oversized.id)?.title == "Named")
+        }
+
+        @Test
+        @MainActor
+        func confirmingAnEditWhoseTextIsTooLargeToKeepMakesItWithoutAnUndoStep() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("small start")
+            try harness.seedHistory([item])
+            let hugeText = String(repeating: "c", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+            let current = try #require(harness.currentItem(item.id))
+
+            harness.coordinator.applyTrackedChange(.edit(hugeText), to: current, confirmed: true)
+
+            #expect(harness.model.lastError == nil)
+            #expect(try harness.fullItem(item.id).text?.utf8.count == hugeText.utf8.count)
+            #expect(try Self.revisions(harness, item).isEmpty)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func undoDoesNothingToAnItemThatChangedSinceTheStepAndDropsItsSteps() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("merge original")
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "merge edited")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+
+            // A merge the coordinator has not delivered yet changes the item behind the step's back.
+            _ = try harness.historyStore.applyTrackedMutation(
+                to: item.id, action: .copyAndMerge, transformRawValue: nil, limit: .unlimited, modifiedAt: Date()
+            ) { $0.text = "merge edited and merged" }
+            harness.coordinator.loadHistory()
+
+            harness.coordinator.undoHistoryChange()
+
+            #expect(try harness.fullItem(item.id).text == "merge edited and merged")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [1, 0])
         }
 
         @Test

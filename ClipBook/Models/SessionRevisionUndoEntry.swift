@@ -213,12 +213,16 @@ struct SessionRevisionUndoEntry {
     // MARK: - Restoring
 
     /// What the store needs to put the item in the state this step leads to
-    /// when it is undone or redone.
+    /// when it is undone or redone. The item has to be in the state the step
+    /// leaves it in the other way: the one after the change to undo it, the
+    /// one before the change to redo it.
     func restoreRequest(_ direction: Direction) -> ClipboardRevisionRestoreRequest {
+        let expectedState = ClipboardRevisionExpectedState(of: direction == .undo ? postItem : previousItem)
         switch (operation, direction) {
         case (.change, .undo):
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: true,
                 target: previousSnapshot,
                 linkPreviewDetails: previousItem.linkPreviewDetails,
@@ -232,6 +236,7 @@ struct SessionRevisionUndoEntry {
         case (.change, .redo):
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: true,
                 target: postSnapshot,
                 linkPreviewDetails: postItem.linkPreviewDetails,
@@ -246,6 +251,7 @@ struct SessionRevisionUndoEntry {
             let keepsModification = previousItem.modifiedAt != nil
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: true,
                 target: preRevertSnapshot,
                 linkPreviewDetails: previousItem.linkPreviewDetails,
@@ -261,6 +267,7 @@ struct SessionRevisionUndoEntry {
             let keepsModification = postItem.modifiedAt != nil
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: true,
                 target: target,
                 linkPreviewDetails: postItem.linkPreviewDetails,
@@ -274,6 +281,7 @@ struct SessionRevisionUndoEntry {
         case (.clear, .undo):
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: false,
                 target: nil,
                 linkPreviewDetails: nil,
@@ -287,6 +295,7 @@ struct SessionRevisionUndoEntry {
         case (.clear, .redo):
             return ClipboardRevisionRestoreRequest(
                 clipID: itemID,
+                expectedState: expectedState,
                 restoresBodyAndFormatting: false,
                 target: nil,
                 linkPreviewDetails: nil,

@@ -931,6 +931,21 @@ nonisolated extension GRDBHistoryStore {
         return storedKey
     }
 
+    /// A body is stored as a blob of its UTF-8 bytes, or sealed, which makes it
+    /// 29 bytes longer. The stored size is compared as it is, so a sealed body
+    /// that is within the cap by less than that counts as too large.
+    func holdsBodyTooLargeToRecord(for clipID: UUID) throws -> Bool {
+        try withRead { db, _ in
+            let cap = RevisionBlobCodec.defaultMaxOutputBytes
+            return try Bool.fetchOne(db, sql: """
+                SELECT EXISTS (
+                    SELECT 1 FROM clip_contents
+                    WHERE clipId = ? AND (length(text) > ? OR length(html) > ? OR length(rtf) > ?)
+                )
+                """, arguments: [clipID.uuidString, cap, cap, cap]) ?? false
+        }
+    }
+
     // MARK: - Revert and restore
 
     /// Puts the item back in the state of the revision at `targetSequence` and
@@ -1024,7 +1039,7 @@ nonisolated extension GRDBHistoryStore {
 
     /// Puts the item in the state of an undo or a redo, and replaces the
     /// revisions the request names. Returns nil when the item is not in the
-    /// history. A request that restores the body without saying what to
+    /// history or is not in the state the request expects. A request that restores the body without saying what to
     /// restore it to is refused.
     func restoreMutationState(
         _ request: ClipboardRevisionRestoreRequest,
@@ -1032,7 +1047,8 @@ nonisolated extension GRDBHistoryStore {
     ) throws -> ClipboardItem? {
         try withWrite { db, keys in
             guard let current = try self.fetchFullItemByID(in: db, id: request.clipID, keys: keys),
-                  current.deletedAt == nil else {
+                  current.deletedAt == nil,
+                  request.expectedState.matches(current) else {
                 return nil
             }
             let target: ClipboardRevisionSnapshot?

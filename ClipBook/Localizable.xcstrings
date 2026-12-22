@@ -30156,6 +30156,52 @@
         }
       }
     },
+    "This change cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Änderung kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This change cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este cambio no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questa modifica non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この変更は元に戻せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta alteração não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此更改无法撤销。"
+          }
+        }
+      }
+    },
     "This change needs confirmation because the item holds sensitive content." : {
       "localizations" : {
         "de" : {
@@ -30294,6 +30340,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此项目过大，无法保留已保存的版本。"
+          }
+        }
+      }
+    },
+    "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Objekt ist zu groß, um eine gespeicherte Version davon aufzubewahren. Wenn Sie fortfahren, wird die Änderung trotzdem vorgenommen, und weder sie noch die vorherigen Änderungen können rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este elemento es demasiado grande para conservar una versión guardada. Si continúa, el cambio se realizará de todos modos y ni él ni los cambios anteriores se podrán deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo elemento è troppo grande per conservarne una versione salvata. Se continui, la modifica verrà applicata comunque e né essa né le modifiche precedenti potranno essere annullate."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この項目は大きすぎるため、保存済みバージョンを保持できません。続けると、変更はそのまま行われ、この変更もそれ以前の変更も元に戻せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este item é grande demais para manter uma versão salva. Se continuar, a alteração será feita mesmo assim, e nem ela nem as alterações anteriores poderão ser desfeitas."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此项目过大，无法保留已保存的版本。如果继续，更改仍会进行，该更改及之前的更改都将无法撤销。"
           }
         }
       }

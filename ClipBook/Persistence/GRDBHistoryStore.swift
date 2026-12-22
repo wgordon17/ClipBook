@@ -536,8 +536,9 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
                 // An item that becomes sensitive through a copy seals the
                 // revisions it holds in the clear, as marking it does. A clip
-                // brought back from the Trash loses its revisions below.
-                if raisedToSensitive && !wasTrashed {
+                // brought back from the Trash keeps its revisions, as Put Back
+                // does.
+                if raisedToSensitive {
                     try self.markRevisionsSensitiveInTransaction(in: db, clipID: existingItem.id, keys: keys)
                 }
                 let saved = try self.persistUpsert(
@@ -553,7 +554,6 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                         arguments: [result.id.uuidString]
                     )
                     result.deletedAt = nil
-                    result = try self.resetRevisionStateOfRevivedClip(in: db, item: result, keys: keys)
                 }
                 return result
             }

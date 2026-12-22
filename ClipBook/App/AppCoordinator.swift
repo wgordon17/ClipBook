@@ -3191,10 +3191,94 @@ final class AppCoordinator: ObservableObject {
   }
 
   func rename(_ item: ClipboardItem, title: String?) {
+    requestTrackedChange(.rename(title), for: item)
+  }
+
+  func editContent(_ item: ClipboardItem, text: String) {
+    requestTrackedChange(.edit(text), for: item)
+  }
+
+  func transform(_ item: ClipboardItem, using transform: ClipboardTextTransform) {
+    requestTrackedChange(.transform(transform), for: item)
+  }
+
+  /// A change the user makes to an item that is kept as a revision, so that
+  /// it can be undone.
+  enum TrackedChange {
+    case rename(String?)
+    case edit(String)
+    case transform(ClipboardTextTransform)
+    case revert(toSequence: Int)
+  }
+
+  /// Makes the change at once, or asks first when it cannot be recorded, since
+  /// it could not be undone then.
+  private func requestTrackedChange(_ change: TrackedChange, for item: ClipboardItem) {
     guard allowsUsingHistoryItems() else {
       return
     }
 
+    guard changeCannotBeRecorded(change, for: item) else {
+      applyTrackedChange(change, to: item, confirmed: true)
+      return
+    }
+
+    presentOnHistoryWindow(makeUnrecordableChangeAlert()) { [weak self] response in
+      self?.applyTrackedChange(change, to: item, confirmed: response == .alertFirstButtonReturn)
+    }
+  }
+
+  /// Whether the change would leave nothing to undo it with: the body the item
+  /// holds, or the text an edit brings, is too large for a revision to hold.
+  /// Blank text moves the item to the Trash and changes no revision. A body
+  /// that cannot be read is left to the change itself to report.
+  func changeCannotBeRecorded(_ change: TrackedChange, for item: ClipboardItem) -> Bool {
+    guard item.kind.keepsBodyInRevision else {
+      return false
+    }
+
+    if case .edit(let text) = change {
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return false
+      }
+      if text.utf8.count > RevisionBlobCodec.defaultMaxOutputBytes {
+        return true
+      }
+    }
+    return (try? historyStore.holdsBodyTooLargeToRecord(for: item.id)) ?? false
+  }
+
+  func makeUnrecordableChangeAlert() -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = L10n.string("This change cannot be undone.")
+    alert.informativeText = L10n.string(
+      "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone."
+    )
+    alert.addButton(withTitle: L10n.string("Continue"))
+    alert.addButton(withTitle: L10n.string("Cancel"))
+    return alert
+  }
+
+  /// Makes the change once it is confirmed, when it needed to be.
+  func applyTrackedChange(_ change: TrackedChange, to item: ClipboardItem, confirmed: Bool) {
+    guard confirmed, allowsUsingHistoryItems() else {
+      return
+    }
+
+    switch change {
+    case .rename(let title):
+      applyRename(item, title: title)
+    case .edit(let text):
+      applyEdit(of: item, text: text)
+    case .transform(let transform):
+      applyTransform(of: item, using: transform)
+    case .revert(let sequence):
+      applyRevert(item, toSequence: sequence)
+    }
+  }
+
+  private func applyRename(_ item: ClipboardItem, title: String?) {
     applyPendingLinkPreviewModelUpdates()
     let newTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     let tagNamesByID = tagNamesByIDForMutation()
@@ -3208,11 +3292,7 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
-  func editContent(_ item: ClipboardItem, text: String) {
-    guard allowsUsingHistoryItems() else {
-      return
-    }
-
+  private func applyEdit(of item: ClipboardItem, text: String) {
     guard item.kind.canEditTextContent else {
       model.lastError = L10n.string("%@ cannot be edited.", item.kind.title)
       return
@@ -3243,11 +3323,7 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
-  func transform(_ item: ClipboardItem, using transform: ClipboardTextTransform) {
-    guard allowsUsingHistoryItems() else {
-      return
-    }
-
+  private func applyTransform(of item: ClipboardItem, using transform: ClipboardTextTransform) {
     applyPendingLinkPreviewModelUpdates()
     guard item.kind.canEditTextContent, item.hasTextContent else {
       model.lastError = L10n.string("%@ cannot be transformed.", item.kind.title)
@@ -3481,10 +3557,10 @@ final class AppCoordinator: ObservableObject {
   /// Puts the item back in the state of the revision, and deletes that
   /// revision and the ones after it.
   func revert(_ item: ClipboardItem, toSequence sequence: Int) {
-    guard allowsUsingHistoryItems() else {
-      return
-    }
+    requestTrackedChange(.revert(toSequence: sequence), for: item)
+  }
 
+  private func applyRevert(_ item: ClipboardItem, toSequence sequence: Int) {
     applyPendingLinkPreviewModelUpdates()
     do {
       let liveItem = resolvingPendingLinkPreviewUpdate(for: item)
@@ -5110,8 +5186,8 @@ extension AppCoordinator: PasteboardMonitorDelegate {
 
     let activeItem = model.items.first(where: { $0.id == item.id })
     let previous = activeItem ?? model.trashedItems.first(where: { $0.id == item.id })
-    // A copy that brought an item back from the Trash starts it over, so the
-    // steps it had before it was deleted no longer apply. Neither do the steps
+    // A copy that brought an item back from the Trash replaced its content, so
+    // the steps it had before it was deleted no longer apply. Neither do the steps
     // of an item the copy made more protected than they remember it: undoing
     // one would put the weaker protection back.
     if let activeItem {

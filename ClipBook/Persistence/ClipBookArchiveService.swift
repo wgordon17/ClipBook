@@ -568,16 +568,18 @@ nonisolated final class ClipBookArchiveService: Sendable {
                         try importSession.makeClipboardItem(from: archiveItem)
                     }
                     try historyStore.upsert(item)
-                    // Whatever revisions the stored item had described the
-                    // content the import replaced.
-                    let validated = validatedRevisionsByItemID[item.id] ?? ValidatedRevisions()
-                    _ = try historyStore.replaceRevisions(
-                        validated.snapshots,
-                        for: item.id,
-                        modifiedAt: validated.modifiedAt,
-                        lastAction: validated.lastAction,
-                        lastTransformRawValue: validated.lastTransformRawValue
-                    )
+                    // An archive item that carries revisions replaces the stored
+                    // item's. One that carries none leaves the stored item's
+                    // revisions as they are.
+                    if let validated = validatedRevisionsByItemID[item.id], !validated.snapshots.isEmpty {
+                        _ = try historyStore.replaceRevisions(
+                            validated.snapshots,
+                            for: item.id,
+                            modifiedAt: validated.modifiedAt,
+                            lastAction: validated.lastAction,
+                            lastTransformRawValue: validated.lastTransformRawValue
+                        )
+                    }
                     importedItemIDs.insert(item.id)
                     importedItemCount += 1
                     progress?(ClipBookArchiveProgress(completedItemCount: importedItemCount, totalItemCount: archiveItems.count))

@@ -1304,7 +1304,11 @@ enum AppModelAndLocalizationTests {
             "Keep the original copied content and recent edits, transforms, renames, and merges so items can be reverted.",
             "Create a compressed ClipBook archive containing history items, tags, and copied image assets.",
             "Include item modification history",
-            "Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing."
+            "Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing.",
+            "This item is too large to keep a saved version of it.",
+            "This change cannot be undone.",
+            "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone.",
+            "Continue"
         ]
 
         @Test

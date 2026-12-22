@@ -5972,7 +5972,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
-        func capturingTrashedContentClearsItsRevisionsBlobsAndHeaderColumns() throws {
+        func capturingTrashedContentKeepsItsRevisionsBlobsAndHeaderColumns() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
                 let dbURL = TestSupport.historyDatabaseURL(in: directory)
                 let trashed = ClipboardItem.fixture(text: "revive me")
@@ -5997,16 +5997,40 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let revived = try store.capture(ClipboardItem.fixture(text: "revive me"), updatesCopySequence: false)
                 #expect(revived.id == trashed.id)
                 #expect(revived.deletedAt == nil)
-                #expect(revived.modifiedAt == nil)
-                #expect(revived.revisionCount == nil)
-                #expect(revived.hasSensitiveRevisions == nil)
+                #expect(revived.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+                #expect(revived.revisionCount == 2)
+                #expect(revived.hasSensitiveRevisions == true)
 
                 let id = trashed.id.uuidString
-                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)'") == 2)
                 #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(other.id.uuidString)'") == 1)
-                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(revivedHash)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(revivedHash)'") == 1)
                 #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(sharedHash)'") == 1)
-                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND modifiedAt IS NULL AND revisionCount = 0 AND hasSensitiveRevisions = 0 AND lastAction IS NULL AND lastTransformRawValue IS NULL AND confidentialContentKey IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND modifiedAt = 1700000500 AND revisionCount = 2 AND hasSensitiveRevisions = 1 AND lastAction = 'edit' AND lastTransformRawValue = 'x' AND confidentialContentKey = X'AA'") == 1)
+            }
+        }
+
+        @Test
+        func capturingTrashedContentThatBecomesSensitiveSealsTheRevisionsItKeeps() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let trashed = ClipboardItem.fixture(text: "revive me original")
+                try store.upsert(trashed)
+                try Self.mutate(store, trashed.id) { $0.text = "revive me sealed" }
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(trashed.id.uuidString)' AND isEncrypted = 0") == 1)
+
+                var sensitiveCopy = ClipboardItem.fixture(text: "revive me sealed")
+                sensitiveCopy.sensitivity = .sensitive
+                let revived = try store.capture(sensitiveCopy, updatesCopySequence: false)
+
+                #expect(revived.id == trashed.id)
+                #expect(revived.deletedAt == nil)
+                #expect(revived.revisionCount == 1)
+                #expect(revived.hasSensitiveRevisions == true)
+                let id = trashed.id.uuidString
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)' AND isEncrypted = 1 AND isSensitive = 1") == 1)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND length(confidentialContentKey) = 32") == 1)
             }
         }
 
@@ -6583,6 +6607,32 @@ extension SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
+        func theStoreReportsABodyTooLargeToRecordFromItsStoredSize() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let cap = RevisionBlobCodec.defaultMaxOutputBytes
+                let small = ClipboardItem.fixture(text: "small body")
+                let atCap = ClipboardItem.fixture(text: String(repeating: "a", count: cap))
+                let overCap = ClipboardItem.fixture(text: String(repeating: "b", count: cap + 1))
+                let sealedOverCap = ClipboardItem.fixture(
+                    text: String(repeating: "c", count: cap + 1), sensitivity: .sensitive
+                )
+                let overCapFormatting = ClipboardItem.fixture(
+                    kind: .richText, text: "short", rtfData: Data(count: cap + 1), html: "<b>short</b>"
+                )
+                for item in [small, atCap, overCap, sealedOverCap, overCapFormatting] {
+                    try store.upsert(item)
+                }
+
+                #expect(try !store.holdsBodyTooLargeToRecord(for: small.id))
+                #expect(try !store.holdsBodyTooLargeToRecord(for: atCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: overCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: sealedOverCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: overCapFormatting.id))
+                #expect(try !store.holdsBodyTooLargeToRecord(for: UUID()))
+            }
+        }
+
+        @Test
         func sealedMergeRevisionsAreStoredRawWhileOtherSealedRevisionsAreCompressed() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
                 let dbURL = TestSupport.historyDatabaseURL(in: directory)
@@ -6669,26 +6719,38 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 live.tagOrders = [tag.id: 9]
                 try store.upsert(live)
 
-                func request(_ id: UUID, restoring: Bool = true, target: EncodedRevisionSnapshot? = previousSnapshot) -> ClipboardRevisionRestoreRequest {
+                func request(
+                    _ id: UUID,
+                    expecting expected: ClipboardItem,
+                    restoring: Bool = true,
+                    target: EncodedRevisionSnapshot? = previousSnapshot
+                ) -> ClipboardRevisionRestoreRequest {
                     ClipboardRevisionRestoreRequest(
-                        clipID: id, restoresBodyAndFormatting: restoring, target: target,
+                        clipID: id, expectedState: ClipboardRevisionExpectedState(of: expected),
+                        restoresBodyAndFormatting: restoring, target: target,
                         linkPreviewDetails: nil, targetCopyMetadata: nil, modifiedAt: nil,
                         lastAction: nil, lastTransformRawValue: nil, insertingRevisions: [], deletingSequences: [0]
                     )
                 }
-                let restored = try #require(try store.restoreMutationState(request(item.id), convertingExternalAssets: false))
+                let restored = try #require(try store.restoreMutationState(
+                    request(item.id, expecting: update.item), convertingExternalAssets: false
+                ))
                 #expect(restored.tagOrders == [tag.id: 9])
                 #expect(restored.modifiedAt == nil)
                 #expect(try store.loadingContent(of: restored, scope: .body).text == "undo me")
 
                 #expect(throws: RevisionBlobCodecError.corruptedData) {
-                    _ = try store.restoreMutationState(request(item.id, target: nil), convertingExternalAssets: false)
+                    _ = try store.restoreMutationState(
+                        request(item.id, expecting: restored, target: nil), convertingExternalAssets: false
+                    )
                 }
-                #expect(try store.restoreMutationState(request(item.id, restoring: false, target: nil), convertingExternalAssets: false) != nil)
+                #expect(try store.restoreMutationState(
+                    request(item.id, expecting: restored, restoring: false, target: nil), convertingExternalAssets: false
+                ) != nil)
 
-                #expect(try store.restoreMutationState(request(UUID()), convertingExternalAssets: false) == nil)
+                #expect(try store.restoreMutationState(request(UUID(), expecting: restored), convertingExternalAssets: false) == nil)
                 try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_001_000))
-                #expect(try store.restoreMutationState(request(item.id), convertingExternalAssets: false) == nil)
+                #expect(try store.restoreMutationState(request(item.id, expecting: restored), convertingExternalAssets: false) == nil)
                 #expect(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false) == nil)
                 #expect(try store.applyTrackedMutation(
                     to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Self.tick
@@ -6975,10 +7037,31 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
         }
 
+        @Test
+        func restoreMutationStateLeavesAnItemThatChangedSinceTheStepWasRecorded() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "before")
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "after" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                try Self.mutate(store, item.id, action: .copyAndMerge) { $0.text = "after merged" }
+
+                #expect(try store.restoreMutationState(Self.undoRequest(of: update), convertingExternalAssets: false) == nil)
+                let live = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(try store.loadingContent(of: live, scope: .body).text == "after merged")
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1])
+            }
+        }
+
         /// The request that undoes the change.
         static func undoRequest(of update: TrackedMutationUpdate) -> ClipboardRevisionRestoreRequest {
             ClipboardRevisionRestoreRequest(
                 clipID: update.item.id,
+                expectedState: ClipboardRevisionExpectedState(of: update.item),
                 restoresBodyAndFormatting: true,
                 target: update.previousSnapshot,
                 linkPreviewDetails: nil,
@@ -8492,6 +8575,81 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 defer { keep.close() }
                 _ = try Self.makeService(keepSupport).import(from: archiveURL, into: keep, passphrase: passphrase)
                 #expect(try Revisions.count(at: TestSupport.historyDatabaseURL(in: keepSupport), "clip_revisions") == 1)
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithoutHistoryKeepsTheRevisionsOfTheMatchingLocalItem() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                let item = ClipboardItem.fixture(text: "plain start")
+                try store.upsert(item)
+
+                // The default export carries no revisions.
+                let archiveURL = workspace.appendingPathComponent("Plain.clipbookarchive")
+                _ = try Self.makeService(support).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    loadBundle: { try store.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+                )
+
+                // The item is modified afterwards, and one of its revisions is sealed.
+                try Revisions.mutate(store, item.id) { $0.text = Self.secretToken }
+                try Revisions.mutate(store, item.id) { $0.text = "plain end" }
+                let dbURL = TestSupport.historyDatabaseURL(in: support)
+                let revisionRowsBefore = try Revisions.count(at: dbURL, "clip_revisions")
+                let sealedRowsBefore = try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1")
+                let headerBefore = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(revisionRowsBefore == 2)
+                #expect(sealedRowsBefore == 1)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == revisionRowsBefore)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1") == sealedRowsBefore)
+                let headerAfter = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(headerAfter.modifiedAt == headerBefore.modifiedAt)
+                #expect(headerAfter.revisionCount == headerBefore.revisionCount)
+                #expect(headerAfter.hasSensitiveRevisions == headerBefore.hasSensitiveRevisions)
+                #expect(try store.fetchRevisions(for: item.id).map(\.sequence) == [1, 0])
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithHistoryReplacesTheRevisionsOfTheMatchingLocalItem() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                let item = ClipboardItem.fixture(text: "archived start")
+                try store.upsert(item)
+                try Revisions.mutate(store, item.id) { $0.text = "archived middle" }
+                try Revisions.mutate(store, item.id) { $0.text = "archived end" }
+                let archiveURL = workspace.appendingPathComponent("History.clipbookarchive")
+                _ = try Self.exportWithRevisions(
+                    store, ids: [item.id], service: Self.makeService(support), to: archiveURL, passphrase: nil
+                )
+                let archivedRevisions = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+
+                // The local item now has a different history.
+                _ = try store.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "local only")],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_002_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                #expect(try store.fetchRevisions(for: item.id).count == 1)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                let imported = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(imported.map(\.text) == archivedRevisions.map(\.text))
+                #expect(imported.count == archivedRevisions.count)
+                #expect(!imported.contains { $0.text == "local only" })
             }
         }
 
