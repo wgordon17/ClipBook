@@ -4440,7 +4440,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     }
                     if relPath != "manifest.json" {
                         #expect(relPath.hasSuffix(".enc"))
-                        #expect(rawData.prefix(HistoryCrypto.archiveEntryMagic.count) == HistoryCrypto.archiveEntryMagic)
+                        #expect(rawData.prefix(HistoryCrypto.archiveEntryMagicV3.count) == HistoryCrypto.archiveEntryMagicV3)
                         #expect(rawData.range(of: pngMagic) == nil, "PNG magic leaked into \(relPath)")
                         #expect(rawData.range(of: icoMagic) == nil, "ICO magic leaked into \(relPath)")
                     }
@@ -7251,11 +7251,14 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(Self.isDirectory(folderURL))
                 #expect(try Self.permissions(of: folderURL) == 0o700)
                 let folderBytes = Self.totalRegularFileBytes(under: folderURL)
+                let plaintextBytes = try store.fetchAll().reduce(0) { $0 + (try store.loadingContent(of: $1, scope: .full).text?.utf8.count ?? 0) }
+                #expect(plaintextBytes > 400_000)
+                // Both layouts compress the compressible payload well below its raw size.
+                #expect(singleBytes.count < plaintextBytes / 4)
                 if encrypted {
-                    // Ciphertext does not compress, so the packed file only has to stay close to the folder's size.
-                    #expect(singleBytes.count <= folderBytes + folderBytes / 100)
-                } else {
-                    #expect(singleBytes.count < folderBytes / 4)
+                    #expect(folderBytes < plaintextBytes / 4)
+                    // Entries are compressed before they are sealed, so the packed file is the folder's size plus framing.
+                    #expect(singleBytes.count <= folderBytes + 2_048)
                 }
 
                 #expect(try service.inspect(at: singleURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 2 : 1, isEncrypted: encrypted))
@@ -7882,6 +7885,395 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(fileManager.fileExists(atPath: sentinel.path))
                 #expect(fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(fileName).path))
                 #expect(fileManager.fileExists(atPath: unrelated.path))
+            }
+        }
+
+        // MARK: Framed archive entries
+
+        struct EntryKit {
+            var key = SymmetricKey(size: .bits256)
+            var archiveID = UUID()
+            var manifestDigest = Data(SHA256.hash(data: Data("manifest".utf8)))
+            var path = "history.json.enc"
+
+            func seal(_ plaintext: Data) throws -> Data {
+                try HistoryCrypto.sealArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
+            }
+
+            func sealLegacy(_ plaintext: Data) throws -> Data {
+                try HistoryCrypto.sealLegacyArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
+            }
+
+            func open(_ blob: Data, maxOutputBytes: Int = HistoryCrypto.maxArchiveEntryPlaintextBytes, willProduceOutput: ((Int) throws -> Void)? = nil) throws -> Data {
+                try HistoryCrypto.openArchiveEntry(
+                    blob,
+                    key: key,
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: path,
+                    maxOutputBytes: maxOutputBytes,
+                    willProduceOutput: willProduceOutput
+                )
+            }
+
+            /// Seals a hand-built frame under the framed layout.
+            func sealFrame(tag: UInt8, declaredLength: UInt64, payload: Data) throws -> Data {
+                var frame = Data([tag])
+                withUnsafeBytes(of: declaredLength.bigEndian) { frame.append(contentsOf: $0) }
+                frame.append(payload)
+                return try sealRawFrame(frame)
+            }
+
+            func sealRawFrame(_ frame: Data) throws -> Data {
+                let aad = try HistoryCrypto.archiveEntryAAD(
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: path,
+                    entryEncoding: HistoryCrypto.archiveEntryEncodingFramed
+                )
+                let box = try AES.GCM.seal(frame, using: key, authenticating: aad)
+                return HistoryCrypto.archiveEntryMagicV3 + (try #require(box.combined))
+            }
+
+            func relabeled(_ blob: Data, from: Data, to: Data) -> Data {
+                to + blob.dropFirst(from.count)
+            }
+        }
+
+        @Test
+        func framedEntriesRoundTripEmptyTinyCompressibleAndIncompressiblePayloads() throws {
+            let kit = EntryKit()
+            var generator = SystemRandomNumberGenerator()
+            let random = Data((0..<100_000).map { _ in UInt8.random(in: 0...255, using: &generator) })
+            let compressible = Data(String(repeating: "abcdefgh", count: 20_000).utf8)
+            let payloads: [(String, Data)] = [
+                ("empty", Data()),
+                ("oneByte", Data([0x41])),
+                ("belowCompressionThreshold", Data("short text".utf8)),
+                ("compressible", compressible),
+                ("incompressible", random),
+            ]
+            for (label, plaintext) in payloads {
+                let sealed = try kit.seal(plaintext)
+                #expect(sealed.prefix(HistoryCrypto.archiveEntryMagicV3.count) == HistoryCrypto.archiveEntryMagicV3, "\(label)")
+                #expect(try kit.open(sealed) == plaintext, "\(label)")
+                // The sealed form is the magic, a 12-byte nonce, the 9-byte frame header, the payload and a 16-byte tag.
+                let overhead = HistoryCrypto.archiveEntryMagicV3.count + 12 + HistoryCrypto.archiveEntryFrameHeaderLength + 16
+                if label == "compressible" {
+                    #expect(sealed.count < plaintext.count / 20, "compressible entry was not compressed")
+                } else {
+                    #expect(sealed.count == overhead + plaintext.count, "\(label) should be stored raw")
+                }
+            }
+        }
+
+        @Test
+        func entryRelabeledUnderTheOtherLayoutsMagicFailsAuthentication() throws {
+            let kit = EntryKit()
+            let plaintext = Data(String(repeating: "relabel me ", count: 500).utf8)
+            let framed = try kit.seal(plaintext)
+            let legacy = try kit.sealLegacy(plaintext)
+            #expect(legacy.prefix(HistoryCrypto.archiveEntryMagic.count) == HistoryCrypto.archiveEntryMagic)
+
+            let framedAsLegacy = kit.relabeled(framed, from: HistoryCrypto.archiveEntryMagicV3, to: HistoryCrypto.archiveEntryMagic)
+            let legacyAsFramed = kit.relabeled(legacy, from: HistoryCrypto.archiveEntryMagic, to: HistoryCrypto.archiveEntryMagicV3)
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(framedAsLegacy) }
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(legacyAsFramed) }
+
+            // Entries are also bound to their path, and unrelabeled ones still open.
+            #expect(try kit.open(framed) == plaintext)
+            #expect(try kit.open(legacy) == plaintext)
+            var elsewhere = kit
+            elsewhere.path = "tags.json.enc"
+            #expect(throws: HistoryStoreError.authenticationFailed) { try elsewhere.open(framed) }
+        }
+
+        @Test
+        func legacyEntriesSealedWithTheOlderLayoutStillOpenIncludingEmptyOnes() throws {
+            let kit = EntryKit()
+            for plaintext in [Data(), Data([0x01]), Data(String(repeating: "legacy ", count: 1_000).utf8)] {
+                let legacy = try kit.sealLegacy(plaintext)
+                #expect(legacy.count == HistoryCrypto.archiveEntryMagic.count + 12 + plaintext.count + 16)
+                #expect(try kit.open(legacy) == plaintext)
+            }
+        }
+
+        @Test
+        func framesWithAnUnknownTagOrTooFewBytesAreRejected() throws {
+            let kit = EntryKit()
+            let compressed = try RevisionBlobCodec.encodeBody(Data(String(repeating: "z", count: 4_000).utf8)).bytes
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 2, declaredLength: 3, payload: Data("abc".utf8)))
+            }
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 0xFF, declaredLength: 4_000, payload: compressed))
+            }
+            for short in [Data(), Data([0]), Data([0, 0, 0, 0, 0, 0, 0, 0])] {
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    try kit.open(try kit.sealRawFrame(short))
+                }
+            }
+            // A length that does not match the payload is refused as well.
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 0, declaredLength: 50, payload: Data("abc".utf8)))
+            }
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 1, declaredLength: 10, payload: Data([0x62, 0x76, 0x78, 0x2D])))
+            }
+        }
+
+        @Test
+        func aDeclaredLengthOverTheCapOrABombPastItsDeclaredLengthFailsBeforeItIsKept() throws {
+            let kit = EntryKit()
+
+            // Declared over the cap: refused from the frame header alone.
+            let overCap = UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes) + 1
+            let overCapEntry = try kit.sealFrame(tag: 0, declaredLength: overCap, payload: Data("tiny".utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(overCapEntry) }
+            let hugeEntry = try kit.sealFrame(tag: 1, declaredLength: UInt64.max, payload: Data("tiny".utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(hugeEntry) }
+
+            // A caller's tighter cap applies to the declared length too.
+            let honest = try kit.seal(Data(String(repeating: "q", count: 20_000).utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(honest, maxOutputBytes: 1_000) }
+
+            // A payload that expands past what the frame declares is stopped before the excess is added.
+            let bomb = try RevisionBlobCodec.encodeBody(Data(repeating: 0, count: 8 * 1024 * 1024))
+            #expect(bomb.compression == .lzfse)
+            #expect(bomb.bytes.count < 200_000)
+            let bombEntry = try kit.sealFrame(tag: UInt8(bomb.compression.rawValue), declaredLength: 4_096, payload: bomb.bytes)
+            var largestOutput = 0
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(bombEntry) { size in largestOutput = max(largestOutput, size) }
+            }
+            #expect(largestOutput <= 4_096)
+
+            // A bomb under a lower declared length is refused the same way when it understates by a little.
+            let nearMiss = try kit.sealFrame(tag: UInt8(bomb.compression.rawValue), declaredLength: UInt64(8 * 1024 * 1024 - 1), payload: bomb.bytes)
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(nearMiss) }
+        }
+
+        // MARK: Legacy and tampered encrypted archives
+
+        struct EncryptedFolder {
+            var url: URL
+            var passphrase: String
+            var archiveID: UUID
+            var manifestDigest: Data
+            var key: SymmetricKey
+
+            func rewriteEntry(_ relativePath: String, _ transform: (Data) throws -> Data) throws {
+                let fileURL = url.appendingPathComponent(relativePath)
+                let opened = try HistoryCrypto.openArchiveEntry(
+                    Data(contentsOf: fileURL),
+                    key: key,
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: relativePath
+                )
+                try transform(opened).write(to: fileURL)
+            }
+
+            func sealed(_ plaintext: Data, at relativePath: String, legacy: Bool) throws -> Data {
+                legacy
+                    ? try HistoryCrypto.sealLegacyArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
+                    : try HistoryCrypto.sealArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
+            }
+        }
+
+        static func exportEncryptedFolder(
+            in workspace: URL,
+            name: String,
+            store: GRDBHistoryStore,
+            service: ClipBookArchiveService
+        ) throws -> EncryptedFolder {
+            let passphrase = "framed-archive-passphrase"
+            let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+            try service.export(
+                items: try store.fetchAll(),
+                tags: try store.fetchTags(),
+                to: url,
+                passphrase: passphrase,
+                containerFormat: .directoryBundle,
+                loadItem: { try store.loadingContent(of: $0, scope: .full) }
+            )
+            let manifestBytes = try Data(contentsOf: url.appendingPathComponent("manifest.json"))
+            let manifest = try ClipBookArchiveService.makeDecoder().decode(ClipBookArchiveManifest.self, from: manifestBytes)
+            let encryption = try #require(manifest.encryption)
+            let keys = try HistoryCrypto.deriveArchiveKeys(
+                passphrase: passphrase,
+                salt: try #require(Data(base64Encoded: encryption.saltBase64)),
+                iterations: encryption.iterations,
+                archiveID: encryption.archiveID,
+                allowTestIterations: true
+            )
+            return EncryptedFolder(
+                url: url,
+                passphrase: passphrase,
+                archiveID: encryption.archiveID,
+                manifestDigest: Data(SHA256.hash(data: manifestBytes)),
+                key: keys.aeadKey
+            )
+        }
+
+        static func seedTextAndImage(_ store: GRDBHistoryStore, supportDirectory: URL) throws -> (text: ClipboardItem, imageID: UUID, png: Data) {
+            let imagesDirectory = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+            try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
+            let tag = try store.createTag(name: "FramedTag", color: "#336699")
+            let text = ClipboardItem.fixture(text: String(repeating: "framed archive text ", count: 400), tags: [tag.id])
+            try store.upsert(text)
+            let imageID = UUID()
+            let png = try TestSupport.makePNGData(pixelWidth: 24, pixelHeight: 24, color: .systemTeal)
+            let imageURL = imagesDirectory.appendingPathComponent("\(imageID.uuidString).png")
+            try png.write(to: imageURL)
+            _ = try store.saveAndReconcileItem(
+                ClipboardItem.fixture(id: imageID, kind: .image, text: nil, assetPath: imageURL.path, sensitivity: .sensitive),
+                convertingExternalAssets: true
+            )
+            return (text, imageID, png)
+        }
+
+        @Test
+        func aFramedFolderArchiveImportsWithItsEncryptedImageReadableLocally() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
+                let folder = try Self.exportEncryptedFolder(in: workspace, name: "Framed", store: source, service: Self.makeService(sourceSupport))
+
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                #expect(result.itemCount == 2)
+                let importedImage = try #require(try dest.fetchAll().first { $0.id == seeded.imageID })
+                let imagePath = try #require(importedImage.assetPath)
+                #expect(URL(fileURLWithPath: imagePath).pathExtension == "enc")
+                #expect(try ImageAssetStore.readAssetData(at: URL(fileURLWithPath: imagePath), role: .image, ownerClipID: seeded.imageID, requiresEncryption: true) == seeded.png)
+            }
+        }
+
+        @Test
+        func aFolderArchiveSealedEntirelyInTheLegacyLayoutStillImports() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
+                let folder = try Self.exportEncryptedFolder(in: workspace, name: "Legacy", store: source, service: Self.makeService(sourceSupport))
+
+                // Every sealed entry written now uses the framed layout.
+                var encryptedPaths: [String] = []
+                for case let fileURL as URL in try #require(fileManager.enumerator(at: folder.url, includingPropertiesForKeys: nil)) where fileURL.pathExtension == "enc" {
+                    let relative = String(fileURL.resolvingSymlinksInPath().path.dropFirst(folder.url.resolvingSymlinksInPath().path.count + 1))
+                    encryptedPaths.append(relative)
+                    #expect(try Data(contentsOf: fileURL).prefix(8) == HistoryCrypto.archiveEntryMagicV3)
+                }
+                #expect(encryptedPaths.contains("history.json.enc"))
+                #expect(encryptedPaths.contains { $0.hasPrefix("assets/images/") })
+
+                // Rewrite each entry in the layout older archives use, then the history that lists the assets' digests.
+                var digests: [String: String] = [:]
+                for relative in encryptedPaths where relative != "history.json.enc" {
+                    try folder.rewriteEntry(relative) { plaintext in
+                        try folder.sealed(plaintext, at: relative, legacy: true)
+                    }
+                    if relative.hasPrefix("assets/") {
+                        digests[relative] = ContentDigest.sha256(try Data(contentsOf: folder.url.appendingPathComponent(relative)))
+                    }
+                }
+                // rewriteEntry opens the old bytes as framed entries and stores whatever the closure returns.
+                try folder.rewriteEntry("history.json.enc") { plaintext in
+                    var payload = try ClipBookArchiveService.makeDecoder().decode(ClipBookEncryptedHistoryPayload.self, from: plaintext)
+                    for (relative, digest) in digests {
+                        payload.expectedAssets[relative] = digest
+                    }
+                    return try folder.sealed(ClipBookArchiveService.makeEncoder().encode(payload), at: "history.json.enc", legacy: true)
+                }
+                for relative in encryptedPaths {
+                    let bytes = try Data(contentsOf: folder.url.appendingPathComponent(relative))
+                    #expect(bytes.prefix(8) == HistoryCrypto.archiveEntryMagic, "\(relative) should be a legacy entry")
+                }
+
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                #expect(result.itemCount == 2)
+                #expect(result.tagCount == 1)
+                let importedText = try #require(try dest.fetchAll().first { $0.id == seeded.text.id })
+                #expect(try dest.loadingContent(of: importedText, scope: .full).text == seeded.text.text)
+                let importedImage = try #require(try dest.fetchAll().first { $0.id == seeded.imageID })
+                let imagePath = try #require(importedImage.assetPath)
+                #expect(URL(fileURLWithPath: imagePath).pathExtension == "enc")
+                #expect(try ImageAssetStore.readAssetData(at: URL(fileURLWithPath: imagePath), role: .image, ownerClipID: seeded.imageID, requiresEncryption: true) == seeded.png)
+            }
+        }
+
+        @Test
+        func importRefusesEntriesThatDeclareMoreThanTheCapOrExpandPastTheirDeclaredLength() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                try source.upsert(ClipboardItem.fixture(text: "tamper target"))
+                let service = Self.makeService(sourceSupport)
+
+                func forgedImport(name: String, tag: UInt8, declaredLength: UInt64, payload: Data) throws -> Error? {
+                    let folder = try Self.exportEncryptedFolder(in: workspace, name: name, store: source, service: service)
+                    var kit = EntryKit()
+                    kit.key = folder.key
+                    kit.archiveID = folder.archiveID
+                    kit.manifestDigest = folder.manifestDigest
+                    kit.path = "history.json.enc"
+                    try kit.sealFrame(tag: tag, declaredLength: declaredLength, payload: payload)
+                        .write(to: folder.url.appendingPathComponent("history.json.enc"))
+
+                    let destSupport = workspace.appendingPathComponent("Dest-\(name)", isDirectory: true)
+                    try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                    let dest = Self.makeStore(destSupport)
+                    defer { dest.close() }
+                    var thrown: Error?
+                    do {
+                        _ = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                    } catch {
+                        thrown = error
+                    }
+                    #expect(try dest.fetchAll().isEmpty, "\(name) imported items")
+                    return thrown
+                }
+
+                let overCap = try forgedImport(
+                    name: "OverCap",
+                    tag: 0,
+                    declaredLength: UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes) + 1,
+                    payload: Data("[]".utf8)
+                )
+                #expect(overCap as? ClipBookArchiveError == .archiveLimitExceeded)
+
+                let bomb = try RevisionBlobCodec.encodeBody(Data(repeating: 0x20, count: 4 * 1024 * 1024))
+                let expanded = try forgedImport(
+                    name: "Bomb",
+                    tag: UInt8(bomb.compression.rawValue),
+                    declaredLength: 1_024,
+                    payload: bomb.bytes
+                )
+                if case .corruptedEncryptedArchive("history.json.enc")? = expanded as? ClipBookArchiveError {
+                } else {
+                    Issue.record("bomb import threw \(String(describing: expanded))")
+                }
+
+                let unknownTag = try forgedImport(name: "UnknownTag", tag: 9, declaredLength: 2, payload: Data("[]".utf8))
+                if case .corruptedEncryptedArchive("history.json.enc")? = unknownTag as? ClipBookArchiveError {
+                } else {
+                    Issue.record("unknown tag import threw \(String(describing: unknownTag))")
+                }
             }
         }
     }

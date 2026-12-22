@@ -19,22 +19,34 @@ nonisolated enum RevisionBlobCodec {
     static func encode(
         _ data: Data
     ) throws -> (compression: RevisionBlobCompression, bytes: Data, sha256Hex: String, rawByteLength: Int) {
-        guard data.count <= defaultMaxOutputBytes else {
-            throw RevisionBlobCodecError.outputLimitExceeded
-        }
-        let digest = ContentDigest.sha256(data)
-        guard data.count >= rawThreshold, let compressed = try compress(data), compressed.count < data.count else {
-            return (.raw, data, digest, data.count)
-        }
-        return (.lzfse, compressed, digest, data.count)
+        let body = try encodeBody(data)
+        return (body.compression, body.bytes, ContentDigest.sha256(data), data.count)
     }
 
+    /// Compresses `data` when that makes it smaller and keeps it as it is
+    /// otherwise.
+    static func encodeBody(
+        _ data: Data,
+        maxInputBytes: Int = defaultMaxOutputBytes
+    ) throws -> (compression: RevisionBlobCompression, bytes: Data) {
+        guard data.count <= maxInputBytes else {
+            throw RevisionBlobCodecError.outputLimitExceeded
+        }
+        guard data.count >= rawThreshold, let compressed = try compress(data), compressed.count < data.count else {
+            return (.raw, data)
+        }
+        return (.lzfse, compressed)
+    }
+
+    /// `willProduceOutput` is called with the size the output would reach
+    /// before each chunk is added to it, so a caller can refuse the chunk.
     static func decode(
         bytes: Data,
         compression: RevisionBlobCompression,
         expectedRawByteLength: Int? = nil,
         expectedSHA256Hex: String? = nil,
-        maxOutputBytes: Int = defaultMaxOutputBytes
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        willProduceOutput: ((Int) throws -> Void)? = nil
     ) throws -> Data {
         let output: Data
         switch compression {
@@ -42,9 +54,10 @@ nonisolated enum RevisionBlobCodec {
             guard bytes.count <= maxOutputBytes else {
                 throw RevisionBlobCodecError.outputLimitExceeded
             }
+            try willProduceOutput?(bytes.count)
             output = bytes
         case .lzfse:
-            output = try decompress(bytes, maxOutputBytes: maxOutputBytes)
+            output = try decompress(bytes, maxOutputBytes: maxOutputBytes, willProduceOutput: willProduceOutput)
         }
         if let expectedRawByteLength, output.count != expectedRawByteLength {
             throw RevisionBlobCodecError.lengthMismatch
@@ -85,7 +98,11 @@ nonisolated enum RevisionBlobCodec {
         return exceedsInput ? nil : compressed
     }
 
-    private static func decompress(_ bytes: Data, maxOutputBytes: Int) throws -> Data {
+    private static func decompress(
+        _ bytes: Data,
+        maxOutputBytes: Int,
+        willProduceOutput: ((Int) throws -> Void)?
+    ) throws -> Data {
         var offset = bytes.startIndex
         let filter: InputFilter<Data>
         do {
@@ -112,6 +129,7 @@ nonisolated enum RevisionBlobCodec {
             guard accumulated.count + chunk.count <= maxOutputBytes else {
                 throw RevisionBlobCodecError.outputLimitExceeded
             }
+            try willProduceOutput?(accumulated.count + chunk.count)
             accumulated.append(chunk)
         }
     }

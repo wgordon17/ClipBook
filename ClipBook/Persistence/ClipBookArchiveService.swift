@@ -178,7 +178,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
     static let encryptedFormatVersion = 2
 
     // The most an archive may ask of memory and disk when it is read.
-    static let maxArchiveEntryBytes: UInt64 = 256 * 1024 * 1024
+    static let maxArchiveEntryBytes = UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes)
     static let maxTotalExtractedBytes: UInt64 = 1024 * 1024 * 1024
     static let maxArchiveHeaderCount = 100_000
     static let maxManifestBytes: UInt64 = 1024 * 1024
@@ -763,6 +763,26 @@ nonisolated final class ClipBookArchiveService: Sendable {
         }
     }
 
+    /// Seals an entry of an encrypted archive. An entry over the per-entry cap
+    /// is reported as the archive being too large.
+    private static func sealEntry(
+        _ plaintext: Data,
+        context: ArchiveEncryptionContext,
+        relativePath: String
+    ) throws -> Data {
+        do {
+            return try HistoryCrypto.sealArchiveEntry(
+                plaintext,
+                key: context.keys.aeadKey,
+                archiveID: context.archiveID,
+                manifestDigest: context.manifestDigest,
+                relativePath: relativePath
+            )
+        } catch RevisionBlobCodecError.outputLimitExceeded {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+    }
+
     private static func writeEncryptedArchiveMetadataFiles(
         tags: [ClipBookArchiveTag],
         historyPlaintext: inout Data,
@@ -770,11 +790,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
         to stagedArchiveURL: URL,
         encoder: JSONEncoder
     ) throws {
-        let sealedTags = try HistoryCrypto.sealArchiveEntry(
+        let sealedTags = try sealEntry(
             try encoder.encode(tags),
-            key: encryptionContext.keys.aeadKey,
-            archiveID: encryptionContext.archiveID,
-            manifestDigest: encryptionContext.manifestDigest,
+            context: encryptionContext,
             relativePath: "tags.json.enc"
         )
         try writePrivateFile(
@@ -782,11 +800,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
             to: stagedArchiveURL.appendingPathComponent("tags.json.enc", isDirectory: false)
         )
 
-        let sealedHistory = try HistoryCrypto.sealArchiveEntry(
+        let sealedHistory = try sealEntry(
             historyPlaintext,
-            key: encryptionContext.keys.aeadKey,
-            archiveID: encryptionContext.archiveID,
-            manifestDigest: encryptionContext.manifestDigest,
+            context: encryptionContext,
             relativePath: "history.json.enc"
         )
         if !historyPlaintext.isEmpty {
@@ -1066,11 +1082,9 @@ nonisolated final class ClipBookArchiveService: Sendable {
         ) throws -> ExportedAssetReference {
             let fileName = "\(defaultStem).enc"
             let relativePath = "assets/\(archiveSubdirectory)/\(fileName)"
-            let sealedBytes = try HistoryCrypto.sealArchiveEntry(
+            let sealedBytes = try ClipBookArchiveService.sealEntry(
                 rawBytes,
-                key: context.keys.aeadKey,
-                archiveID: context.archiveID,
-                manifestDigest: context.manifestDigest,
+                context: context,
                 relativePath: relativePath
             )
             let destinationURL = destinationDirectory.appendingPathComponent(fileName, isDirectory: false)
@@ -1439,6 +1453,41 @@ nonisolated final class ClipBookArchiveService: Sendable {
         return archiveKeys
     }
 
+    /// Opens a sealed entry within the per-entry cap. The bytes a compressed
+    /// entry grows to beyond its sealed size are charged to the cumulative
+    /// budget before each chunk is kept, since the sealed size has been
+    /// charged already.
+    private func openSealedEntry(
+        _ sealedBytes: Data,
+        relativePath: String,
+        context: ArchiveEncryptionContext,
+        readBudget: ArchiveReadBudget
+    ) throws -> Data {
+        var chargedBytes = sealedBytes.count
+        do {
+            return try HistoryCrypto.openArchiveEntry(
+                sealedBytes,
+                key: context.keys.aeadKey,
+                archiveID: context.archiveID,
+                manifestDigest: context.manifestDigest,
+                relativePath: relativePath,
+                maxOutputBytes: Int(Self.maxArchiveEntryBytes),
+                willProduceOutput: { outputBytes in
+                    if outputBytes > chargedBytes {
+                        try readBudget.consume(UInt64(outputBytes - chargedBytes))
+                        chargedBytes = outputBytes
+                    }
+                }
+            )
+        } catch let error as ClipBookArchiveError {
+            throw error
+        } catch RevisionBlobCodecError.outputLimitExceeded {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        } catch {
+            throw ClipBookArchiveError.corruptedEncryptedArchive(relativePath)
+        }
+    }
+
     func readAndOpenEncryptedJSON<T: Decodable>(
         _ type: T.Type,
         in archiveURL: URL,
@@ -1460,17 +1509,12 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 relativePath: relativePath,
                 readBudget: readBudget
             )
-            do {
-                return try HistoryCrypto.openArchiveEntry(
-                    sealedBytes,
-                    key: context.keys.aeadKey,
-                    archiveID: context.archiveID,
-                    manifestDigest: context.manifestDigest,
-                    relativePath: relativePath
-                )
-            } catch {
-                throw ClipBookArchiveError.corruptedEncryptedArchive(relativePath)
-            }
+            return try openSealedEntry(
+                sealedBytes,
+                relativePath: relativePath,
+                context: context,
+                readBudget: readBudget
+            )
         }()
         do {
             return try decoder.decode(type, from: decryptedBytes)
@@ -1503,18 +1547,12 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 relativePath: relativePath,
                 readBudget: readBudget
             )
-            let decryptedBytes: Data
-            do {
-                decryptedBytes = try HistoryCrypto.openArchiveEntry(
-                    sealedBytes,
-                    key: encryptionContext.keys.aeadKey,
-                    archiveID: encryptionContext.archiveID,
-                    manifestDigest: encryptionContext.manifestDigest,
-                    relativePath: relativePath
-                )
-            } catch {
-                throw ClipBookArchiveError.corruptedEncryptedArchive(relativePath)
-            }
+            let decryptedBytes = try openSealedEntry(
+                sealedBytes,
+                relativePath: relativePath,
+                context: encryptionContext,
+                readBudget: readBudget
+            )
             return ImportedAssetPayload(bytes: decryptedBytes, preferredExtension: preferredExtension)
         } else {
             guard let sourceURL = try validateContainedRegularFile(
@@ -2553,11 +2591,13 @@ nonisolated final class ClipBookArchiveService: Sendable {
         try ImageAssetStore.writeExclusivePrivateFile(data, to: destinationURL, sync: sync)
     }
 
-    /// Puts the staged file or folder in place of whatever is at the destination,
-    /// keeping its permissions. `FileManager.replaceItemAt` does neither, and it
-    /// cannot replace a file with a folder or a folder with a file, which is
-    /// what an archive written in the other layout is. A symbolic link at the
-    /// destination is refused. The displaced item is removed securely.
+    /// Puts the staged file or folder in place of whatever is at the destination.
+    /// The destination ends up with the staged item's own private modes, 0o600
+    /// for a file and 0o700 for a folder, not those of what it replaces.
+    /// `FileManager.replaceItemAt` cannot do this, and it cannot replace a file
+    /// with a folder or a folder with a file, which is what an archive written
+    /// in the other layout is. A symbolic link at the destination is refused.
+    /// The displaced item is removed securely.
     static func replaceArchiveTarget(
         at destinationURL: URL,
         with stagedURL: URL,

@@ -53,11 +53,20 @@ nonisolated struct ClipBookArchiveDerivedKeys: Sendable {
 nonisolated enum HistoryCrypto {
     static let columnFormatVersion: UInt8 = 0x01
     static let aadFormatVersion: UInt8 = 0x01
-    static let archiveFormatVersion: UInt8 = 0x02
+    // The first byte of an archive entry's AAD says how the entry is encoded, so
+    // an entry cannot be passed off under the other encoding's magic.
+    static let archiveEntryEncodingLegacy: UInt8 = 0x02
+    static let archiveEntryEncodingFramed: UInt8 = 0x03
     static let contentKeyFormatVersion: UInt8 = 0x01
     static let minimumSealedColumnLength = 29
+    // Sealed bytes are the magic followed by the AES.GCM combined form.
     static let archiveEntryMagic = Data("CBARC02\0".utf8)
+    static let archiveEntryMagicV3 = Data("CBARC03\0".utf8)
     static let minimumSealedArchiveEntryLength = 36
+    // The framed plaintext is a compression tag, an 8-byte length, and a payload.
+    static let archiveEntryFrameHeaderLength = 9
+    static let minimumFramedArchiveEntryLength = 8 + 12 + archiveEntryFrameHeaderLength + 16
+    static let maxArchiveEntryPlaintextBytes = 256 * 1024 * 1024
     static let keyVerifierContext = Data("clipbook-key-verifier-v1".utf8)
     static let archiveKeyVerifierPrefix = "clipbook-archive-v2-verifier\0"
     static let imageDigestDomainPrefix = Data("image-v1\0".utf8)
@@ -422,16 +431,18 @@ nonisolated enum HistoryCrypto {
     static func archiveEntryAAD(
         archiveID: UUID,
         manifestDigest: Data,
-        relativePath: String
+        relativePath: String,
+        entryEncoding: UInt8
     ) throws -> Data {
         let pathUTF8 = Data(relativePath.utf8)
         guard manifestDigest.count == SHA256.byteCount,
-              pathUTF8.count <= Int(UInt16.max) else {
+              pathUTF8.count <= Int(UInt16.max),
+              entryEncoding == archiveEntryEncodingLegacy || entryEncoding == archiveEntryEncodingFramed else {
             throw HistoryStoreError.invalidArchiveKeyParameters
         }
 
         var aad = Data(capacity: 1 + 16 + SHA256.byteCount + 2 + pathUTF8.count)
-        aad.append(archiveFormatVersion)
+        aad.append(entryEncoding)
         withUnsafeBytes(of: archiveID.uuid) { uuidBytes in
             aad.append(contentsOf: uuidBytes)
         }
@@ -444,8 +455,67 @@ nonisolated enum HistoryCrypto {
         return aad
     }
 
+    /// Seals an archive entry. The plaintext is compressed first when that makes
+    /// it smaller, since sealed bytes do not compress. How long the compressed
+    /// form is therefore shows in the entry's size, as it does for revisions.
     static func sealArchiveEntry(
         _ plaintext: Data,
+        key: SymmetricKey,
+        archiveID: UUID,
+        manifestDigest: Data,
+        relativePath: String
+    ) throws -> Data {
+        var body = try RevisionBlobCodec.encodeBody(plaintext, maxInputBytes: maxArchiveEntryPlaintextBytes)
+        var frame = Data(capacity: archiveEntryFrameHeaderLength + body.bytes.count)
+        defer {
+            if !frame.isEmpty {
+                frame.resetBytes(in: 0..<frame.count)
+            }
+            // The compressed form is a buffer of its own. A body kept as it is
+            // shares the caller's buffer, which the caller clears.
+            if body.compression == .lzfse, !body.bytes.isEmpty {
+                body.bytes.resetBytes(in: 0..<body.bytes.count)
+            }
+        }
+        frame.append(UInt8(body.compression.rawValue))
+        withUnsafeBytes(of: UInt64(plaintext.count).bigEndian) { frame.append(contentsOf: $0) }
+        frame.append(body.bytes)
+        return try sealArchiveEntryBytes(
+            frame,
+            magic: archiveEntryMagicV3,
+            entryEncoding: archiveEntryEncodingFramed,
+            key: key,
+            archiveID: archiveID,
+            manifestDigest: manifestDigest,
+            relativePath: relativePath
+        )
+    }
+
+    /// Seals an entry in the layout older archives use, which holds the
+    /// plaintext as it is. This is a compatibility fixture for building legacy
+    /// entries to test reading them; production code must never write one.
+    static func sealLegacyArchiveEntry(
+        _ plaintext: Data,
+        key: SymmetricKey,
+        archiveID: UUID,
+        manifestDigest: Data,
+        relativePath: String
+    ) throws -> Data {
+        try sealArchiveEntryBytes(
+            plaintext,
+            magic: archiveEntryMagic,
+            entryEncoding: archiveEntryEncodingLegacy,
+            key: key,
+            archiveID: archiveID,
+            manifestDigest: manifestDigest,
+            relativePath: relativePath
+        )
+    }
+
+    private static func sealArchiveEntryBytes(
+        _ plaintext: Data,
+        magic: Data,
+        entryEncoding: UInt8,
         key: SymmetricKey,
         archiveID: UUID,
         manifestDigest: Data,
@@ -454,7 +524,8 @@ nonisolated enum HistoryCrypto {
         let aad = try archiveEntryAAD(
             archiveID: archiveID,
             manifestDigest: manifestDigest,
-            relativePath: relativePath
+            relativePath: relativePath,
+            entryEncoding: entryEncoding
         )
         let nonce = AES.GCM.Nonce()
         let sealedBox: AES.GCM.SealedBox
@@ -473,37 +544,70 @@ nonisolated enum HistoryCrypto {
             throw HistoryStoreError.authenticationFailed
         }
 
-        var blob = Data(capacity: archiveEntryMagic.count + combined.count)
-        blob.append(archiveEntryMagic)
+        var blob = Data(capacity: magic.count + combined.count)
+        blob.append(magic)
         blob.append(combined)
         return blob
     }
 
+    /// Opens an entry of either layout. The layout is read from the magic and
+    /// is part of what the tag authenticates, so an entry under the other
+    /// layout's magic does not open. The plaintext of a framed entry is never
+    /// larger than `maxOutputBytes`, which is checked against the length the
+    /// frame states before anything is allocated for it, and `willProduceOutput`
+    /// sees the size it would reach before each chunk is added.
     static func openArchiveEntry(
         _ blob: Data,
         key: SymmetricKey,
         archiveID: UUID,
         manifestDigest: Data,
-        relativePath: String
+        relativePath: String,
+        maxOutputBytes: Int = maxArchiveEntryPlaintextBytes,
+        willProduceOutput: ((Int) throws -> Void)? = nil
     ) throws -> Data {
-        let aad = try archiveEntryAAD(
-            archiveID: archiveID,
-            manifestDigest: manifestDigest,
-            relativePath: relativePath
-        )
-        guard blob.count >= minimumSealedArchiveEntryLength,
-              blob.prefix(archiveEntryMagic.count) == archiveEntryMagic else {
+        let isFramed = blob.count >= minimumFramedArchiveEntryLength
+            && blob.prefix(archiveEntryMagicV3.count) == archiveEntryMagicV3
+        let isLegacy = !isFramed
+            && blob.count >= minimumSealedArchiveEntryLength
+            && blob.prefix(archiveEntryMagic.count) == archiveEntryMagic
+        guard isFramed || isLegacy else {
             throw HistoryStoreError.authenticationFailed
         }
 
+        let aad = try archiveEntryAAD(
+            archiveID: archiveID,
+            manifestDigest: manifestDigest,
+            relativePath: relativePath,
+            entryEncoding: isFramed ? archiveEntryEncodingFramed : archiveEntryEncodingLegacy
+        )
+        let plaintext: Data
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: blob.dropFirst(archiveEntryMagic.count))
-            return try AES.GCM.open(
-                sealedBox,
-                using: key,
-                authenticating: aad
-            )
+            plaintext = Data(try AES.GCM.open(sealedBox, using: key, authenticating: aad))
         } catch {
+            throw HistoryStoreError.authenticationFailed
+        }
+        guard isFramed else {
+            return plaintext
+        }
+
+        guard plaintext.count >= archiveEntryFrameHeaderLength,
+              let compression = RevisionBlobCompression(rawValue: Int(plaintext[0])) else {
+            throw HistoryStoreError.authenticationFailed
+        }
+        let declaredLength = plaintext[1..<archiveEntryFrameHeaderLength].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        guard declaredLength <= UInt64(maxOutputBytes) else {
+            throw RevisionBlobCodecError.outputLimitExceeded
+        }
+        do {
+            return Data(try RevisionBlobCodec.decode(
+                bytes: plaintext.dropFirst(archiveEntryFrameHeaderLength),
+                compression: compression,
+                expectedRawByteLength: Int(declaredLength),
+                maxOutputBytes: Int(declaredLength),
+                willProduceOutput: willProduceOutput
+            ))
+        } catch is RevisionBlobCodecError {
             throw HistoryStoreError.authenticationFailed
         }
     }
