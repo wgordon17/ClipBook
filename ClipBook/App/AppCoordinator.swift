@@ -25,6 +25,72 @@ nonisolated enum ArchiveExportMode: Equatable, Sendable {
   case encrypted(passphrase: String)
 }
 
+enum ArchivePanelDelegates {
+  static let fileExtension = "clipbookarchive"
+
+  static func hasArchiveExtension(_ url: URL) -> Bool {
+    url.pathExtension.caseInsensitiveCompare(fileExtension) == .orderedSame
+  }
+}
+
+/// Keeps an exported archive's name ending in .clipbookarchive, and keeps it
+/// out of an archive folder: inside a folder in a list or icon view, the
+/// panel would otherwise save the new archive in the old one.
+final class ArchiveSavePanelDelegate: NSObject, NSOpenSavePanelDelegate {
+  func panel(_ sender: Any, validate url: URL) throws {
+    guard ArchivePanelDelegates.hasArchiveExtension(url) else {
+      throw NSError(
+        domain: NSCocoaErrorDomain,
+        code: NSFileWriteInvalidFileNameError,
+        userInfo: [NSLocalizedDescriptionKey: L10n.string("The file name must end in .clipbookarchive.")]
+      )
+    }
+
+    var ancestor = url.deletingLastPathComponent().standardizedFileURL
+    while ancestor.path != "/", !ancestor.path.isEmpty {
+      if ArchivePanelDelegates.hasArchiveExtension(ancestor) {
+        throw NSError(
+          domain: NSCocoaErrorDomain,
+          code: NSFileWriteInvalidFileNameError,
+          userInfo: [NSLocalizedDescriptionKey: L10n.string("Choose a destination outside the existing .clipbookarchive folder, or enter its name in the parent folder to replace it.")]
+        )
+      }
+      let parent = ancestor.deletingLastPathComponent().standardizedFileURL
+      guard parent.path != ancestor.path else {
+        break
+      }
+      ancestor = parent
+    }
+  }
+}
+
+/// Lets an archive be chosen whether it is one file or a folder. Other
+/// folders stay open for browsing, and other files stay out of reach.
+final class ArchiveOpenPanelDelegate: NSObject, NSOpenSavePanelDelegate {
+  func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+    guard url.isFileURL else {
+      return false
+    }
+    if ArchivePanelDelegates.hasArchiveExtension(url) {
+      return true
+    }
+    guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) else {
+      return false
+    }
+    return values.isDirectory == true && values.isPackage != true
+  }
+
+  func panel(_ sender: Any, validate url: URL) throws {
+    guard ArchivePanelDelegates.hasArchiveExtension(url) else {
+      throw NSError(
+        domain: NSCocoaErrorDomain,
+        code: NSFileReadInvalidFileNameError,
+        userInfo: [NSLocalizedDescriptionKey: L10n.string("Choose a .clipbookarchive file or archive folder.")]
+      )
+    }
+  }
+}
+
 @MainActor
 final class AppCoordinator: ObservableObject {
   let model: AppModel
@@ -545,8 +611,14 @@ final class AppCoordinator: ObservableObject {
       panel.nameFieldStringValue = "ClipBook Export.clipbookarchive"
       panel.canCreateDirectories = true
       panel.isExtensionHidden = false
+      panel.allowedContentTypes = [UTType(filenameExtension: ArchivePanelDelegates.fileExtension, conformingTo: .data)]
+        .compactMap { $0 }
+      panel.allowsOtherFileTypes = false
+      let savePanelDelegate = ArchiveSavePanelDelegate()
+      panel.delegate = savePanelDelegate
 
-      guard panel.runModal() == .OK, let selectedURL = panel.url else {
+      let response = withExtendedLifetime(savePanelDelegate) { panel.runModal() }
+      guard response == .OK, let selectedURL = panel.url else {
         return false
       }
       url = selectedURL
@@ -559,39 +631,48 @@ final class AppCoordinator: ObservableObject {
     isHistoryArchiveOperationRunning = true
     clipboardMonitor.isPaused = true
 
-    // Content kept for a limited time does not outlive it in an archive.
-    var items = model.items.filter { $0.expiresAt == nil }
+    // Content kept for a limited time does not outlive it in an archive. Which
+    // items go in is read from the store, one at a time, as they are written.
+    var candidates = model.items.filter { $0.expiresAt == nil }
+    let includesRevisionHistory = model.forkPreferences.includeRevisionsInExport
     let passphrase: String?
+    var skipsSensitiveItems = false
     switch mode {
     case .unencryptedIncludingSensitive:
       passphrase = nil
     case .unencryptedSkippingSensitive:
-      items = items.filter {
+      // A first pass on the headers keeps the export from decrypting an item
+      // only to leave it out. The export checks each item it reads again.
+      candidates = candidates.filter {
         !SensitiveContent.shouldEncryptAtRest($0) && !$0.hasUnverifiedEncryptedImageAsset
       }
+      skipsSensitiveItems = true
       passphrase = nil
     case .encrypted(let exportPassphrase):
       passphrase = exportPassphrase
     }
+    let candidateIDs = candidates.map(\.id)
     let tags = model.tags
     let supportDirectory = self.supportDirectory
     let reportProgress = Self.makeCoalescedArchiveProgressReporter(progress)
 
     let historyStore = self.historyStore
+    let skipsSensitive = skipsSensitiveItems
     DispatchQueue.global(qos: .userInitiated).async {
       let archiveService = ClipBookArchiveService(supportDirectory: supportDirectory)
       do {
-        try archiveService.export(
-          items: items,
+        let result = try archiveService.export(
+          itemIDs: candidateIDs,
           tags: tags,
           to: url,
           passphrase: passphrase,
-          loadItem: { item in
-            try historyStore.loadingContent(of: item, scope: .full)
+          includesRevisionHistory: includesRevisionHistory,
+          skipsSensitiveItems: skipsSensitive,
+          loadBundle: { id in
+            try historyStore.fetchExportableItemBundle(id: id, includesRevisions: includesRevisionHistory)
           },
           progress: reportProgress
         )
-        let result = ClipBookArchiveExportResult(url: url, itemCount: items.count, tagCount: tags.count)
         DispatchQueue.main.async {
           self.finishExportHistoryArchive()
           completion(.success(result))
@@ -668,11 +749,15 @@ final class AppCoordinator: ObservableObject {
   func chooseImportArchiveURL() -> URL? {
     let panel = NSOpenPanel()
     panel.title = L10n.string("Import History and Tags")
-    panel.canChooseFiles = false
+    panel.canChooseFiles = true
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = false
+    panel.treatsFilePackagesAsDirectories = false
+    let openPanelDelegate = ArchiveOpenPanelDelegate()
+    panel.delegate = openPanelDelegate
 
-    guard panel.runModal() == .OK else {
+    let response = withExtendedLifetime(openPanelDelegate) { panel.runModal() }
+    guard response == .OK else {
       return nil
     }
     return panel.url
@@ -714,6 +799,9 @@ final class AppCoordinator: ObservableObject {
     let supportDirectory = self.supportDirectory
     let historyStore = self.historyStore
     let reportProgress = Self.makeCoalescedArchiveProgressReporter(progress)
+    // Under "Don't save", sensitive revisions are left out of the import, so
+    // they never reach the database.
+    let dropsSensitiveRevisions = model.preferences.sensitiveContentLifetime == ContentLifetime.dontSave
     hideHistoryPanel()
     cancelLinkPreviewTasks()
     cancelSuspiciousUnicodeScanTasks()
@@ -729,6 +817,7 @@ final class AppCoordinator: ObservableObject {
           from: url,
           into: historyStore,
           passphrase: passphrase,
+          dropsSensitiveRevisions: dropsSensitiveRevisions,
           progress: reportProgress
         )
         DispatchQueue.main.async { [weak self] in
@@ -736,7 +825,12 @@ final class AppCoordinator: ObservableObject {
             return
           }
           self.deferredRecognitionsDuringArchive.removeAll()
+          self.purgeSessionUndoEntries(for: result.itemIDs)
           self.invalidateRenderedTextCaches()
+          // A scan of an item's text that began before the import is stale now.
+          for itemID in result.itemIDs {
+            HiddenUnicodeCache.invalidate(itemID: itemID)
+          }
           ImageAssetThumbnailLoader.shared.removeThumbnails(inDirectory: self.supportDirectory)
           // Checked before anything can run the retention check again, which
           // would delete the expired items without asking.
@@ -756,8 +850,12 @@ final class AppCoordinator: ObservableObject {
             self.resumePendingImageRecognitions()
           }
           completion(.success(result))
-          if !expiredItems.isEmpty {
-            self.confirmKeepingExpiredImportedItems(expiredItems)
+          if expiredItems.isEmpty {
+            self.presentImportedRevisionsLimitAlertIfNeeded()
+          } else {
+            self.confirmKeepingExpiredImportedItems(expiredItems) { [weak self] in
+              self?.presentImportedRevisionsLimitAlertIfNeeded()
+            }
           }
         }
       } catch {
@@ -2198,7 +2296,10 @@ final class AppCoordinator: ObservableObject {
   /// their type, which the next retention check would delete without a word.
   /// The user either keeps them, which makes those types unlimited, or
   /// deletes them right away. The retention check waits for the answer.
-  private func confirmKeepingExpiredImportedItems(_ expiredItems: [ClipboardItem]) {
+  private func confirmKeepingExpiredImportedItems(
+    _ expiredItems: [ClipboardItem],
+    completion: (() -> Void)? = nil
+  ) {
     let expiredKinds = Set(expiredItems.map(\.kind))
     let clipTypes = RetentionClipType.allCases.filter { !$0.kinds.isDisjoint(with: expiredKinds) }
     let listFormatter = ListFormatter()
@@ -2230,7 +2331,85 @@ final class AppCoordinator: ObservableObject {
           model.lastError = PersistenceErrorLocalization.message(for: error)
         }
       }
+      completion?()
     }
+  }
+
+  // MARK: - Imported modification history
+
+  /// An archive can bring in items that keep more revisions than the current
+  /// limit allows. The user either keeps them, which raises the limit to fit,
+  /// or deletes the older ones right away.
+  func presentImportedRevisionsLimitAlertIfNeeded() {
+    guard historyStore.isOpen else {
+      return
+    }
+    let localLimit = RevisionHistoryLimit(rawValue: model.forkPreferences.revisionHistoryLimit)
+    let maxIntermediateRevisions: Int
+    do {
+      guard try historyStore.hasRevisionsExceeding(limit: localLimit) else {
+        return
+      }
+      maxIntermediateRevisions = try historyStore.maxStoredIntermediateRevisions()
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+      return
+    }
+
+    let alert = makeImportedRevisionsLimitAlert(
+      maxIntermediateRevisions: maxIntermediateRevisions,
+      localLimit: localLimit
+    )
+    present(alert) { [weak self] response in
+      self?.applyImportedRevisionsLimitDecision(
+        maxIntermediateRevisions: maxIntermediateRevisions,
+        keepRevisions: response == .alertFirstButtonReturn
+      )
+    }
+  }
+
+  func makeImportedRevisionsLimitAlert(
+    maxIntermediateRevisions: Int,
+    localLimit: RevisionHistoryLimit
+  ) -> NSAlert {
+    let targetLimit = RevisionHistoryLimit(
+      rawValue: RevisionHistoryLimit.minimumPresetCovering(intermediateCount: maxIntermediateRevisions)
+    )
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = L10n.string("Some imported items include more modification history than your current setting allows. Do you want to keep it?")
+    if localLimit == .off {
+      alert.informativeText = L10n.string("Keeping it sets Modification history to %@. Otherwise imported original versions and revisions will be deleted.", targetLimit.title)
+    } else {
+      alert.informativeText = L10n.string("Keeping it sets Modification history to %@. Otherwise older intermediate revisions will be deleted while keeping each item's original version.", targetLimit.title)
+    }
+    alert.addButton(withTitle: L10n.string("Keep Revisions"))
+    let deleteButton = alert.addButton(withTitle: L10n.string("Delete"))
+    deleteButton.hasDestructiveAction = true
+    return alert
+  }
+
+  /// Keeping raises the limit to the smallest one on offer that covers the
+  /// imported revisions. Deleting applies the current limit to what was
+  /// imported, which never removes an original unless the history is off.
+  func applyImportedRevisionsLimitDecision(maxIntermediateRevisions: Int, keepRevisions: Bool) {
+    if keepRevisions {
+      model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.minimumPresetCovering(
+        intermediateCount: maxIntermediateRevisions
+      )
+      saveForkPreferences()
+      return
+    }
+
+    let localLimit = RevisionHistoryLimit(rawValue: model.forkPreferences.revisionHistoryLimit)
+    do {
+      let updatedItems = historyStore.isOpen ? try historyStore.pruneRevisions(to: localLimit) : []
+      model.replace(updatedItems)
+      purgeSessionUndoEntries(for: Set(updatedItems.map(\.id)).union(itemIDsExceedingUndoLimit(localLimit)))
+    } catch {
+      model.lastError = PersistenceErrorLocalization.message(for: error)
+    }
+    rescheduleExpiryTimer()
   }
 
   // MARK: - Ignored applications

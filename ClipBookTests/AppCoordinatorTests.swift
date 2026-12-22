@@ -1896,8 +1896,22 @@ extension SharedProcessStateTests {
                     try sourceHarness.coordinator.inspectArchive(at: skipArchiveURL)
                         == ClipBookArchiveInspection(formatVersion: 1, isEncrypted: false)
                 )
+
+                // The archive is one file, so it is unpacked to be read as a folder.
+                func unpackedFolder(of archiveURL: URL, named name: String) throws -> URL {
+                    let directory = workspace.appendingPathComponent("Unpacked-\(name)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
+                    process.arguments = ["extract", "-i", archiveURL.path, "-d", directory.path]
+                    try process.run()
+                    process.waitUntilExit()
+                    #expect(process.terminationStatus == 0)
+                    return directory
+                }
+                let skipFolderURL = try unpackedFolder(of: skipArchiveURL, named: "skip")
                 let skipHistoryText = try String(
-                    contentsOf: skipArchiveURL.appendingPathComponent("history.json"),
+                    contentsOf: skipFolderURL.appendingPathComponent("history.json"),
                     encoding: .utf8
                 )
                 #expect(!skipHistoryText.contains("Credential \(secretToken)"))
@@ -1916,13 +1930,14 @@ extension SharedProcessStateTests {
                     try sourceHarness.coordinator.inspectArchive(at: includeArchiveURL)
                         == ClipBookArchiveInspection(formatVersion: 1, isEncrypted: false)
                 )
+                let includeFolderURL = try unpackedFolder(of: includeArchiveURL, named: "include")
                 let inclHistoryText = try String(
-                    contentsOf: includeArchiveURL.appendingPathComponent("history.json"),
+                    contentsOf: includeFolderURL.appendingPathComponent("history.json"),
                     encoding: .utf8
                 )
                 #expect(inclHistoryText.contains("Credential \(secretToken)"))
                 #expect(!inclHistoryText.contains("Ephemeral \(secretToken)"))
-                let decryptedV1ImageURL = includeArchiveURL
+                let decryptedV1ImageURL = includeFolderURL
                     .appendingPathComponent("assets/images/\(sensitiveImageID.uuidString).png")
                 #expect(try Data(contentsOf: decryptedV1ImageURL) == sensitiveImageBytes)
 
@@ -4964,6 +4979,515 @@ extension SharedProcessStateTests {
             #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
             #expect(try Self.text(harness, item.id) == "after")
             #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.off.rawValue)
+        }
+    }
+}
+
+extension SharedProcessStateTests {
+    @Suite(.serialized)
+    struct ItemRevisionArchiveCoordinatorTests {
+        private typealias Revisions = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
+        private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        private static let secretToken = ["sk", "-proj-", String(repeating: "aB3dE5fG", count: 4)].joined()
+        private static let sensitiveWords = "private words one"
+        private static let passphrase = "coordinator-archive-passphrase"
+
+        // MARK: Helpers
+
+        private struct ArchiveFixture {
+            var url: URL
+            var inlineSecret: ClipboardItem
+            var declaredSensitive: ClipboardItem
+            var plain: ClipboardItem
+        }
+
+        /// Builds a v2 archive whose history holds an inline-secret revision, a declared-sensitive
+        /// revision and ordinary revisions, using a store of its own.
+        private static func makeSensitiveRevisionArchive(in workspace: URL) throws -> ArchiveFixture {
+            let sourceSupport = workspace.appendingPathComponent("ArchiveSource", isDirectory: true)
+            try FileManager.default.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+            let store = GRDBHistoryStore(directory: sourceSupport, keyProvider: InMemoryDatabaseKeyProvider())
+            defer { store.close() }
+
+            let inlineSecret = ClipboardItem.fixture(text: secretToken, copiedAt: baseDate.addingTimeInterval(300))
+            try store.upsert(inlineSecret)
+            try Revisions.mutate(store, inlineSecret.id) { $0.text = "clean inline" }
+            _ = try store.setSensitivity(.notSensitive, for: inlineSecret.id)
+
+            let declared = ClipboardItem.fixture(text: sensitiveWords, copiedAt: baseDate.addingTimeInterval(200), sensitivity: .sensitive)
+            try store.upsert(declared)
+            try Revisions.mutate(store, declared.id) { $0.text = "clean declared" }
+            _ = try store.setSensitivity(.notSensitive, for: declared.id)
+
+            let plain = ClipboardItem.fixture(text: "plain zero", copiedAt: baseDate.addingTimeInterval(100))
+            try store.upsert(plain)
+            try Revisions.mutate(store, plain.id) { $0.text = "plain one" }
+            try Revisions.mutate(store, plain.id) { $0.text = "plain two" }
+
+            let url = workspace.appendingPathComponent("Sensitive.clipbookarchive")
+            try ClipBookArchiveService(supportDirectory: sourceSupport).export(
+                itemIDs: [inlineSecret.id, declared.id, plain.id],
+                tags: [],
+                to: url,
+                passphrase: passphrase,
+                includesRevisionHistory: true,
+                loadBundle: { try store.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+            )
+            return ArchiveFixture(url: url, inlineSecret: inlineSecret, declaredSensitive: declared, plain: plain)
+        }
+
+        @MainActor
+        private static func runImport(
+            _ harness: TestCoordinatorHarness,
+            from url: URL,
+            passphrase: String?
+        ) async -> Result<ClipBookArchiveImportResult, Error> {
+            await withCheckedContinuation { continuation in
+                let started = harness.coordinator.performImportHistoryArchive(
+                    from: url,
+                    passphrase: passphrase,
+                    progress: { _ in },
+                    completion: { continuation.resume(returning: $0) }
+                )
+                #expect(started)
+            }
+        }
+
+        @MainActor
+        private static func makeHarness(limit: RevisionHistoryLimit = .unlimited) throws -> TestCoordinatorHarness {
+            let harness = try TestSupport.makeTestCoordinator()
+            harness.model.forkPreferences.revisionHistoryLimit = limit.rawValue
+            return harness
+        }
+
+        @MainActor
+        private static func revisionRows(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> Int {
+            try Revisions.count(
+                at: harness.supportDirectory.appendingPathComponent("History.sqlite"),
+                "clip_revisions",
+                where: "clipId = '\(id.uuidString)'"
+            )
+        }
+
+        @MainActor
+        private static func databaseHolds(_ harness: TestCoordinatorHarness, _ canaries: [String]) -> [String] {
+            harness.historyStore.flushPendingFreePageRelease()
+            var found: [String] = []
+            for name in ["History.sqlite", "History.sqlite-wal"] {
+                guard let bytes = try? Data(contentsOf: harness.supportDirectory.appendingPathComponent(name)) else { continue }
+                for canary in canaries {
+                    for (label, needle) in Revisions.rawBytePatterns(for: canary) where bytes.range(of: needle) != nil {
+                        found.append("\(label) \(canary.prefix(10)) in \(name)")
+                    }
+                }
+            }
+            return found
+        }
+
+        private static func thrownError(_ body: () throws -> Void) -> NSError? {
+            do {
+                try body()
+                return nil
+            } catch {
+                return error as NSError
+            }
+        }
+
+        // MARK: Panel delegates
+
+        @Test
+        @MainActor
+        func savePanelDelegateRequiresTheArchiveExtension() {
+            let delegate = ArchiveSavePanelDelegate()
+            let panel = NSSavePanel()
+            let folder = URL(fileURLWithPath: "/Users/example/Exports", isDirectory: true)
+
+            for name in ["Backup.clipbookarchive", "BACKUP.CLIPBOOKARCHIVE", "My.Backup.ClipBookArchive"] {
+                #expect(Self.thrownError { try delegate.panel(panel, validate: folder.appendingPathComponent(name)) } == nil, "\(name)")
+            }
+            for name in ["Backup.txt", "Backup", "Backup.clipbookarchive.zip", "Backup.clipbookarchive "] {
+                let error = Self.thrownError { try delegate.panel(panel, validate: folder.appendingPathComponent(name)) }
+                #expect(error?.domain == NSCocoaErrorDomain, "\(name)")
+                #expect(error?.code == NSFileWriteInvalidFileNameError, "\(name)")
+                #expect(error?.localizedDescription == L10n.string("The file name must end in .clipbookarchive."), "\(name)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func savePanelDelegateRejectsDestinationsInsideAnArchiveFolderAndAcceptsItsParent() {
+            let delegate = ArchiveSavePanelDelegate()
+            let panel = NSSavePanel()
+            let parent = URL(fileURLWithPath: "/Users/example/Exports", isDirectory: true)
+            let existing = parent.appendingPathComponent("Old.clipbookarchive", isDirectory: true)
+            let message = L10n.string("Choose a destination outside the existing .clipbookarchive folder, or enter its name in the parent folder to replace it.")
+
+            let inside = [
+                existing.appendingPathComponent("New.clipbookarchive"),
+                existing.appendingPathComponent("assets/New.clipbookarchive"),
+                existing.appendingPathComponent("assets/images/../New.clipbookarchive"),
+            ]
+            for url in inside {
+                let error = Self.thrownError { try delegate.panel(panel, validate: url) }
+                #expect(error?.code == NSFileWriteInvalidFileNameError, "\(url.path)")
+                #expect(error?.localizedDescription == message, "\(url.path)")
+            }
+
+            let acceptable = [
+                parent.appendingPathComponent("New.clipbookarchive"),
+                parent.appendingPathComponent("Old.clipbookarchive"),
+                parent.appendingPathComponent("Folder", isDirectory: true).appendingPathComponent("New.clipbookarchive"),
+                URL(fileURLWithPath: "/Root.clipbookarchive"),
+            ]
+            for url in acceptable {
+                #expect(Self.thrownError { try delegate.panel(panel, validate: url) } == nil, "\(url.path)")
+            }
+        }
+
+        @Test
+        @MainActor
+        func openPanelDelegateEnablesArchivesAndBrowsableFoldersOnly() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let fileManager = FileManager.default
+                let delegate = ArchiveOpenPanelDelegate()
+                let panel = NSOpenPanel()
+
+                let archiveFile = workspace.appendingPathComponent("File.clipbookarchive")
+                try Data("archive".utf8).write(to: archiveFile)
+                let archiveFolder = workspace.appendingPathComponent("Folder.clipbookarchive", isDirectory: true)
+                try fileManager.createDirectory(at: archiveFolder, withIntermediateDirectories: true)
+                let plainFolder = workspace.appendingPathComponent("Plain", isDirectory: true)
+                try fileManager.createDirectory(at: plainFolder, withIntermediateDirectories: true)
+                let appBundle = workspace.appendingPathComponent("Tool.app", isDirectory: true)
+                try fileManager.createDirectory(at: appBundle.appendingPathComponent("Contents", isDirectory: true), withIntermediateDirectories: true)
+                try Data("<plist/>".utf8).write(to: appBundle.appendingPathComponent("Contents/Info.plist"))
+                let textFile = workspace.appendingPathComponent("Notes.txt")
+                try Data("notes".utf8).write(to: textFile)
+                let missing = workspace.appendingPathComponent("Missing.bin")
+
+                #expect(delegate.panel(panel, shouldEnable: archiveFile))
+                #expect(delegate.panel(panel, shouldEnable: archiveFolder))
+                #expect(delegate.panel(panel, shouldEnable: plainFolder))
+                #expect(!delegate.panel(panel, shouldEnable: appBundle))
+                #expect(!delegate.panel(panel, shouldEnable: textFile))
+                #expect(!delegate.panel(panel, shouldEnable: missing))
+                #expect(!delegate.panel(panel, shouldEnable: URL(string: "https://example.com/a.clipbookarchive")!))
+            }
+        }
+
+        @Test
+        @MainActor
+        func openPanelDelegateValidationRejectsPlainFoldersAndOtherFiles() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let delegate = ArchiveOpenPanelDelegate()
+                let panel = NSOpenPanel()
+                let plainFolder = workspace.appendingPathComponent("Plain", isDirectory: true)
+                try FileManager.default.createDirectory(at: plainFolder, withIntermediateDirectories: true)
+                let archiveFolder = workspace.appendingPathComponent("Chosen.clipbookarchive", isDirectory: true)
+                try FileManager.default.createDirectory(at: archiveFolder, withIntermediateDirectories: true)
+                let archiveFile = workspace.appendingPathComponent("Chosen2.CLIPBOOKARCHIVE")
+                try Data("x".utf8).write(to: archiveFile)
+
+                #expect(Self.thrownError { try delegate.panel(panel, validate: archiveFolder) } == nil)
+                #expect(Self.thrownError { try delegate.panel(panel, validate: archiveFile) } == nil)
+                for rejected in [plainFolder, workspace.appendingPathComponent("Notes.txt")] {
+                    let error = Self.thrownError { try delegate.panel(panel, validate: rejected) }
+                    #expect(error?.domain == NSCocoaErrorDomain, "\(rejected.lastPathComponent)")
+                    #expect(error?.code == NSFileReadInvalidFileNameError, "\(rejected.lastPathComponent)")
+                    #expect(error?.localizedDescription == L10n.string("Choose a .clipbookarchive file or archive folder."))
+                }
+            }
+        }
+
+        // MARK: Import and sensitive revisions
+
+        @Test
+        @MainActor
+        func anImportedSensitiveRevisionIsDeletedPermanentlyInsteadOfTrashed() async throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let fixture = try Self.makeSensitiveRevisionArchive(in: workspace)
+                let result = try await Self.runImport(harness, from: fixture.url, passphrase: Self.passphrase).get()
+                #expect(result.itemIDs == [fixture.inlineSecret.id, fixture.declaredSensitive.id, fixture.plain.id])
+                #expect(try Self.revisionRows(harness, fixture.inlineSecret.id) == 1)
+                #expect(try Self.revisionRows(harness, fixture.declaredSensitive.id) == 1)
+                #expect(try Self.revisionRows(harness, fixture.plain.id) == 2)
+                #expect(harness.currentItem(fixture.inlineSecret.id)?.holdsSensitiveRevisionContent == true)
+                #expect(harness.currentItem(fixture.declaredSensitive.id)?.holdsSensitiveRevisionContent == true)
+                #expect(harness.currentItem(fixture.plain.id)?.holdsSensitiveRevisionContent != true)
+
+                harness.coordinator.delete([
+                    try #require(harness.currentItem(fixture.inlineSecret.id)),
+                    try #require(harness.currentItem(fixture.declaredSensitive.id)),
+                    try #require(harness.currentItem(fixture.plain.id)),
+                ])
+
+                // The sensitive ones are gone for good, with their revisions; the ordinary one is in the Trash.
+                #expect(try harness.trashedIDs() == [fixture.plain.id])
+                #expect(harness.currentItem(fixture.inlineSecret.id) == nil)
+                #expect(harness.currentItem(fixture.declaredSensitive.id) == nil)
+                #expect(try Self.revisionRows(harness, fixture.inlineSecret.id) == 0)
+                #expect(try Self.revisionRows(harness, fixture.declaredSensitive.id) == 0)
+                #expect(Self.databaseHolds(harness, [Self.secretToken, Self.sensitiveWords]).isEmpty)
+            }
+        }
+
+        @Test
+        @MainActor
+        func importingUnderDontSaveScrubsInlineSecretAndDeclaredSensitiveRevisions() async throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            harness.model.preferences.sensitiveContentLifetime = ContentLifetime.dontSave
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let fixture = try Self.makeSensitiveRevisionArchive(in: workspace)
+                let result = try await Self.runImport(harness, from: fixture.url, passphrase: Self.passphrase).get()
+                #expect(result.itemCount == 3)
+
+                #expect(try Self.revisionRows(harness, fixture.inlineSecret.id) == 0)
+                #expect(try Self.revisionRows(harness, fixture.declaredSensitive.id) == 0)
+                #expect(try Self.revisionRows(harness, fixture.plain.id) == 2)
+                #expect(harness.currentItem(fixture.inlineSecret.id)?.holdsSensitiveRevisionContent != true)
+                #expect(harness.currentItem(fixture.declaredSensitive.id)?.holdsSensitiveRevisionContent != true)
+                #expect(Self.databaseHolds(harness, [Self.secretToken, Self.sensitiveWords]).isEmpty)
+
+                let plainBundle = try #require(try harness.historyStore.fetchExportableItemBundle(id: fixture.plain.id, includesRevisions: true))
+                #expect(plainBundle.revisions.map(\.text) == ["plain zero", "plain one"])
+            }
+        }
+
+        @Test
+        @MainActor
+        func importingPurgesSessionUndoStepsOfTheImportedItemsOnly() async throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            let overwritten = ClipboardItem.fixture(text: "local zero", copiedAt: Self.baseDate.addingTimeInterval(500))
+            let untouched = ClipboardItem.fixture(text: "other zero", copiedAt: Self.baseDate.addingTimeInterval(400))
+            try harness.seedHistory([overwritten, untouched])
+            for item in [overwritten, untouched] {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "\(item.text ?? "") edited")
+            }
+            #expect(Set(harness.coordinator.sessionUndoEntriesByToken.values.map(\.itemID)) == [overwritten.id, untouched.id])
+
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = workspace.appendingPathComponent("Source", isDirectory: true)
+                try FileManager.default.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+                let source = GRDBHistoryStore(directory: sourceSupport, keyProvider: InMemoryDatabaseKeyProvider())
+                defer { source.close() }
+                let incoming = ClipboardItem.fixture(id: overwritten.id, text: "incoming zero", copiedAt: Self.baseDate.addingTimeInterval(600))
+                try source.upsert(incoming)
+                try Revisions.mutate(source, incoming.id) { $0.text = "incoming one" }
+                let url = workspace.appendingPathComponent("Incoming.clipbookarchive")
+                try ClipBookArchiveService(supportDirectory: sourceSupport).export(
+                    itemIDs: [incoming.id],
+                    tags: [],
+                    to: url,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let result = try await Self.runImport(harness, from: url, passphrase: nil).get()
+                #expect(result.itemIDs == [overwritten.id])
+                #expect(Set(harness.coordinator.sessionUndoEntriesByToken.values.map(\.itemID)) == [untouched.id])
+                let liveTokens = Set(harness.coordinator.undoGroupSlots.compactMap { $0 })
+                #expect(liveTokens.isSubset(of: Set(harness.coordinator.sessionUndoEntriesByToken.keys)))
+            }
+        }
+
+        // MARK: Imported revisions over the local limit
+
+        @Test(arguments: [RevisionHistoryLimit.off, .originalOnly, .revisions(5)])
+        @MainActor
+        func theImportedRevisionsAlertExplainsWhatKeepingAndDeletingDo(localLimit: RevisionHistoryLimit) throws {
+            let harness = try Self.makeHarness(limit: localLimit)
+            defer { harness.cleanup() }
+            let target = RevisionHistoryLimit(rawValue: RevisionHistoryLimit.minimumPresetCovering(intermediateCount: 7))
+            #expect(target == .revisions(10))
+
+            let alert = harness.coordinator.makeImportedRevisionsLimitAlert(maxIntermediateRevisions: 7, localLimit: localLimit)
+            #expect(alert.alertStyle == .warning)
+            #expect(alert.messageText == L10n.string("Some imported items include more modification history than your current setting allows. Do you want to keep it?"))
+            #expect(alert.informativeText.contains(target.title))
+            if localLimit == .off {
+                #expect(alert.informativeText == L10n.string("Keeping it sets Modification history to %@. Otherwise imported original versions and revisions will be deleted.", target.title))
+                #expect(alert.informativeText.contains("original versions"))
+            } else {
+                #expect(alert.informativeText == L10n.string("Keeping it sets Modification history to %@. Otherwise older intermediate revisions will be deleted while keeping each item's original version.", target.title))
+                #expect(!alert.informativeText.contains("imported original versions"))
+            }
+            #expect(alert.buttons.map(\.title) == [L10n.string("Keep Revisions"), L10n.string("Delete")])
+            #expect(alert.buttons[1].hasDestructiveAction)
+
+            let unlimitedAlert = harness.coordinator.makeImportedRevisionsLimitAlert(maxIntermediateRevisions: 80, localLimit: localLimit)
+            #expect(unlimitedAlert.informativeText.contains(RevisionHistoryLimit.unlimited.title))
+        }
+
+        @Test
+        @MainActor
+        func keepingImportedRevisionsRaisesTheLimitToTheSmallestCoveringPresetAndPersistsItWithoutPruning() throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            for step in 1...8 {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v\(step)")
+            }
+            let rowsBefore = try Self.revisionRows(harness, item.id)
+            #expect(rowsBefore == 8)
+
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(5).rawValue
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 7, keepRevisions: true)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.revisions(10).rawValue)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == 10)
+            #expect(try Self.revisionRows(harness, item.id) == rowsBefore)
+            #expect(!harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 60, keepRevisions: true)
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.unlimited.rawValue)
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == -1)
+            #expect(try Self.revisionRows(harness, item.id) == rowsBefore)
+        }
+
+        @Test
+        @MainActor
+        func deletingImportedRevisionsPrunesToTheLocalLimitKeepsTheOriginalAndPurgesUndo() throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            for step in 1...8 {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v\(step)")
+            }
+            #expect(!harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(try Self.revisionRows(harness, item.id) == 8)
+
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(5).rawValue
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 7, keepRevisions: false)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
+            let summaries = try harness.historyStore.fetchRevisions(for: item.id)
+            #expect(summaries.count == 6)
+            #expect(summaries.last?.isOriginal == true)
+            let original = try harness.historyStore.fetchExportableItemBundle(id: item.id, includesRevisions: true)?.revisions.first
+            #expect(original?.text == "v0")
+            #expect(harness.currentItem(item.id)?.revisionCount == 6)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(harness.coordinator.undoGroupSlots.compactMap { $0 }.isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func deletingImportedRevisionsWithTheHistoryOffRemovesTheOriginalsToo() throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "v0", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v1")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v2")
+            #expect(try Self.revisionRows(harness, item.id) == 2)
+
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.off.rawValue
+            harness.coordinator.applyImportedRevisionsLimitDecision(maxIntermediateRevisions: 1, keepRevisions: false)
+            #expect(try Self.revisionRows(harness, item.id) == 0)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+        }
+
+        // MARK: Streaming export
+
+        @Test
+        @MainActor
+        func skippingSensitiveItemsStillExportsAnItemWhoseOnlySensitiveContentIsInItsRevisions() async throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.includeRevisionsInExport = true
+            let hidden = ClipboardItem.fixture(text: "hidden current", copiedAt: Self.baseDate.addingTimeInterval(300), sensitivity: .sensitive)
+            let revisedOnly = ClipboardItem.fixture(text: Self.sensitiveWords, copiedAt: Self.baseDate.addingTimeInterval(200), sensitivity: .sensitive)
+            let plain = ClipboardItem.fixture(text: "plain zero", copiedAt: Self.baseDate.addingTimeInterval(100))
+            try harness.seedHistory([hidden, revisedOnly, plain])
+            harness.coordinator.editContent(try #require(harness.currentItem(revisedOnly.id)), text: "clean current")
+            harness.coordinator.setSensitive(false, for: try #require(harness.currentItem(revisedOnly.id)))
+            harness.coordinator.editContent(try #require(harness.currentItem(plain.id)), text: "plain one")
+            let current = try #require(harness.currentItem(revisedOnly.id))
+            #expect(current.sensitivity == .notSensitive)
+            #expect(current.holdsSensitiveRevisionContent)
+
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let archiveURL = workspace.appendingPathComponent("Skip.clipbookarchive")
+                let exported: Result<ClipBookArchiveExportResult, Error> = await withCheckedContinuation { continuation in
+                    let started = harness.coordinator.beginExportHistoryArchive(
+                        mode: .unencryptedSkippingSensitive,
+                        destinationURL: archiveURL,
+                        progress: { _ in },
+                        completion: { continuation.resume(returning: $0) }
+                    )
+                    #expect(started)
+                }
+                #expect(try exported.get().itemCount == 2)
+
+                let extracted = workspace.appendingPathComponent("Extracted", isDirectory: true)
+                try SQLiteHistoryStoreAndArchiveTests.CompressedArchiveTests.extract(archiveURL, into: extracted)
+                let historyURL = extracted.appendingPathComponent("history.json")
+                let historyText = try String(contentsOf: historyURL, encoding: .utf8)
+                #expect(!historyText.contains(hidden.id.uuidString))
+                #expect(historyText.contains(revisedOnly.id.uuidString))
+                #expect(historyText.contains(plain.id.uuidString))
+                #expect(!historyText.contains("\"isSensitive\""))
+                #expect(!historyText.contains(Self.sensitiveWords))
+                #expect(historyText.contains("clean current"))
+                let revisions = try SQLiteHistoryStoreAndArchiveTests.CompressedArchiveTests.revisionJSON(inHistoryAt: historyURL)
+                #expect(revisions.contains("plain zero"))
+                #expect(!revisions.contains(Self.sensitiveWords))
+            }
+        }
+
+        @Test(arguments: [true, false])
+        @MainActor
+        func exportingThroughTheCoordinatorFollowsTheIncludeRevisionsPreference(includesRevisions: Bool) async throws {
+            let harness = try Self.makeHarness()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.includeRevisionsInExport = includesRevisions
+            let item = ClipboardItem.fixture(text: "export zero", copiedAt: Self.baseDate)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "export one")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "export two")
+
+            try await TestSupport.withTemporaryDirectory { workspace in
+                let archiveURL = workspace.appendingPathComponent("Out.clipbookarchive")
+                var reportedProgress: [ClipBookArchiveProgress] = []
+                let exported: Result<ClipBookArchiveExportResult, Error> = await withCheckedContinuation { continuation in
+                    let started = harness.coordinator.beginExportHistoryArchive(
+                        mode: .unencryptedIncludingSensitive,
+                        destinationURL: archiveURL,
+                        progress: { reportedProgress.append($0) },
+                        completion: { continuation.resume(returning: $0) }
+                    )
+                    #expect(started)
+                }
+                #expect(try exported.get().itemCount == 1)
+                #expect(reportedProgress.last?.totalItemCount == 1)
+
+                // Read back with the system tool.
+                let extracted = workspace.appendingPathComponent("Extracted", isDirectory: true)
+                try SQLiteHistoryStoreAndArchiveTests.CompressedArchiveTests.extract(archiveURL, into: extracted)
+                let historyText = try String(contentsOf: extracted.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(historyText.contains("\"revisions\"") == includesRevisions)
+                #expect(historyText.contains("\"modifiedAt\"") == includesRevisions)
+                #expect(historyText.contains("\"lastAction\"") == includesRevisions)
+                #expect(historyText.contains("export zero") == includesRevisions)
+                #expect(historyText.contains("export two"))
+
+                // And with the importer.
+                let destSupport = workspace.appendingPathComponent("Dest", isDirectory: true)
+                try FileManager.default.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                let dest = GRDBHistoryStore(directory: destSupport, keyProvider: InMemoryDatabaseKeyProvider())
+                defer { dest.close() }
+                let imported = try ClipBookArchiveService(supportDirectory: destSupport).import(from: archiveURL, into: dest)
+                #expect(imported.itemIDs == [item.id])
+                let bundle = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == (includesRevisions ? ["export zero", "export one"] : []))
+                #expect((bundle.item.modifiedAt != nil) == includesRevisions)
+            }
         }
     }
 }
