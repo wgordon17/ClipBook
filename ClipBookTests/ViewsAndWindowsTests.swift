@@ -4489,6 +4489,46 @@ extension SharedProcessStateTests {
 
         @Test(.timeLimit(.minutes(1)))
         @MainActor
+        func storageSettingsPersistTheModificationHistoryLimit() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.settingsSection = .storage
+            let closeSettingsWindow = Self.showHistorySettingsWindow(for: harness)
+            defer { closeSettingsWindow() }
+
+            #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == ForkPreferences.defaultRevisionHistoryLimit)
+            let binding = StorageSettingsView.revisionHistoryLimitBinding(model: harness.model, coordinator: harness.coordinator)
+            #expect(binding.wrappedValue == ForkPreferences.defaultRevisionHistoryLimit)
+
+            // No item holds revisions beyond the new limit, so nothing is asked.
+            binding.wrappedValue = 25
+            let saved = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == 25
+            }
+            #expect(saved, "The view did not save the chosen limit")
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 25)
+            #expect(binding.wrappedValue == 25)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func importExportSettingsPersistIncludingModificationHistoryInExports() async throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.coordinator.settingsSection = .importExport
+            let closeSettingsWindow = Self.showHistorySettingsWindow(for: harness)
+            defer { closeSettingsWindow() }
+
+            #expect(!harness.preferencesStore.loadForkPreferences().includeRevisionsInExport)
+            harness.model.forkPreferences.includeRevisionsInExport = true
+            let saved = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                harness.preferencesStore.loadForkPreferences().includeRevisionsInExport
+            }
+            #expect(saved, "The view did not save the export preference")
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
         func importExportSettingsViewReflectsStoreLockStateDisablesArchiveControlsAndUnlocks() async throws {
             try await TestSupport.withTemporaryDirectory { supportDir in
                 let masterKey = SymmetricKey(size: .bits256)

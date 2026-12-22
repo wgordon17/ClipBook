@@ -1254,6 +1254,108 @@ enum AppModelAndLocalizationTests {
             }
         }
 
+        private static let modificationHistoryCatalogKeys: [String] = [
+            "%@ cannot be transformed.",
+            "%d revisions",
+            "All saved original versions and intermediate revisions will be deleted. Current item contents won't be changed. This action cannot be undone.",
+            "Cancel",
+            "Choose a .clipbookarchive file or archive folder.",
+            "Choose a destination outside the existing .clipbookarchive folder, or enter its name in the parent folder to replace it.",
+            "Clear Change History",
+            "Clear sensitive change history?",
+            "Clear",
+            "Delete",
+            "Each item's original version will be kept, and only older intermediate revisions exceeding the new limit will be deleted. This action cannot be undone.",
+            "Edited",
+            "Favorites and tagged items won't be deleted, except sensitive revisions saved on any item will be removed. This action cannot be undone.",
+            "Favorites, tagged items, and saved sensitive revisions will be deleted too. This action cannot be undone.",
+            "Keep Revisions",
+            "Keeping it sets Modification history to %@. Otherwise imported original versions and revisions will be deleted.",
+            "Keeping it sets Modification history to %@. Otherwise older intermediate revisions will be deleted while keeping each item's original version.",
+            "Merged",
+            "Modified %@ (%d saved versions)",
+            "Modified %@ (original saved)",
+            "Modified %@",
+            "Modified",
+            "Off",
+            "Only the sensitive revisions will be deleted; the items themselves will be kept. This action cannot be undone.",
+            "Original only",
+            "Original",
+            "Renamed",
+            "Revert Last Change",
+            "Revert to Original",
+            "Revert...",
+            "Revert",
+            "Saved versions",
+            "Search saved versions...",
+            "Some imported items include more modification history than your current setting allows. Do you want to keep it?",
+            "The archive exceeds the maximum supported size.",
+            "The archive is damaged or cannot be read.",
+            "The file name must end in .clipbookarchive.",
+            "This change needs confirmation because the item holds sensitive content.",
+            "Transformed (%@)",
+            "Transformed",
+            "Turn off modification history and delete saved changes?",
+            "Unlimited",
+            "You have items with more saved revisions than the new limit. Do you want to delete the older revisions?",
+            "Your history contains sensitive content in saved item revisions. Do you want to delete those revisions?",
+            "This item has sensitive content in its saved change history. Clearing it permanently deletes all saved versions and cannot be undone.",
+            "Modification history",
+            "Keep the original copied content and recent edits, transforms, renames, and merges so items can be reverted.",
+            "Create a compressed ClipBook archive containing history items, tags, and copied image assets.",
+            "Include item modification history",
+            "Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing."
+        ]
+
+        @Test
+        func modificationHistoryCatalogCompletenessAndFormatSpecifierParity() throws {
+            let xcstringsURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("ClipBook/Localizable.xcstrings")
+            let root = try #require(try JSONSerialization.jsonObject(with: try Data(contentsOf: xcstringsURL)) as? [String: Any])
+            let stringsDict = try #require(root["strings"] as? [String: Any])
+            #expect(Set(Self.modificationHistoryCatalogKeys).count == Self.modificationHistoryCatalogKeys.count)
+
+            for key in Self.modificationHistoryCatalogKeys {
+                let entry = try #require(stringsDict[key] as? [String: Any], Comment(rawValue: "Missing xcstrings key: \(key)"))
+                let localizations = try #require(
+                    entry["localizations"] as? [String: Any],
+                    Comment(rawValue: "Missing localizations dictionary for key: \(key)")
+                )
+
+                var englishSource = key
+                if let enUnit = (localizations["en"] as? [String: Any])?["stringUnit"] as? [String: Any],
+                   let enValue = enUnit["value"] as? String {
+                    #expect(!enValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, Comment(rawValue: "\(key) [en]"))
+                    englishSource = enValue
+                }
+                let expectedSpecifiers = Self.formatSpecifierMap(in: englishSource)
+                #expect(
+                    Self.formatSpecifierMap(in: key) == expectedSpecifiers,
+                    Comment(rawValue: "The English value changes the format specifiers of key: \(key)")
+                )
+
+                for locale in Self.requiredNonSourceLocales {
+                    let unit = try #require(
+                        (localizations[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
+                        Comment(rawValue: "Missing locale \(locale) for key: \(key)")
+                    )
+                    let value = (unit["value"] as? String) ?? ""
+                    #expect(unit["state"] as? String == "translated", Comment(rawValue: "Untranslated state in \(locale) for key: \(key)"))
+                    #expect(
+                        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        Comment(rawValue: "Empty translation in \(locale) for key: \(key)")
+                    )
+                    let actualSpecifiers = Self.formatSpecifierMap(in: value)
+                    #expect(
+                        actualSpecifiers == expectedSpecifiers,
+                        Comment(rawValue: "Format specifier mismatch in \(locale) for key '\(key)': \(actualSpecifiers) != \(expectedSpecifiers)")
+                    )
+                }
+            }
+        }
+
         private static func formatSpecifierMap(in format: String) -> [Int: String] {
             let pattern = #"%(\%|(?:([1-9][0-9]*)\$)?[-+ #0]*(?:[0-9]+)?(?:\.[0-9]+)?(hh|h|ll|l|z|t|j|q|L)?([@dDiuUxXoOfeEgGcCsSpaAF]))"#
             guard let regex = try? NSRegularExpression(pattern: pattern) else {
@@ -1304,8 +1406,50 @@ enum AppModelAndLocalizationTests {
 }
 
 extension SharedProcessStateTests {
-    @Suite
+    @Suite(.serialized)
     struct LocalizationAndExtensionTests {
+        @Test
+        @MainActor
+        func modificationHistoryFormatStringsAreLocalizedInEveryLocale() {
+            defer { L10n.setLanguage("en") }
+
+            let cases: [(key: String, arguments: [CVarArg], expectedParts: [String])] = [
+                ("Modified %@ (%d saved versions)", ["MODIFIED-STAMP", 7 as Int], ["MODIFIED-STAMP", "7"]),
+                ("%d revisions", [25 as Int], ["25"]),
+                ("Transformed (%@)", ["TRANSFORM-NAME"], ["TRANSFORM-NAME"])
+            ]
+            let nonEnglish = ["de", "es", "it", "ja", "pt-BR", "zh-Hans"]
+
+            for testCase in cases {
+                func format(_ arguments: [CVarArg]) -> String {
+                    switch arguments.count {
+                    case 2:
+                        return L10n.string(forKey: testCase.key, arguments[0], arguments[1])
+                    default:
+                        return L10n.string(forKey: testCase.key, arguments[0])
+                    }
+                }
+
+                L10n.setLanguage("en")
+                let english = format(testCase.arguments)
+                for part in testCase.expectedParts {
+                    #expect(english.contains(part), "en \(testCase.key): \(english)")
+                }
+
+                for language in ["en-GB"] + nonEnglish {
+                    L10n.setLanguage(language)
+                    let localized = format(testCase.arguments)
+                    #expect(!localized.contains("%"), "\(language) left a specifier in \(testCase.key): \(localized)")
+                    for part in testCase.expectedParts {
+                        #expect(localized.contains(part), "\(language) \(testCase.key) lacks \(part): \(localized)")
+                    }
+                    if nonEnglish.contains(language) {
+                        #expect(localized != english, "\(language) is not translated for \(testCase.key)")
+                    }
+                }
+            }
+        }
+
         @Test
         @MainActor
         func l10nSetLanguageAndFallback() {

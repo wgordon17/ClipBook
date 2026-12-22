@@ -269,13 +269,20 @@ struct ImportExportSettingsView: View {
 
                 SettingsRow(
                     title: L10n.string("Export history and tags"),
-                    description: L10n.string("Create a ClipBook archive containing history items, tags, and copied image assets.")
+                    description: L10n.string("Create a compressed ClipBook archive containing history items, tags, and copied image assets.")
                 ) {
                     Button(L10n.string("Export...")) {
                         flowState.exportArchive(coordinator: coordinator, itemCount: model.items.count)
                     }
                     .disabled(areArchiveControlsDisabled)
                 }
+
+                SettingsToggle(
+                    title: L10n.string("Include item modification history"),
+                    description: L10n.string("Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing."),
+                    isOn: $model.forkPreferences.includeRevisionsInExport
+                )
+                .disabled(areArchiveControlsDisabled)
             }
 
             SettingsSectionGroup(L10n.string("Import")) {

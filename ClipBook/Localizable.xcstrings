@@ -673,6 +673,52 @@
         }
       }
     },
+    "%d revisions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d Versionen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d revisions"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d revisiones"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d revisioni"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d件のリビジョン"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d revisões"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d 个修订版本"
+          }
+        }
+      }
+    },
     "Add Key" : {
       "localizations" : {
         "de" : {
@@ -2513,6 +2559,52 @@
         }
       }
     },
+    "Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exportiert die Originalversion jedes geänderten Objekts und die gespeicherten nicht sensiblen Versionen, damit sie nach dem Import weiterhin zurückgesetzt werden können."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exporta la versión original de cada elemento modificado y las revisiones guardadas no confidenciales para poder revertirlos después de importarlos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esporta la versione originale di ogni elemento modificato e le revisioni salvate non sensibili, così potranno essere ripristinati dopo l'importazione."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更した各項目のオリジナルバージョンと、保存済みの機密ではないリビジョンを書き出し、読み込み後も元に戻せるようにします。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exporta a versão original de cada item modificado e as revisões salvas não sensíveis para que ainda possam ser revertidas após a importação."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出每个已修改项目的原始版本和已保存的非敏感修订版本，以便导入后仍可还原。"
+          }
+        }
+      }
+    },
     "Export Unencrypted Anyway" : {
       "localizations" : {
         "de" : {
@@ -3065,6 +3157,98 @@
         }
       }
     },
+    "The archive exceeds the maximum supported size." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Archiv überschreitet die maximal unterstützte Größe."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The archive exceeds the maximum supported size."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El archivo supera el tamaño máximo admitido."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'archivio supera la dimensione massima supportata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アーカイブがサポートされている最大サイズを超えています。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O arquivo excede o tamanho máximo suportado."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "归档超出了支持的最大大小。"
+          }
+        }
+      }
+    },
+    "The archive is damaged or cannot be read." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Archiv ist beschädigt oder kann nicht gelesen werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The archive is damaged or cannot be read."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El archivo está dañado o no se puede leer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'archivio è danneggiato o non può essere letto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アーカイブが破損しているか、読み込めません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O arquivo está danificado ou não pode ser lido."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "归档已损坏或无法读取。"
+          }
+        }
+      }
+    },
     "The archive passphrase cannot be empty." : {
       "localizations" : {
         "de" : {
@@ -3199,6 +3383,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加密的 ClipBook 归档已损坏或已被修改（%@）。"
+          }
+        }
+      }
+    },
+    "The file name must end in .clipbookarchive." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Dateiname muss auf .clipbookarchive enden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The file name must end in .clipbookarchive."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El nombre del archivo debe terminar en .clipbookarchive."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il nome del file deve terminare con .clipbookarchive."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ファイル名は .clipbookarchive で終わる必要があります。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O nome do arquivo deve terminar em .clipbookarchive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件名必须以 .clipbookarchive 结尾。"
           }
         }
       }
@@ -6159,6 +6389,52 @@
         }
       }
     },
+    "All saved original versions and intermediate revisions will be deleted. Current item contents won't be changed. This action cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle gespeicherten Originalversionen und Zwischenversionen werden gelöscht. Der aktuelle Inhalt der Objekte bleibt unverändert. Dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All saved original versions and intermediate revisions will be deleted. Current item contents won't be changed. This action cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se eliminarán todas las versiones originales guardadas y las revisiones intermedias. El contenido actual de los elementos no cambiará. Esta acción no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verranno eliminate tutte le versioni originali salvate e le revisioni intermedie. Il contenuto attuale degli elementi non verrà modificato. Questa azione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存されているすべてのオリジナルバージョンと中間リビジョンが削除されます。項目の現在の内容は変更されません。この操作は取り消せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas as versões originais salvas e revisões intermediárias serão excluídas. O conteúdo atual dos itens não será alterado. Esta ação não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有已保存的原始版本和中间修订版本都将被删除。项目的当前内容不会更改。此操作无法撤销。"
+          }
+        }
+      }
+    },
     "All Tags" : {
       "localizations" : {
         "de" : {
@@ -7715,6 +7991,98 @@
         }
       }
     },
+    "Choose a .clipbookarchive file or archive folder." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wähle eine .clipbookarchive-Datei oder einen Archivordner."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a .clipbookarchive file or archive folder."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige un archivo .clipbookarchive o una carpeta de archivo."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli un file .clipbookarchive o una cartella di archivio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : ".clipbookarchive ファイルまたはアーカイブフォルダを選択してください。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escolha um arquivo .clipbookarchive ou uma pasta de arquivo."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择 .clipbookarchive 文件或归档文件夹。"
+          }
+        }
+      }
+    },
+    "Choose a destination outside the existing .clipbookarchive folder, or enter its name in the parent folder to replace it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wähle ein Ziel außerhalb des vorhandenen .clipbookarchive-Ordners oder gib seinen Namen im übergeordneten Ordner ein, um ihn zu ersetzen."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a destination outside the existing .clipbookarchive folder, or enter its name in the parent folder to replace it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige un destino fuera de la carpeta .clipbookarchive existente o escribe su nombre en la carpeta superior para reemplazarla."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli una destinazione al di fuori della cartella .clipbookarchive esistente oppure inserisci il suo nome nella cartella superiore per sostituirla."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "既存の .clipbookarchive フォルダの外にある保存先を選択するか、置き換えるには親フォルダでその名前を入力してください。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escolha um destino fora da pasta .clipbookarchive existente ou digite o nome dela na pasta pai para substituí-la."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择现有 .clipbookarchive 文件夹之外的位置，或在上级文件夹中输入其名称以替换它。"
+          }
+        }
+      }
+    },
     "Choose any item in the history and press Return. It will be pasted here." : {
       "localizations" : {
         "de" : {
@@ -8129,6 +8497,98 @@
         }
       }
     },
+    "Clear" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leeren"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borrar"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancella"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "消去"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Limpar"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除"
+          }
+        }
+      }
+    },
+    "Clear Change History" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungsverlauf löschen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Change History"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borrar historial de modificaciones"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancella cronologia modifiche"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更履歴を消去"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Limpar histórico de modificações"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除修改历史"
+          }
+        }
+      }
+    },
     "Clear Filter" : {
       "localizations" : {
         "de" : {
@@ -8310,6 +8770,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "退出时清除历史记录"
+          }
+        }
+      }
+    },
+    "Clear sensitive change history?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sensiblen Änderungsverlauf löschen?"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear sensitive change history?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Borrar el historial de modificaciones confidencial?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancellare la cronologia modifiche sensibile?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "機密の変更履歴を消去しますか？"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Limpar o histórico de modificações sensível?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要清除敏感的修改历史吗？"
           }
         }
       }
@@ -10717,48 +11223,48 @@
         }
       }
     },
-    "Create a ClipBook archive containing history items, tags, and copied image assets." : {
+    "Create a compressed ClipBook archive containing history items, tags, and copied image assets." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Erstelle ein ClipBook-Archiv mit Verlaufseinträgen, Tags und kopierten Bilddateien."
+            "value" : "Erstelle ein komprimiertes ClipBook-Archiv mit Verlaufseinträgen, Tags und kopierten Bilddateien."
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Create a ClipBook archive containing history items, tags, and copied image assets."
+            "value" : "Create a compressed ClipBook archive containing history items, tags, and copied image assets."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Crea un archivo de ClipBook que contiene elementos del historial, etiquetas y recursos de imagen copiados."
+            "value" : "Crea un archivo comprimido de ClipBook que contiene elementos del historial, etiquetas y recursos de imagen copiados."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Crea un archivio ClipBook contenente elementi della cronologia, tag e risorse immagine copiate."
+            "value" : "Crea un archivio ClipBook compresso contenente elementi della cronologia, tag e risorse immagine copiate."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "履歴項目、タグ、コピーされた画像アセットを含むClipBookアーカイブを作成します。"
+            "value" : "履歴項目、タグ、コピーされた画像アセットを含む、圧縮されたClipBookアーカイブを作成します。"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Crie um arquivo do ClipBook contendo itens do histórico, tags e recursos de imagem copiados."
+            "value" : "Crie um arquivo comprimido do ClipBook contendo itens do histórico, tags e recursos de imagem copiados."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "创建包含历史记录项目、标签和已复制图像资源的 ClipBook 归档。"
+            "value" : "创建包含历史记录项目、标签和已复制图像资源的压缩 ClipBook 归档。"
           }
         }
       }
@@ -12386,6 +12892,52 @@
         }
       }
     },
+    "Each item's original version will be kept, and only older intermediate revisions exceeding the new limit will be deleted. This action cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Originalversion jedes Objekts bleibt erhalten; nur ältere Zwischenversionen, die das neue Limit überschreiten, werden gelöscht. Dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Each item's original version will be kept, and only older intermediate revisions exceeding the new limit will be deleted. This action cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se conservará la versión original de cada elemento y solo se eliminarán las revisiones intermedias más antiguas que superen el nuevo límite. Esta acción no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La versione originale di ogni elemento verrà conservata e verranno eliminate solo le revisioni intermedie meno recenti che superano il nuovo limite. Questa azione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "各項目のオリジナルバージョンは保持され、新しい上限を超える古い中間リビジョンのみが削除されます。この操作は取り消せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A versão original de cada item será mantida e somente as revisões intermediárias mais antigas que excederem o novo limite serão excluídas. Esta ação não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每个项目的原始版本都会保留，仅删除超出新上限的较旧中间修订版本。此操作无法撤销。"
+          }
+        }
+      }
+    },
     "Edit" : {
       "comment" : "Text for the edit button in the item preview toolbar.",
       "isCommentAutoGenerated" : true
@@ -12570,6 +13122,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "编辑..."
+          }
+        }
+      }
+    },
+    "Edited" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bearbeitet"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edited"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Editado"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificato manualmente"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "編集済み"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Editado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已编辑"
           }
         }
       }
@@ -13847,6 +14445,52 @@
         }
       }
     },
+    "Favorites and tagged items won't be deleted, except sensitive revisions saved on any item will be removed. This action cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favoriten und Objekte mit Tags werden nicht gelöscht; allerdings werden auf jedem Objekt gespeicherte sensible Versionen entfernt. Dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favourites and tagged items won't be deleted, except sensitive revisions saved on any item will be removed. This action cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los favoritos y los elementos con etiquetas no se eliminarán, salvo las versiones confidenciales guardadas en cualquier elemento, que se quitarán. Esta acción no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I preferiti e gli elementi con tag non verranno eliminati, ad eccezione delle versioni sensibili salvate in qualsiasi elemento, che verranno rimosse. Questa azione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "お気に入りとタグ付きの項目は削除されませんが、いずれかの項目に保存されている機密バージョンは削除されます。この操作は取り消せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favoritos e itens com tags não serão excluídos, exceto as versões sensíveis salvas em qualquer item, que serão removidas. Esta ação não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收藏夹和带标签的项目不会被删除，但任何项目上保存的敏感版本将被移除。此操作无法撤销。"
+          }
+        }
+      }
+    },
     "Favorites and tagged items won't be deleted. This action cannot be undone." : {
       "localizations" : {
         "de" : {
@@ -13889,6 +14533,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "收藏和标记的项目不会被删除。此操作无法撤消。"
+          }
+        }
+      }
+    },
+    "Favorites, tagged items, and saved sensitive revisions will be deleted too. This action cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favoriten, Objekte mit Tags und gespeicherte sensible Versionen werden ebenfalls gelöscht. Dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favourites, tagged items, and saved sensitive revisions will be deleted too. This action cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los favoritos, los elementos con etiquetas y las versiones confidenciales guardadas también se eliminarán. Esta acción no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verranno eliminati anche i preferiti, gli elementi con tag e le versioni sensibili salvate. Questa azione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "お気に入り、タグ付きの項目、保存済みの機密バージョンも削除されます。この操作は取り消せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favoritos, itens com tags e versões sensíveis salvas também serão excluídos. Esta ação não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收藏夹、带标签的项目和已保存的敏感版本也将被删除。此操作无法撤销。"
           }
         }
       }
@@ -16320,6 +17010,52 @@
         }
       }
     },
+    "Include item modification history" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungsverlauf der Objekte einbeziehen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include item modification history"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incluir el historial de modificaciones de los elementos"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Includi la cronologia modifiche degli elementi"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "項目の変更履歴を含める"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incluir histórico de modificações dos itens"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含项目修改历史"
+          }
+        }
+      }
+    },
     "Indent Lines" : {
       "comment" : "Title",
       "isCommentAutoGenerated" : true
@@ -16932,6 +17668,52 @@
     "Keep only unique lines." : {
 
     },
+    "Keep Revisions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Versionen behalten"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Revisions"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conservar revisiones"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conserva revisioni"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リビジョンを保持"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manter revisões"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留修订版本"
+          }
+        }
+      }
+    },
     "Keep sensitive content" : {
       "localizations" : {
         "de" : {
@@ -16978,6 +17760,52 @@
         }
       }
     },
+    "Keep the original copied content and recent edits, transforms, renames, and merges so items can be reverted." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Behält den ursprünglich kopierten Inhalt sowie letzte Bearbeitungen, Transformationen, Umbenennungen und Zusammenführungen, damit Objekte zurückgesetzt werden können."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep the original copied content and recent edits, transforms, renames, and merges so items can be reverted."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conserva el contenido copiado original y las ediciones, transformaciones, cambios de nombre y combinaciones recientes para poder revertir los elementos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conserva il contenuto copiato originale e le modifiche, trasformazioni, rinominazioni e unioni recenti, così gli elementi possono essere ripristinati."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コピーした元の内容と、最近の編集・変換・名前の変更・結合を保持し、項目を元に戻せるようにします。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantém o conteúdo copiado original e as edições, transformações, renomeações e mesclagens recentes para que os itens possam ser revertidos."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留复制的原始内容以及最近的编辑、转变、重命名和合并记录，以便还原项目。"
+          }
+        }
+      }
+    },
     "Keep, organize, find, and reuse everything you copy." : {
       "localizations" : {
         "de" : {
@@ -17020,6 +17848,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "保存、整理、查找并重复使用你复制的所有内容。"
+          }
+        }
+      }
+    },
+    "Keeping it sets Modification history to %@. Otherwise imported original versions and revisions will be deleted." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn du ihn behältst, wird „Änderungsverlauf“ auf %@ gesetzt. Andernfalls werden importierte Originalversionen und Versionen gelöscht."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeping it sets Modification history to %@. Otherwise imported original versions and revisions will be deleted."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si lo conservas, el ajuste Historial de modificaciones pasará a %@. De lo contrario, se eliminarán las versiones originales y las revisiones importadas."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se lo conservi, Cronologia modifiche verrà impostata su %@. In caso contrario, le versioni originali e le revisioni importate verranno eliminate."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保持すると、「変更履歴」が%@に設定されます。保持しない場合、インポートしたオリジナルバージョンとリビジョンは削除されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se você mantê-lo, Histórico de modificações será definido como %@. Caso contrário, as versões originais e revisões importadas serão excluídas."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留后，“修改历史”将设为%@。否则，导入的原始版本和修订版本将被删除。"
+          }
+        }
+      }
+    },
+    "Keeping it sets Modification history to %@. Otherwise older intermediate revisions will be deleted while keeping each item's original version." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn du ihn behältst, wird „Änderungsverlauf“ auf %@ gesetzt. Andernfalls werden ältere Zwischenversionen gelöscht; die Originalversion jedes Objekts bleibt erhalten."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeping it sets Modification history to %@. Otherwise older intermediate revisions will be deleted while keeping each item's original version."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si lo conservas, el ajuste Historial de modificaciones pasará a %@. De lo contrario, se eliminarán las revisiones intermedias más antiguas y se conservará la versión original de cada elemento."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se lo conservi, Cronologia modifiche verrà impostata su %@. In caso contrario, le revisioni intermedie meno recenti verranno eliminate e la versione originale di ogni elemento verrà conservata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保持すると、「変更履歴」が%@に設定されます。保持しない場合、古い中間リビジョンは削除され、各項目のオリジナルバージョンは保持されます。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se você mantê-lo, Histórico de modificações será definido como %@. Caso contrário, as revisões intermediárias mais antigas serão excluídas e a versão original de cada item será mantida."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留后，“修改历史”将设为%@。否则，较旧的中间修订版本将被删除，每个项目的原始版本会保留。"
           }
         }
       }
@@ -18510,6 +19430,52 @@
         }
       }
     },
+    "Merged" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zusammengeführt"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Merged"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Combinado"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unito"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "結合済み"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mesclado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已合并"
+          }
+        }
+      }
+    },
     "Minute" : {
       "localizations" : {
         "de" : {
@@ -18598,6 +19564,236 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "缺少功能"
+          }
+        }
+      }
+    },
+    "Modification history" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungsverlauf"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modification history"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Historial de modificaciones"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cronologia modifiche"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更履歴"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Histórico de modificações"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改历史"
+          }
+        }
+      }
+    },
+    "Modified" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geändert"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modified"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificato"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更済み"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已修改"
+          }
+        }
+      }
+    },
+    "Modified %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geändert: %@"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modified %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificato: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@に変更"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado em %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改于 %@"
+          }
+        }
+      }
+    },
+    "Modified %@ (%d saved versions)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geändert: %1$@ (%2$d gesicherte Versionen)"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modified %@ (%d saved versions)"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado: %1$@ (%2$d versiones guardadas)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificato: %1$@ (%2$d versioni salvate)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@に変更（保存済みバージョン：%2$d件）"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado em %1$@ (%2$d versões salvas)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改于 %1$@（已保存 %2$d 个版本）"
+          }
+        }
+      }
+    },
+    "Modified %@ (original saved)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geändert: %@ (Original gesichert)"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modified %@ (original saved)"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado: %@ (original guardado)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificato: %@ (originale salvato)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@に変更（オリジナルを保存済み）"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modificado em %@ (original salvo)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "修改于 %@（已保存原始版本）"
           }
         }
       }
@@ -20049,6 +21245,52 @@
         }
       }
     },
+    "Only the sensitive revisions will be deleted; the items themselves will be kept. This action cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur die sensiblen Versionen werden gelöscht; die Objekte selbst bleiben erhalten. Dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only the sensitive revisions will be deleted; the items themselves will be kept. This action cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo se eliminarán las versiones confidenciales; los elementos se conservarán. Esta acción no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verranno eliminate solo le versioni sensibili; gli elementi verranno conservati. Questa azione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "機密のバージョンのみが削除され、項目自体は保持されます。この操作は取り消せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Somente as versões sensíveis serão excluídas; os próprios itens serão mantidos. Esta ação não pode ser desfeita."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅会删除敏感版本，项目本身将保留。此操作无法撤销。"
+          }
+        }
+      }
+    },
     "Open" : {
       "comment" : "Title of a menu item that opens an application associated with a clipboard item.",
       "isCommentAutoGenerated" : true
@@ -20744,6 +21986,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "或者按下全局键盘快捷键："
+          }
+        }
+      }
+    },
+    "Original" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originale"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オリジナル"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始版本"
+          }
+        }
+      }
+    },
+    "Original only" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur Original"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original only"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo el original"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo originale"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オリジナルのみ"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Somente o original"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅保留原始版本"
           }
         }
       }
@@ -23864,6 +25198,52 @@
         }
       }
     },
+    "Renamed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Umbenannt"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Renamed"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Renombrado"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rinominato"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "名前変更済み"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Renomeado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已重命名"
+          }
+        }
+      }
+    },
     "Replace text with a new UUID." : {
 
     },
@@ -24164,6 +25544,98 @@
       "comment" : "Action to",
       "isCommentAutoGenerated" : true
     },
+    "Revert" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zurücksetzen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revert"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revertir"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元に戻す"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reverter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还原"
+          }
+        }
+      }
+    },
+    "Revert Last Change" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzte Änderung zurücksetzen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revert Last Change"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revertir último cambio"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina ultima modifica"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直前の変更を元に戻す"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reverter última alteração"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还原上次更改"
+          }
+        }
+      }
+    },
     "Revert shortcut" : {
       "localizations" : {
         "de" : {
@@ -24206,6 +25678,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "恢复快捷方式"
+          }
+        }
+      }
+    },
+    "Revert to Original" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf Original zurücksetzen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revert to Original"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revertir al original"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina originale"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オリジナルに戻す"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reverter ao original"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还原为原始版本"
+          }
+        }
+      }
+    },
+    "Revert..." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zurücksetzen ..."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revert..."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revertir..."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina..."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元に戻す..."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reverter..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还原..."
           }
         }
       }
@@ -24484,6 +26048,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存"
+          }
+        }
+      }
+    },
+    "Saved versions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeicherte Versionen"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved versions"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Versiones guardadas"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Versioni salvate"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存済みバージョン"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Versões salvas"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存的版本"
           }
         }
       }
@@ -24810,6 +26420,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜索历史"
+          }
+        }
+      }
+    },
+    "Search saved versions..." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeicherte Versionen durchsuchen ..."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search saved versions..."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar versiones guardadas..."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerca versioni salvate..."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存済みバージョンを検索..."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pesquisar versões salvas..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索已保存的版本..."
           }
         }
       }
@@ -26578,6 +28234,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "部分导入的项目早于历史记录限制。是否保留它们？"
+          }
+        }
+      }
+    },
+    "Some imported items include more modification history than your current setting allows. Do you want to keep it?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige importierte Objekte enthalten mehr Änderungsverlauf, als deine aktuelle Einstellung erlaubt. Möchtest du ihn behalten?"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some imported items include more modification history than your current setting allows. Do you want to keep it?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Algunos elementos importados incluyen más historial de modificaciones del que permite tu ajuste actual. ¿Quieres conservarlo?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alcuni elementi importati includono più cronologia modifiche di quanto consenta l'impostazione attuale. Vuoi conservarla?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "インポートした一部の項目には、現在の設定で許可されている以上の変更履歴が含まれています。保持しますか？"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alguns itens importados incluem mais histórico de modificações do que sua configuração atual permite. Deseja mantê-lo?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分导入的项目包含的修改历史超出了当前设置允许的范围。要保留吗？"
           }
         }
       }
@@ -28454,9 +30156,101 @@
         }
       }
     },
+    "This change needs confirmation because the item holds sensitive content." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Änderung muss bestätigt werden, da das Objekt sensible Inhalte enthält."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This change needs confirmation because the item holds sensitive content."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este cambio requiere confirmación porque el elemento contiene contenido confidencial."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questa modifica richiede conferma perché l'elemento contiene contenuti sensibili."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この項目には機密コンテンツが含まれているため、この変更には確認が必要です。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta alteração precisa de confirmação porque o item contém conteúdo sensível."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此项目包含敏感内容，因此该更改需要确认。"
+          }
+        }
+      }
+    },
     "This clipboard item cannot be saved as an image file." : {
       "comment" : "Error message when a clipboard item cannot be saved as an image file.",
       "isCommentAutoGenerated" : true
+    },
+    "This item has sensitive content in its saved change history. Clearing it permanently deletes all saved versions and cannot be undone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Objekt enthält sensible Inhalte in seinem gespeicherten Änderungsverlauf. Beim Löschen werden alle gespeicherten Versionen endgültig gelöscht; dies kann nicht rückgängig gemacht werden."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This item has sensitive content in its saved change history. Clearing it permanently deletes all saved versions and cannot be undone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este elemento tiene contenido confidencial en su historial de modificaciones guardado. Al borrarlo se eliminan permanentemente todas las versiones guardadas y no se puede deshacer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo elemento contiene contenuti sensibili nella cronologia delle modifiche salvata. Cancellarla elimina definitivamente tutte le versioni salvate e l'operazione non può essere annullata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この項目の保存済みの変更履歴に機密コンテンツが含まれています。消去すると、保存されているすべてのバージョンが完全に削除され、元に戻せません。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este item tem conteúdo sensível no histórico de modificações salvo. Limpá-lo exclui permanentemente todas as versões salvas e não pode ser desfeito."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此项目已保存的修改历史中包含敏感内容。清除后将永久删除所有已保存的版本，且无法撤销。"
+          }
+        }
+      }
     },
     "This will delete all history items except favorites and tagged items. This action cannot be undone." : {
       "localizations" : {
@@ -28786,6 +30580,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "转变..."
+          }
+        }
+      }
+    },
+    "Transformed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformiert"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformed"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformado"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trasformato"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変換済み"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已转变"
+          }
+        }
+      }
+    },
+    "Transformed (%@)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformiert (%@)"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformed (%@)"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformado (%@)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trasformato (%@)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変換済み（%@）"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformado (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已转变（%@）"
           }
         }
       }
@@ -29138,6 +31024,52 @@
     },
     "Trim Trailing Spaces All Lines" : {
 
+    },
+    "Turn off modification history and delete saved changes?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungsverlauf deaktivieren und gespeicherte Änderungen löschen?"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn off modification history and delete saved changes?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Desactivar el historial de modificaciones y eliminar los cambios guardados?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivare la cronologia modifiche ed eliminare le modifiche salvate?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更履歴をオフにして、保存済みの変更を削除しますか？"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Desativar o histórico de modificações e excluir as alterações salvas?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要关闭修改历史并删除已保存的更改吗？"
+          }
+        }
+      }
     },
     "Type" : {
       "localizations" : {
@@ -30841,6 +32773,52 @@
         }
       }
     },
+    "You have items with more saved revisions than the new limit. Do you want to delete the older revisions?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Objekte haben mehr gespeicherte Versionen als das neue Limit. Möchtest du die älteren Versionen löschen?"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You have items with more saved revisions than the new limit. Do you want to delete the older revisions?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tienes elementos con más versiones guardadas que el nuevo límite. ¿Quieres eliminar las versiones más antiguas?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hai elementi con più versioni salvate del nuovo limite. Vuoi eliminare le versioni meno recenti?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しい上限を超える保存済みバージョンを持つ項目があります。古いバージョンを削除しますか？"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Você tem itens com mais versões salvas do que o novo limite. Deseja excluir as versões mais antigas?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有些项目保存的版本数量超过了新的上限。要删除较旧的版本吗？"
+          }
+        }
+      }
+    },
     "Your ClipBook trial has expired. Please purchase a license key from the online store and activate it to continue using clipboard history." : {
       "comment" : "Description of the trial period when the trial has expired.",
       "isCommentAutoGenerated" : true
@@ -30979,6 +32957,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "历史记录中有一个包含敏感内容的项目。是否删除？"
+          }
+        }
+      }
+    },
+    "Your history contains sensitive content in saved item revisions. Do you want to delete those revisions?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dein Verlauf enthält sensible Inhalte in gespeicherten Objektversionen. Möchtest du diese Versionen löschen?"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your history contains sensitive content in saved item revisions. Do you want to delete those revisions?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu historial contiene contenido confidencial en versiones guardadas de elementos. ¿Quieres eliminar esas versiones?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La cronologia contiene contenuti sensibili nelle versioni salvate degli elementi. Vuoi eliminare quelle versioni?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "履歴の保存済みの項目バージョンに機密コンテンツが含まれています。それらのバージョンを削除しますか？"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seu histórico contém conteúdo sensível em versões salvas de itens. Deseja excluir essas versões?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的历史记录在已保存的项目版本中包含敏感内容。要删除这些版本吗？"
           }
         }
       }
