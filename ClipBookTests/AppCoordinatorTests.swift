@@ -4429,7 +4429,9 @@ extension SharedProcessStateTests {
             let undone = try #require(harness.currentItem(item.id))
             #expect(try Self.fullItem(harness, item).text == "copy me")
             #expect(undone.copyCount == copied.copyCount)
-            #expect(undone.copiedAt == copied.copiedAt)
+            // Dates round-trip through SQLite as seconds since 1970, which can move
+            // them by a fraction of a microsecond.
+            #expect(abs(undone.copiedAt.timeIntervalSince(copied.copiedAt)) < 0.001)
             #expect(undone.modifiedAt == nil)
         }
 

@@ -1963,13 +1963,15 @@ enum PasteboardAndServicesTests {
             harness.coordinator.undoHistoryChange()
             let undone = try #require(harness.currentItem(item.id))
             #expect(try Self.full(harness, item.id).text == "merge target")
-            #expect(undone.copiedAt == before.copiedAt)
+            // Dates round-trip through SQLite as seconds since 1970, which can move
+            // them by a fraction of a microsecond.
+            #expect(abs(undone.copiedAt.timeIntervalSince(before.copiedAt)) < 0.001)
             #expect(undone.copyCount == before.copyCount)
 
             harness.coordinator.redoHistoryChange()
             let redone = try #require(harness.currentItem(item.id))
             #expect(try Self.full(harness, item.id).text == "merge target tail")
-            #expect(redone.copiedAt == merged.copiedAt)
+            #expect(abs(redone.copiedAt.timeIntervalSince(merged.copiedAt)) < 0.001)
             #expect(redone.copyCount == merged.copyCount)
         }
 
