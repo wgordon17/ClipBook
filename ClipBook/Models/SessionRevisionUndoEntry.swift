@@ -173,29 +173,30 @@ struct SessionRevisionUndoEntry {
             || heldSnapshots.contains { $0.summary.isSensitive || $0.summary.sensitivity == .sensitive }
     }
 
-    /// Whether the step holds more revisions after the original than `limit`
-    /// keeps. A history that is off keeps none, but a change made while it was
-    /// off records no revision, so such a step stays. Revisions are counted,
-    /// not their sequence numbers, which only grow and leave gaps as the
-    /// oldest revisions are deleted.
+    /// Whether the step has to go because the history is off. A change made
+    /// while it was off records no revision, so such a step stays. For a limit
+    /// that keeps some revisions, whether a step fits depends on the revisions
+    /// the store holds, so `AppCoordinator.itemIDsExceedingUndoLimit` decides
+    /// it from `intermediateRevisionDelta(_:)`.
     func exceedsUndoLimit(_ limit: RevisionHistoryLimit) -> Bool {
-        switch limit {
-        case .unlimited:
+        guard limit == .off else {
             return false
-        case .off:
-            return recordedSequence != nil
-                || !poppedRevisions.isEmpty
-                || !clearedRevisions.isEmpty
-                || !evictedRevisions.isEmpty
-        case .originalOnly:
-            return heldRevisionCountAfterOriginal > 0
-        case .revisions(let count):
-            return heldRevisionCountAfterOriginal > max(count, 0)
         }
+        return recordedSequence != nil
+            || !poppedRevisions.isEmpty
+            || !clearedRevisions.isEmpty
+            || !evictedRevisions.isEmpty
     }
 
-    private var heldRevisionCountAfterOriginal: Int {
-        heldSnapshots.filter { $0.summary.sequence > 0 }.count
+    /// How many more revisions after the original the store holds once the
+    /// step is undone or redone. Revisions are counted, not compared by
+    /// sequence number, which only grows and leaves gaps as the oldest
+    /// revisions are deleted.
+    func intermediateRevisionDelta(_ direction: Direction) -> Int {
+        let request = restoreRequest(direction)
+        let inserted = request.insertingRevisions.filter { $0.summary.sequence > 0 }.count
+        let deleted = request.deletingSequences.filter { $0 > 0 }.count
+        return inserted - deleted
     }
 
     /// Overwrites the bodies the step holds, for when the step is dropped. Each

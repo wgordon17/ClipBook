@@ -2015,9 +2015,53 @@ final class AppCoordinator: ObservableObject {
     }
   }
 
-  /// The items whose steps hold more revisions than `limit` keeps.
+  /// The items whose steps would leave more revisions after the original than
+  /// `limit` keeps if they were undone or redone. Every step on the way counts,
+  /// starting from the revisions the store holds now; an item whose revisions
+  /// cannot be read counts as exceeding.
   func itemIDsExceedingUndoLimit(_ limit: RevisionHistoryLimit) -> Set<UUID> {
-    Set(sessionUndoEntriesByToken.values.filter { $0.exceedsUndoLimit(limit) }.map(\.itemID))
+    var exceeding = Set(sessionUndoEntriesByToken.values.filter { $0.exceedsUndoLimit(limit) }.map(\.itemID))
+    let cap: Int
+    switch limit {
+    case .unlimited, .off:
+      return exceeding
+    case .originalOnly:
+      cap = 0
+    case .revisions(let count):
+      cap = max(count, 0)
+    }
+
+    var storedCounts: [UUID: Int?] = [:]
+    func storedCount(_ itemID: UUID) -> Int? {
+      if let known = storedCounts[itemID] {
+        return known
+      }
+      let count = (try? historyStore.fetchRevisions(for: itemID))?.filter { $0.sequence > 0 }.count
+      storedCounts[itemID] = count
+      return count
+    }
+
+    let walks: [(slots: [UUID?], direction: SessionRevisionUndoEntry.Direction)] = [
+      (undoGroupSlots, .undo), (redoGroupSlots, .redo),
+    ]
+    for walk in walks {
+      var running: [UUID: Int] = [:]
+      for token in walk.slots.reversed().compactMap({ $0 }) {
+        guard let entry = sessionUndoEntriesByToken[token], !exceeding.contains(entry.itemID) else {
+          continue
+        }
+        guard let start = running[entry.itemID] ?? storedCount(entry.itemID) else {
+          exceeding.insert(entry.itemID)
+          continue
+        }
+        let count = start + entry.intermediateRevisionDelta(walk.direction)
+        running[entry.itemID] = count
+        if count > cap {
+          exceeding.insert(entry.itemID)
+        }
+      }
+    }
+    return exceeding
   }
 
   /// The items whose steps hold sensitive content.

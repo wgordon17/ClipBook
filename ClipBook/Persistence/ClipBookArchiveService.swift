@@ -197,14 +197,20 @@ nonisolated final class ClipBookArchiveService: Sendable {
     /// is the same size, so a revision within this cap fits the store.
     static let maxRevisionPayloadBytes = 16 * 1024 * 1024
     static let maxTotalRevisionBytes = 512 * 1024 * 1024
-    /// What an export carries of revision content in all, kept well under
-    /// `maxArchiveEntryBytes` so history.json, which also holds the items and
-    /// the growth of encoding, stays under the per-entry cap.
+    /// What an export carries of revision content in all, counted before it is
+    /// encoded. history.json is held to `maxArchiveEntryBytes` as encoded by
+    /// `historyItemsByteBudget`.
     static let maxExportedTotalRevisionBytes = 128 * 1024 * 1024
+    /// What history.json holds besides its items: the wrapper of an encrypted
+    /// history and its `expectedAssets`. Kept out of what the items may take,
+    /// so the whole entry stays under `maxArchiveEntryBytes`.
+    static let historyJSONReserveBytes: UInt64 = 16 * 1024 * 1024
 
     let supportDirectory: URL
     let kdfIterations: Int
     let allowTestIterations: Bool
+    /// The most the encoded items of an export may take in history.json.
+    let historyItemsByteBudget: UInt64
 
     nonisolated enum MissingFileBehavior: Sendable {
         case returnNil
@@ -263,11 +269,14 @@ nonisolated final class ClipBookArchiveService: Sendable {
     init(
         supportDirectory: URL,
         kdfIterations: Int = HistoryCrypto.productionKDFIterations,
-        allowTestIterations: Bool = false
+        allowTestIterations: Bool = false,
+        historyItemsByteBudget: UInt64 = ClipBookArchiveService.maxArchiveEntryBytes
+            - ClipBookArchiveService.historyJSONReserveBytes
     ) {
         self.supportDirectory = supportDirectory
         self.kdfIterations = kdfIterations
         self.allowTestIterations = allowTestIterations
+        self.historyItemsByteBudget = historyItemsByteBudget
     }
 
     func inspect(at archiveURL: URL) throws -> ClipBookArchiveInspection {
@@ -372,6 +381,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             exportedItemCount = try Self.streamEncodedHistoryItems(
                 itemIDs: itemIDs,
                 encoder: encoder,
+                itemsByteBudget: historyItemsByteBudget,
                 loadBundle: loadBundle,
                 exportSession: &exportSession,
                 progress: progress
@@ -398,6 +408,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 itemIDs: itemIDs,
                 to: historyFileURL,
                 encoder: encoder,
+                itemsByteBudget: historyItemsByteBudget,
                 loadBundle: loadBundle,
                 exportSession: &exportSession,
                 progress: progress
@@ -715,9 +726,12 @@ nonisolated final class ClipBookArchiveService: Sendable {
 
     /// Encodes the items one at a time and returns how many were written. An
     /// item that is gone or left out still counts as handled for the progress.
+    /// The items together take at most `itemsByteBudget` bytes; an item that
+    /// would pass it is written with its revisions trimmed (`fitEncodedItem`).
     private static func streamEncodedHistoryItems(
         itemIDs: [UUID],
         encoder: JSONEncoder,
+        itemsByteBudget: UInt64,
         loadBundle: (UUID) throws -> ExportableItemBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?,
@@ -726,19 +740,28 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let comma = Data([0x2C]) // ','
         var handledCount = 0
         var exportedCount = 0
+        var emittedBytes: UInt64 = 0
         for itemID in itemIDs {
             let encodedItem = try autoreleasepool { () throws -> Data? in
                 guard let bundle = try loadBundle(itemID),
                       let exportedItem = try exportSession.makeArchiveItem(from: bundle) else {
                     return nil
                 }
-                return try encoder.encode(exportedItem)
+                let used = emittedBytes + (exportedCount > 0 ? 1 : 0)
+                return try fitEncodedItem(
+                    exportedItem,
+                    encoded: try encoder.encode(exportedItem),
+                    encoder: encoder,
+                    remainingBytes: itemsByteBudget > used ? itemsByteBudget - used : 0
+                )
             }
             if let encodedItem {
                 if exportedCount > 0 {
                     try emit(comma)
+                    emittedBytes += 1
                 }
                 try emit(encodedItem)
+                emittedBytes += UInt64(encodedItem.count)
                 exportedCount += 1
             }
             handledCount += 1
@@ -751,6 +774,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         itemIDs: [UUID],
         to destinationURL: URL,
         encoder: JSONEncoder,
+        itemsByteBudget: UInt64,
         loadBundle: (UUID) throws -> ExportableItemBundle?,
         exportSession: inout ArchiveExportSession,
         progress: ((ClipBookArchiveProgress) -> Void)?
@@ -776,6 +800,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let exportedCount = try streamEncodedHistoryItems(
             itemIDs: itemIDs,
             encoder: encoder,
+            itemsByteBudget: itemsByteBudget,
             loadBundle: loadBundle,
             exportSession: &exportSession,
             progress: progress
@@ -2523,6 +2548,69 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 isSensitive: summary.isSensitive ? true : nil
             )
         }
+    }
+
+    /// The encoding of the item when it fits `remainingBytes`; otherwise the
+    /// encoding of the item with its oldest revisions after the original left
+    /// out until it fits, numbered again from 0. The original stays unless not
+    /// even it fits, and then the item is written without its history. Throws
+    /// `archiveLimitExceeded` when the item does not fit without revisions.
+    static func fitEncodedItem(
+        _ item: ClipBookArchiveItem,
+        encoded: Data,
+        encoder: JSONEncoder,
+        remainingBytes: UInt64
+    ) throws -> Data {
+        if UInt64(encoded.count) <= remainingBytes {
+            return encoded
+        }
+        guard let revisions = item.revisions, !revisions.isEmpty else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+        var trimmed = item
+        trimmed.revisions = nil
+        let bareBytes = UInt64(try encoder.encode(trimmed).count)
+        guard bareBytes <= remainingBytes else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+
+        // The key and the brackets of the array: ,"revisions":[]
+        let arrayOverhead: UInt64 = 16
+        var available = remainingBytes - bareBytes
+        var kept: [ClipBookArchiveRevision] = []
+        if available >= arrayOverhead {
+            available -= arrayOverhead
+            let originalBytes = UInt64(try encoder.encode(revisions[0]).count)
+            if originalBytes <= available {
+                available -= originalBytes
+                var newest: [ClipBookArchiveRevision] = []
+                for revision in revisions.dropFirst().reversed() {
+                    let bytes = UInt64(try encoder.encode(revision).count) + 1 // and its comma
+                    guard bytes <= available else {
+                        break
+                    }
+                    available -= bytes
+                    newest.append(revision)
+                }
+                kept = [revisions[0]] + newest.reversed()
+            }
+        }
+
+        if kept.isEmpty {
+            trimmed.modifiedAt = nil
+            trimmed.lastAction = nil
+            trimmed.lastTransformRawValue = nil
+        } else {
+            for index in kept.indices {
+                kept[index].sequence = index
+            }
+            trimmed.revisions = kept
+        }
+        let result = try encoder.encode(trimmed)
+        guard UInt64(result.count) <= remainingBytes else {
+            throw ClipBookArchiveError.archiveLimitExceeded
+        }
+        return result
     }
 
     /// Checks the revisions of an archived item against the caps and against

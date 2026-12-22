@@ -686,7 +686,10 @@ nonisolated extension GRDBHistoryStore {
         )
     }
 
-    /// Every revision of the clip with its body, the original first.
+    /// Every revision of the clip that can be read, with its body, the original
+    /// first. A revision that fails authentication is left out, so one damaged
+    /// revision does not stand in the way of exporting the rest; its body is
+    /// never returned. Any other error is thrown.
     func hydrateRevisionSnapshots(
         in db: Database,
         clipID: UUID,
@@ -696,7 +699,15 @@ nonisolated extension GRDBHistoryStore {
             SELECT \(Self.revisionRowColumns) FROM clip_revisions
             WHERE clipId = ? ORDER BY sequence ASC
             """, arguments: [clipID.uuidString])
-        return try rows.map { try hydrateRevisionRow($0, clipID: clipID, in: db, keys: keys) }
+        var snapshots: [ClipboardRevisionSnapshot] = []
+        for row in rows {
+            do {
+                snapshots.append(try hydrateRevisionRow(row, clipID: clipID, in: db, keys: keys))
+            } catch HistoryStoreError.authenticationFailed {
+                continue
+            }
+        }
+        return snapshots
     }
 
     /// Deletes the revision at the sequence and returns the names of the blobs

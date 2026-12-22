@@ -4035,10 +4035,11 @@ extension SharedProcessStateTests {
 
             #expect(!entry.exceedsUndoLimit(.unlimited))
             #expect(entry.exceedsUndoLimit(.off))
-            #expect(entry.exceedsUndoLimit(.originalOnly))
-            #expect(entry.exceedsUndoLimit(.revisions(1)))
-            #expect(!entry.exceedsUndoLimit(.revisions(2)))
-            #expect(!entry.exceedsUndoLimit(.revisions(3)))
+            #expect(!entry.exceedsUndoLimit(.originalOnly))
+            // Undoing puts the evicted revision back and deletes the recorded one;
+            // redoing does the reverse.
+            #expect(entry.intermediateRevisionDelta(.undo) == 0)
+            #expect(entry.intermediateRevisionDelta(.redo) == 0)
 
             entry.clearExpiry()
             #expect(entry.earliestExpiresAt == nil)
@@ -4046,7 +4047,8 @@ extension SharedProcessStateTests {
 
             let unrecorded = SessionRevisionUndoEntry(itemID: post.id, previousItem: post, postItem: post)
             #expect(!unrecorded.exceedsUndoLimit(.off))
-            #expect(!unrecorded.exceedsUndoLimit(.originalOnly))
+            #expect(unrecorded.intermediateRevisionDelta(.undo) == 0)
+            #expect(unrecorded.intermediateRevisionDelta(.redo) == 0)
 
             var sensitive = entry
             sensitive.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 1, text: "secret", isSensitive: true))]
@@ -4075,15 +4077,20 @@ extension SharedProcessStateTests {
             entry.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 40, text: "before"))
 
             #expect(!entry.exceedsUndoLimit(.unlimited))
-            #expect(!entry.exceedsUndoLimit(.revisions(25)))
             #expect(!entry.exceedsUndoLimit(.revisions(1)))
-            #expect(entry.exceedsUndoLimit(.originalOnly))
             #expect(entry.exceedsUndoLimit(.off))
+            #expect(entry.intermediateRevisionDelta(.undo) == -1)
+            #expect(entry.intermediateRevisionDelta(.redo) == 1)
 
-            // The original is not counted, so a step holding only it fits every limit but off.
-            entry.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 0, text: "before"))
-            #expect(!entry.exceedsUndoLimit(.originalOnly))
-            #expect(!entry.exceedsUndoLimit(.revisions(5)))
+            entry.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 31, text: "old"))]
+            #expect(entry.intermediateRevisionDelta(.undo) == 0)
+            #expect(entry.intermediateRevisionDelta(.redo) == 0)
+
+            // The original is not counted.
+            var first = SessionRevisionUndoEntry(itemID: previous.id, previousItem: previous, postItem: post, recordedSequence: 0)
+            first.previousSnapshot = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 0, text: "before"))
+            #expect(first.intermediateRevisionDelta(.undo) == 0)
+            #expect(first.intermediateRevisionDelta(.redo) == 0)
         }
 
         @Test
@@ -4110,6 +4117,79 @@ extension SharedProcessStateTests {
             #expect(harness.coordinator.sessionUndoEntriesByToken.count == stepCount)
             harness.coordinator.undoHistoryChange()
             #expect(try harness.fullItem(item.id).text == "v29")
+        }
+
+        @MainActor
+        private static func editNineTimesThenRevertToSix(
+            _ harness: TestCoordinatorHarness,
+            _ item: ClipboardItem,
+            limit: Int
+        ) throws {
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(limit).rawValue
+            try harness.seedHistory([item])
+            for step in 1...9 {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v\(step)")
+            }
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence).sorted() == Array(0...8))
+            harness.coordinator.revert(try #require(harness.currentItem(item.id)), toSequence: 6)
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence).sorted() == Array(0...5))
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitDropsARevertStepWhoseUndoWouldRestoreMoreRevisionsThanItKeeps() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("v0", at: 100)
+            try Self.editNineTimesThenRevertToSix(harness, item, limit: 10)
+
+            // Five revisions after the original fit, so nothing is pruned, but
+            // undoing the revert would bring three more back.
+            harness.coordinator.setRevisionHistoryLimit(5)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).filter { $0.sequence > 0 }.count <= 5)
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitKeepsARevertStepWhoseUndoStillFits() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("v0", at: 100)
+            try Self.editNineTimesThenRevertToSix(harness, item, limit: 25)
+            let stepCount = harness.coordinator.sessionUndoEntriesByToken.count
+
+            // Undoing the revert brings back eight revisions after the original, within 10.
+            harness.coordinator.setRevisionHistoryLimit(10)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 10)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == stepCount)
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "v9")
+        }
+
+        @Test
+        @MainActor
+        func loweringTheLimitDropsAStepWhoseRedoWouldRestoreMoreRevisionsThanItKeeps() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.revisionHistoryLimit = RevisionHistoryLimit.revisions(10).rawValue
+            let item = Self.textItem("v0", at: 100)
+            try harness.seedHistory([item])
+            for step in 1...7 {
+                harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "v\(step)")
+            }
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).filter { $0.sequence > 0 }.count == 5)
+
+            // Five revisions after the original fit, but redoing would bring a sixth back.
+            harness.coordinator.setRevisionHistoryLimit(5)
+
+            #expect(harness.model.forkPreferences.revisionHistoryLimit == 5)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
         }
 
         // MARK: Partial clear, revival and fork preferences
@@ -4204,6 +4284,43 @@ extension SharedProcessStateTests {
             #expect(try harness.fullItem(item.id).text == "Revival edited")
             // The item keeps its revisions, as Put Back does.
             #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
+        }
+
+        @Test
+        @MainActor
+        func puttingBackAnEditedItemFromTheTrashKeepsItsRevisionsAndCanStillRevertThem() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("Put back original", at: 100)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "Put back first")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "Put back second")
+            let edited = try #require(harness.currentItem(item.id))
+            let modifiedAt = try #require(edited.modifiedAt)
+            #expect(edited.revisionCount == 2)
+            let revisionsBefore = try harness.historyStore.fetchRevisions(for: item.id)
+            #expect(revisionsBefore.map(\.sequence).sorted() == [0, 1])
+
+            harness.coordinator.delete(edited)
+            #expect(try harness.trashedIDs() == [item.id])
+            #expect(try harness.historyStore.fetchRevisions(for: item.id) == revisionsBefore)
+            let trashed = try #require(try harness.historyStore.fetchTrashedItems().first { $0.id == item.id })
+
+            harness.coordinator.putBack([trashed])
+
+            #expect(try harness.trashedIDs().isEmpty)
+            let restored = try #require(harness.currentItem(item.id))
+            #expect(restored.revisionCount == 2)
+            // Dates go through SQLite, which can move them by a fraction of a millisecond.
+            #expect(abs(try #require(restored.modifiedAt).timeIntervalSince(modifiedAt)) < 0.001)
+            #expect(try harness.fullItem(item.id).text == "Put back second")
+            #expect(try harness.historyStore.fetchRevisions(for: item.id) == revisionsBefore)
+
+            harness.coordinator.revertLastChange(for: restored)
+
+            #expect(try harness.fullItem(item.id).text == "Put back first")
+            #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
+            #expect(harness.currentItem(item.id)?.revisionCount == 1)
         }
 
         @Test
@@ -5127,22 +5244,6 @@ extension SharedProcessStateTests {
             harness.coordinator.setSensitive(value, for: try current(harness, id))
         }
 
-        private static func canaryPatterns(_ canary: String) -> [Data] {
-            [Data(canary.utf8), canary.data(using: .utf16LittleEndian), canary.data(using: .utf16BigEndian)].compactMap { $0 }
-        }
-
-        @MainActor
-        private static func filesContain(_ harness: TestCoordinatorHarness, _ canaries: [String]) -> [String] {
-            var found: [String] = []
-            for name in ["History.sqlite", "History.sqlite-wal"] {
-                guard let bytes = try? Data(contentsOf: harness.supportDirectory.appendingPathComponent(name)) else { continue }
-                for canary in canaries where canaryPatterns(canary).contains(where: { bytes.range(of: $0) != nil }) {
-                    found.append("\(canary) in \(name)")
-                }
-            }
-            return found
-        }
-
         // MARK: Marking sensitive
 
         @Test
@@ -5168,7 +5269,7 @@ extension SharedProcessStateTests {
             #expect(try SQL.count(at: db, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
 
             harness.historyStore.flushPendingFreePageRelease()
-            #expect(Self.filesContain(harness, [first, second]).isEmpty)
+            try TestSupport.expectNoPlaintext([first, second], inDatabaseAt: harness.supportDirectory)
         }
 
         @Test
@@ -5185,7 +5286,7 @@ extension SharedProcessStateTests {
             harness.historyStore.flushPendingFreePageRelease()
 
             #expect(try SQL.count(at: Self.dbURL(harness), "clip_revisions", where: "isEncrypted = 1") == 1)
-            #expect(Self.filesContain(harness, [first]).isEmpty)
+            try TestSupport.expectNoPlaintext([first], inDatabaseAt: harness.supportDirectory)
         }
 
         // MARK: Marking not sensitive
@@ -5621,7 +5722,7 @@ extension SharedProcessStateTests {
             #expect(try Self.current(harness, item.id).sensitivity == .sensitive)
             #expect(try Self.current(harness, item.id).title == "A name")
             harness.historyStore.flushPendingFreePageRelease()
-            #expect(Self.filesContain(harness, [canary]).isEmpty)
+            try TestSupport.expectNoPlaintext([canary], inDatabaseAt: harness.supportDirectory)
         }
     }
 }
@@ -5710,21 +5811,6 @@ extension SharedProcessStateTests {
                 "clip_revisions",
                 where: "clipId = '\(id.uuidString)'"
             )
-        }
-
-        @MainActor
-        private static func databaseHolds(_ harness: TestCoordinatorHarness, _ canaries: [String]) -> [String] {
-            harness.historyStore.flushPendingFreePageRelease()
-            var found: [String] = []
-            for name in ["History.sqlite", "History.sqlite-wal"] {
-                guard let bytes = try? Data(contentsOf: harness.supportDirectory.appendingPathComponent(name)) else { continue }
-                for canary in canaries {
-                    for (label, needle) in Revisions.rawBytePatterns(for: canary) where bytes.range(of: needle) != nil {
-                        found.append("\(label) \(canary.prefix(10)) in \(name)")
-                    }
-                }
-            }
-            return found
         }
 
         private static func thrownError(_ body: () throws -> Void) -> NSError? {
@@ -5872,7 +5958,8 @@ extension SharedProcessStateTests {
                 #expect(harness.currentItem(fixture.declaredSensitive.id) == nil)
                 #expect(try Self.revisionRows(harness, fixture.inlineSecret.id) == 0)
                 #expect(try Self.revisionRows(harness, fixture.declaredSensitive.id) == 0)
-                #expect(Self.databaseHolds(harness, [Self.secretToken, Self.sensitiveWords]).isEmpty)
+                harness.historyStore.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([Self.secretToken, Self.sensitiveWords], inDatabaseAt: harness.supportDirectory)
             }
         }
 
@@ -5892,7 +5979,8 @@ extension SharedProcessStateTests {
                 #expect(try Self.revisionRows(harness, fixture.plain.id) == 2)
                 #expect(harness.currentItem(fixture.inlineSecret.id)?.holdsSensitiveRevisionContent != true)
                 #expect(harness.currentItem(fixture.declaredSensitive.id)?.holdsSensitiveRevisionContent != true)
-                #expect(Self.databaseHolds(harness, [Self.secretToken, Self.sensitiveWords]).isEmpty)
+                harness.historyStore.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([Self.secretToken, Self.sensitiveWords], inDatabaseAt: harness.supportDirectory)
 
                 let plainBundle = try #require(try harness.historyStore.fetchExportableItemBundle(id: fixture.plain.id, includesRevisions: true))
                 #expect(plainBundle.revisions.map(\.text) == ["plain zero", "plain one"])

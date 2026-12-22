@@ -500,6 +500,55 @@ enum TestSupport {
         directory.appendingPathComponent("History.sqlite", isDirectory: false)
     }
 
+    /// The ways `canary` could be spelled in a database file: UTF-8, UTF-16,
+    /// and the three alignments of base64.
+    static func plaintextPatterns(for canary: String) -> [(String, Data)] {
+        let utf8 = Data(canary.utf8)
+        var patterns: [(String, Data)] = [("utf8", utf8)]
+        if let le = canary.data(using: .utf16LittleEndian) { patterns.append(("utf16LE", le)) }
+        if let be = canary.data(using: .utf16BigEndian) { patterns.append(("utf16BE", be)) }
+        for pad in 0..<3 {
+            let encoded = (Data(repeating: 0x41, count: pad) + utf8).base64EncodedString()
+            let drop = pad == 0 ? 0 : 4
+            let usable = ((utf8.count + pad) / 3) * 4 - drop
+            if usable >= 8 {
+                let start = encoded.index(encoded.startIndex, offsetBy: drop)
+                patterns.append(("base64-\(pad)", Data(encoded[start..<encoded.index(start, offsetBy: usable)].utf8)))
+            }
+        }
+        return patterns
+    }
+
+    /// Where the canaries are found in the history database of the store in
+    /// `directory` and in its write-ahead log. The database has to be
+    /// readable, so a scan cannot pass by having nothing to look at; only the
+    /// log may be missing.
+    static func plaintextHits(of canaries: [String], inDatabaseAt directory: URL) throws -> [String] {
+        var files = [("History.sqlite", try Data(contentsOf: historyDatabaseURL(in: directory)))]
+        let walURL = directory.appendingPathComponent("History.sqlite-wal", isDirectory: false)
+        if FileManager.default.fileExists(atPath: walURL.path) {
+            files.append(("History.sqlite-wal", try Data(contentsOf: walURL)))
+        }
+        var hits: [String] = []
+        for (name, bytes) in files {
+            for canary in canaries {
+                for (label, needle) in plaintextPatterns(for: canary) where bytes.range(of: needle) != nil {
+                    hits.append("\(label) \(canary.prefix(12)) in \(name)")
+                }
+            }
+        }
+        return hits
+    }
+
+    static func expectNoPlaintext(
+        _ canaries: [String],
+        inDatabaseAt directory: URL,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        let hits = try plaintextHits(of: canaries, inDatabaseAt: directory)
+        #expect(hits.isEmpty, "\(hits)", sourceLocation: sourceLocation)
+    }
+
     static let snapshotScale = 2
     /// Layer backing scale pinned for offscreen snapshots so layer-backed icons and SwiftUI views
     /// rasterize identically across 1x headless/external displays and 2x Retina displays.

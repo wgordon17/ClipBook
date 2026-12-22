@@ -5869,12 +5869,12 @@ extension SQLiteHistoryStoreAndArchiveTests {
             try TestSupport.withTemporaryHistoryStore { store, _ in
                 try store.upsert(ClipboardItem.fixture(text: "plan"))
 
-                let fetchAllPlan = try store.explainQueryPlan(
+                let fetchAllPlan = try store.explainQueryPlanForTesting(
                     "\(GRDBHistoryStore.clipBatchSelectClause) \(GRDBHistoryStore.activeItemsWhereAndOrderSQL)"
                 ).joined(separator: "\n")
                 #expect(fetchAllPlan.contains("idx_clips_active_copiedAt"), "\(fetchAllPlan)")
                 #expect(!fetchAllPlan.contains("TEMP B-TREE"), "\(fetchAllPlan)")
-                let searchPlan = try store.explainQueryPlan("""
+                let searchPlan = try store.explainQueryPlanForTesting("""
                     SELECT c.id, c.kind, c.isEncrypted, c.sourceAppName, c.title, c.filePathsData, c.linkPreviewData,
                            cc.text, cc.qrCodeText
                     FROM clips c
@@ -5887,7 +5887,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     #expect(plan.contains("clips"))
                 }
 
-                let revisionPlan = try store.explainQueryPlan("""
+                let revisionPlan = try store.explainQueryPlanForTesting("""
                     SELECT sequence, action, transformRawValue, createdAt, kind, title, byteSize, preview,
                            isSensitive, sensitivity, isEncrypted, expiresAt, confidentialContentKey
                     FROM clip_revisions
@@ -6286,23 +6286,6 @@ extension SQLiteHistoryStoreAndArchiveTests {
             return (text ?? "").split(separator: ",").compactMap { Int($0) }
         }
 
-        static func rawBytePatterns(for canary: String) -> [(String, Data)] {
-            let utf8 = Data(canary.utf8)
-            var patterns: [(String, Data)] = [("utf8", utf8)]
-            if let le = canary.data(using: .utf16LittleEndian) { patterns.append(("utf16LE", le)) }
-            if let be = canary.data(using: .utf16BigEndian) { patterns.append(("utf16BE", be)) }
-            for pad in 0..<3 {
-                let encoded = (Data(repeating: 0x41, count: pad) + utf8).base64EncodedString()
-                let drop = pad == 0 ? 0 : 4
-                let usable = ((utf8.count + pad) / 3) * 4 - drop
-                if usable >= 8 {
-                    let start = encoded.index(encoded.startIndex, offsetBy: drop)
-                    patterns.append(("base64-\(pad)", Data(encoded[start..<encoded.index(start, offsetBy: usable)].utf8)))
-                }
-            }
-            return patterns
-        }
-
         @Test
         func redactedSecretRevisionIsSealedAndLeavesNoCanaryInTheDatabaseFiles() throws {
             try TestSupport.withTemporaryHistoryStore { store, directory in
@@ -6328,15 +6311,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%' AND isEncrypted = 1") >= 2)
                 #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
 
-                for name in ["History.sqlite", "History.sqlite-wal"] {
-                    let url = directory.appendingPathComponent(name)
-                    guard let bytes = try? Data(contentsOf: url) else { continue }
-                    for canary in [textCanary, titleCanary, htmlCanary] {
-                        for (label, needle) in Self.rawBytePatterns(for: canary) {
-                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
-                        }
-                    }
-                }
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary, htmlCanary], inDatabaseAt: directory)
 
                 let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
                 let original = try #require(bundle.revisions.first)
@@ -6348,7 +6323,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
         }
 
         @Test
-        func tamperedSealedRevisionRowsFailClosedOnExportAndRevert() throws {
+        func tamperedSealedRevisionRowsAreLeftOutOfExportsAndRefusedByRevert() throws {
             func seeded(_ store: GRDBHistoryStore, _ text: String) throws -> UUID {
                 let item = ClipboardItem.fixture(text: text, sensitivity: .sensitive)
                 try store.upsert(item)
@@ -6365,9 +6340,10 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
                 // (a) an oversized hash is refused without trapping.
                 try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))' WHERE clipId = '\(id.uuidString)';")
-                #expect(throws: HistoryStoreError.authenticationFailed) {
-                    _ = try store.fetchExportableItemBundle(id: id, includesRevisions: true)
-                }
+                // An export leaves out a revision that cannot be read, and still loads the item.
+                let damaged = try #require(try store.fetchExportableItemBundle(id: id, includesRevisions: true))
+                #expect(damaged.revisions.isEmpty)
+                #expect(damaged.item.id == id)
                 #expect(throws: HistoryStoreError.authenticationFailed) {
                     _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
                 }
@@ -6378,8 +6354,10 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let id = try seeded(store, bodyA)
                 // (b) a sealed row cannot be turned into a plain one.
                 try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 0 WHERE clipId = '\(id.uuidString)';")
+                let downgraded = try #require(try store.fetchExportableItemBundle(id: id, includesRevisions: true))
+                #expect(downgraded.revisions.isEmpty)
                 #expect(throws: HistoryStoreError.authenticationFailed) {
-                    _ = try store.fetchExportableItemBundle(id: id, includesRevisions: true)
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
                 }
             }
 
@@ -6407,6 +6385,21 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
                 }
                 #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id.uuidString)'") == 1)
+            }
+        }
+
+        @Test
+        func anExportBundleLeavesOutOnlyTheRevisionThatCannotBeRead() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "base", mutations: 3)
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))'
+                    WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;
+                    """)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.summary.sequence) == [0, 2])
+                #expect(bundle.revisions.map(\.text) == ["base", "base v2"])
             }
         }
 
@@ -6938,14 +6931,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 1)
 
                 store.flushPendingFreePageRelease()
-                for name in ["History.sqlite", "History.sqlite-wal"] {
-                    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name)) else { continue }
-                    for canary in [textCanary, titleCanary] {
-                        for (label, needle) in Self.rawBytePatterns(for: canary) {
-                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
-                        }
-                    }
-                }
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary], inDatabaseAt: directory)
                 let bundle = try #require(try store.fetchExportableItemBundle(id: marked.id, includesRevisions: true))
                 #expect(bundle.revisions.first?.text == textCanary)
                 #expect(bundle.revisions.first?.summary.title == titleCanary)
@@ -7142,14 +7128,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
 
                 store.flushPendingFreePageRelease()
-                for name in ["History.sqlite", "History.sqlite-wal"] {
-                    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name)) else { continue }
-                    for canary in [textCanary, titleCanary, htmlCanary] {
-                        for (label, needle) in Self.rawBytePatterns(for: canary) {
-                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
-                        }
-                    }
-                }
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary, htmlCanary], inDatabaseAt: directory)
 
                 let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
                 #expect(bundle.revisions.first?.text == textCanary)
@@ -7474,14 +7453,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
 
                 store.flushPendingFreePageRelease()
-                for name in ["History.sqlite", "History.sqlite-wal"] {
-                    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name)) else { continue }
-                    for canary in [textCanary, titleCanary] {
-                        for (label, needle) in Self.rawBytePatterns(for: canary) {
-                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
-                        }
-                    }
-                }
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary], inDatabaseAt: directory)
                 let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
                 #expect(bundle.revisions.map(\.text) == (0..<3).map { "\(textCanary) \($0)" })
                 #expect(bundle.revisions.allSatisfy { $0.summary.title == titleCanary })
@@ -7600,22 +7572,6 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
         static func listDirectory(_ url: URL) throws -> [String] {
             try fileManager.contentsOfDirectory(atPath: url.path).sorted()
-        }
-
-        static func allDatabaseBytes(in directory: URL) -> [(String, Data)] {
-            ["History.sqlite", "History.sqlite-wal"].compactMap { name in
-                (try? Data(contentsOf: directory.appendingPathComponent(name))).map { (name, $0) }
-            }
-        }
-
-        static func expectNoPlaintext(_ canaries: [String], inDatabaseAt directory: URL) {
-            for (name, bytes) in allDatabaseBytes(in: directory) {
-                for canary in canaries {
-                    for (label, needle) in Revisions.rawBytePatterns(for: canary) {
-                        #expect(bytes.range(of: needle) == nil, "\(label) of \(canary.prefix(12)) found in \(name)")
-                    }
-                }
-            }
         }
 
         // MARK: Crafted single-file archives
@@ -7885,6 +7841,97 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(bundle.revisions.first?.text == "r0")
                 #expect(bundle.revisions.first?.summary.isOriginal == true)
                 #expect(bundle.revisions.last?.text == "r\(revisionCount - 1)")
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func anExportDropsOldRevisionsToKeepItsHistoryWithinTheEncodedSizeBudget(encrypted: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                // Newlines are escaped in JSON, so each revision encodes to about twice its raw size.
+                _ = try source.replaceRevisions(
+                    (0..<10).map { Self.revisionSnapshot($0, text: String(repeating: "\($0)\n", count: 500)) },
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                let archiveURL = workspace.appendingPathComponent("Budget.clipbookarchive")
+                let passphrase = encrypted ? "budget-archive-passphrase" : nil
+                _ = try ClipBookArchiveService(
+                    supportDirectory: sourceSupport,
+                    kdfIterations: Self.testIterations,
+                    allowTestIterations: true,
+                    historyItemsByteBudget: 8_000
+                ).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    passphrase: passphrase,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: archiveURL, into: dest, passphrase: passphrase)
+                #expect(result.itemIDs == [item.id])
+                let revisions = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(revisions.count >= 2 && revisions.count < 10)
+                #expect(revisions.first?.text == String(repeating: "0\n", count: 500))
+                #expect(revisions.first?.summary.isOriginal == true)
+                #expect(revisions.last?.text == String(repeating: "9\n", count: 500))
+                #expect(revisions.map(\.summary.sequence) == Array(0..<revisions.count))
+            }
+        }
+
+        @Test
+        func anExportFailsOnlyWhenAnItemWithoutRevisionsExceedsTheEncodedSizeBudget() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: String(repeating: "x", count: 5_000))],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                func export(budget: UInt64, named name: String) throws -> URL {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+                    _ = try ClipBookArchiveService(
+                        supportDirectory: sourceSupport,
+                        kdfIterations: Self.testIterations,
+                        allowTestIterations: true,
+                        historyItemsByteBudget: budget
+                    ).export(
+                        itemIDs: [item.id],
+                        tags: [],
+                        to: url,
+                        includesRevisionHistory: true,
+                        containerFormat: .directoryBundle,
+                        loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                    )
+                    return url
+                }
+
+                // Not even the original fits, so the item goes without its history.
+                let bare = try export(budget: 2_000, named: "Bare")
+                let json = try String(contentsOf: bare.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(json.contains("current body"))
+                #expect(!json.contains("revisions") && !json.contains("modifiedAt"))
+
+                #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
+                    _ = try export(budget: 50, named: "Tiny")
+                }
             }
         }
 
@@ -8537,7 +8584,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(sealedSensitiveRows == sourcePattern.values.reduce(0) { $0 + $1.filter { $0 }.count })
                 #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isSensitive = 1 AND isEncrypted = 0") == 0)
                 v2Dest.flushPendingFreePageRelease()
-                Self.expectNoPlaintext([Self.imageTitleCanary, Self.linkTitleCanary, matrix.secret, "pass12345"], inDatabaseAt: v2Support)
+                try TestSupport.expectNoPlaintext([Self.imageTitleCanary, Self.linkTitleCanary, matrix.secret, "pass12345"], inDatabaseAt: v2Support)
 
                 // Exporting the imported history without a passphrase strips the sensitive revisions again.
                 let reexportURL = workspace.appendingPathComponent("Reexport.clipbookarchive", isDirectory: true)
@@ -8588,7 +8635,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(try Revisions.count(at: dbURL, "clip_revisions") == 0)
                 #expect(try Revisions.count(at: dbURL, "clip_revision_blobs") == 0)
                 dest.flushPendingFreePageRelease()
-                Self.expectNoPlaintext([secret], inDatabaseAt: destSupport)
+                try TestSupport.expectNoPlaintext([secret], inDatabaseAt: destSupport)
 
                 // Without the flag the same archive keeps the sealed revision.
                 let keepSupport = try Self.makeSupportDirectory(in: workspace, named: "Keep")
@@ -8673,7 +8720,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let header = try #require(try store.fetchActiveItemHeader(id: id))
                 #expect(header.hasSensitiveRevisions == true)
                 store.flushPendingFreePageRelease()
-                Self.expectNoPlaintext([canary], inDatabaseAt: support)
+                try TestSupport.expectNoPlaintext([canary], inDatabaseAt: support)
             }
         }
 
@@ -9359,5 +9406,27 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 }
             }
         }
+    }
+}
+
+extension HistoryCrypto {
+    /// Seals an entry in the layout older archives use, which holds the
+    /// plaintext as it is, so tests can build legacy archives to import.
+    static func sealLegacyArchiveEntry(
+        _ plaintext: Data,
+        key: SymmetricKey,
+        archiveID: UUID,
+        manifestDigest: Data,
+        relativePath: String
+    ) throws -> Data {
+        try sealArchiveEntryBytes(
+            plaintext,
+            magic: archiveEntryMagic,
+            entryEncoding: archiveEntryEncodingLegacy,
+            key: key,
+            archiveID: archiveID,
+            manifestDigest: manifestDigest,
+            relativePath: relativePath
+        )
     }
 }

@@ -338,7 +338,7 @@ nonisolated extension GRDBHistoryStore {
 
     /// The lines of SQLite's plan for the statement, for tests that check which
     /// tables and indexes a read touches.
-    func explainQueryPlan(_ sql: String, arguments: StatementArguments = StatementArguments()) throws -> [String] {
+    func explainQueryPlanForTesting(_ sql: String, arguments: StatementArguments = StatementArguments()) throws -> [String] {
         try withRead { db, _ in
             try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN \(sql)", arguments: arguments).map { row in
                 (row["detail"] as String?) ?? ""

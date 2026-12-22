@@ -491,28 +491,7 @@ nonisolated enum HistoryCrypto {
         )
     }
 
-    /// Seals an entry in the layout older archives use, which holds the
-    /// plaintext as it is. This is a compatibility fixture for building legacy
-    /// entries to test reading them; production code must never write one.
-    static func sealLegacyArchiveEntry(
-        _ plaintext: Data,
-        key: SymmetricKey,
-        archiveID: UUID,
-        manifestDigest: Data,
-        relativePath: String
-    ) throws -> Data {
-        try sealArchiveEntryBytes(
-            plaintext,
-            magic: archiveEntryMagic,
-            entryEncoding: archiveEntryEncodingLegacy,
-            key: key,
-            archiveID: archiveID,
-            manifestDigest: manifestDigest,
-            relativePath: relativePath
-        )
-    }
-
-    private static func sealArchiveEntryBytes(
+    static func sealArchiveEntryBytes(
         _ plaintext: Data,
         magic: Data,
         entryEncoding: UInt8,
