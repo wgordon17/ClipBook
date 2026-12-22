@@ -2403,17 +2403,22 @@ nonisolated final class ClipBookArchiveService: Sendable {
         (title?.utf8.count ?? 0) + (text?.utf8.count ?? 0) + (html?.utf8.count ?? 0) + rtfByteCount
     }
 
-    /// The revisions an export carries, numbered again from the original with
-    /// none missing, or nil when none are left. A revision that expires is
-    /// never exported. An archive without a passphrase also leaves out one that
-    /// holds sensitive content, however the store marked it.
+    /// The revisions an export carries, numbered again from the first one
+    /// carried with none missing, or nil when none are left. A revision that
+    /// expires is never exported. An archive without a passphrase also leaves
+    /// out one that holds sensitive content, however the store marked it.
     ///
     /// What is carried stays within what an import accepts, so the archive can
     /// be imported again. A revision over the size cap of one revision is left
-    /// out. Then the oldest revisions after the original go until the item is
-    /// within the cap on its revisions and the archive, counting what earlier
-    /// items took, is within the caps on revisions and their size. The original
-    /// stays unless not even it fits.
+    /// out. Then the oldest revisions after the first carried go until the item
+    /// is within the cap on its revisions and the archive, counting what
+    /// earlier items took, is within the caps on revisions and their size.
+    /// The first one carried stays unless not even it fits.
+    ///
+    /// When the original itself is left out (it expires, it holds sensitive
+    /// content in an unencrypted export, or it is over the size cap), the
+    /// earliest revision that remains is exported as the original, with no
+    /// action.
     static func exportedRevisions(
         of bundle: ExportBundle,
         isEncrypted: Bool,

@@ -275,38 +275,4 @@ nonisolated extension HistoryStore {
             mutating: mutate
         )
     }
-
-    func applyTrackedMutation(
-        to clipID: UUID,
-        action: ClipboardModificationAction,
-        transformRawValue: String?,
-        limit: RevisionHistoryLimit,
-        modifiedAt: Date,
-        convertingExternalAssets: Bool,
-        mutating mutate: (inout ClipboardItem) throws -> Void
-    ) throws -> ClipMutationOutcome? {
-        try applyTrackedMutation(
-            to: clipID,
-            action: action,
-            transformRawValue: transformRawValue,
-            limit: limit,
-            modifiedAt: modifiedAt,
-            convertingExternalAssets: convertingExternalAssets,
-            marksConfidentialContent: false,
-            mutating: mutate
-        )
-    }
-
-    func revert(clipID: UUID, toSequence targetSequence: Int) throws -> (
-        previousItem: ClipboardItem,
-        item: ClipboardItem,
-        preRevertSnapshot: EncodedRevisionSnapshot?,
-        poppedRevisions: [EncodedRevisionSnapshot]
-    )? {
-        try revert(clipID: clipID, toSequence: targetSequence, convertingExternalAssets: true)
-    }
-
-    func restoreMutationState(_ request: ClipboardRevisionRestoreRequest) throws -> ClipboardItem? {
-        try restoreMutationState(request, convertingExternalAssets: true)
-    }
 }

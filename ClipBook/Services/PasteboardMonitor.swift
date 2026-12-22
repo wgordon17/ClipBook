@@ -506,8 +506,8 @@ final class PasteboardMonitor {
 
     private func mergeCopiedItem(_ item: ClipboardItem) throws {
         guard let targetItem = try copyAndMergeTargetItem(),
-              copyAndMergeText(for: targetItem) != nil,
-              copyAndMergeText(for: item) != nil else {
+              Self.mergeableText(of: targetItem) != nil,
+              Self.mergeableText(of: item) != nil else {
             try capture(item)
             return
         }
@@ -786,10 +786,6 @@ final class PasteboardMonitor {
         }
         targetItem = targetItem.rebuildingSearchText(tagNames: targetItem.tags.compactMap { tagNamesByID[$0] })
         return mergedText
-    }
-
-    private func copyAndMergeText(for item: ClipboardItem) -> String? {
-        Self.mergeableText(of: item)
     }
 
     private static func mergeableText(of item: ClipboardItem) -> String? {

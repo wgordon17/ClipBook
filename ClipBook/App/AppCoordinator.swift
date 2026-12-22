@@ -2981,7 +2981,7 @@ final class AppCoordinator: ObservableObject {
         return
       }
       if isSensitive {
-        for token in sessionUndoEntriesByToken.keys where sessionUndoEntriesByToken[token]?.itemID == item.id {
+        for (token, entry) in sessionUndoEntriesByToken where entry.itemID == item.id {
           sessionUndoEntriesByToken[token]?.markSensitive()
         }
       }
@@ -3593,13 +3593,11 @@ final class AppCoordinator: ObservableObject {
       model.replace(result.item)
       if isSensitiveClear {
         purgeSessionUndoEntries(for: [item.id])
-        rescheduleExpiryTimer()
       } else if result.clearedRevisions.isEmpty {
         // Revisions that could not be read are gone, and no step can bring them back.
         if result.previousItem.hasRevisions {
           purgeSessionUndoEntries(for: [item.id])
         }
-        rescheduleExpiryTimer()
       } else {
         let entry = SessionRevisionUndoEntry.clear(
           previousItem: result.previousItem,
@@ -3609,8 +3607,8 @@ final class AppCoordinator: ObservableObject {
           clearedRevisions: result.clearedRevisions
         )
         registerSessionRevisionUndo(entry)
-        rescheduleExpiryTimer()
       }
+      rescheduleExpiryTimer()
     } catch HistoryStoreError.requiresSensitiveConfirmation {
       presentClearSensitiveRevisionsAlert(for: item)
     } catch {
@@ -4336,7 +4334,7 @@ final class AppCoordinator: ObservableObject {
       ImageAssetStore.secureUnlinkBatch(urls)
     }
     // Undo and redo steps of the item no longer have those files to bring back.
-    for token in sessionUndoEntriesByToken.keys where sessionUndoEntriesByToken[token]?.itemID == item.id {
+    for (token, entry) in sessionUndoEntriesByToken where entry.itemID == item.id {
       sessionUndoEntriesByToken[token]?.clearLinkPreviewDetails()
     }
   }

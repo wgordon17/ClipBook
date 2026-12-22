@@ -498,11 +498,7 @@ final class ItemPreviewToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
 
   static func actionIdentifiers(for item: ClipboardItem) -> [NSToolbarItem.Identifier] {
     switch item.kind {
-    case .text, .richText:
-      return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
-    case .color:
-      return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
-    case .email:
+    case .text, .richText, .color, .email:
       return [favoriteIdentifier, tagsIdentifier, moreActionsIdentifier, editIdentifier]
     case .link:
       // Open in ... goes last, so the labelled item ends the toolbar.
