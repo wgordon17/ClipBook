@@ -1231,6 +1231,24 @@ import Testing
     }
 
     @Test
+    func releaseForkArchivesWithImplicitModules() throws {
+        let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh")
+        let scriptText = try String(contentsOf: scriptURL, encoding: .utf8)
+
+        let archiveStart = try #require(scriptText.range(of: "\nxcodebuild archive \\\n"))
+        let archiveEnd = try #require(
+            scriptText.range(of: "\n\n", range: archiveStart.upperBound..<scriptText.endIndex)?.lowerBound
+        )
+        let archiveInvocation = scriptText[archiveStart.upperBound..<archiveEnd]
+        let settings = archiveInvocation
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " \\", with: "") }
+
+        #expect(settings.contains("SWIFT_ENABLE_EXPLICIT_MODULES=NO"))
+        #expect(settings.contains("CLANG_ENABLE_EXPLICIT_MODULES=NO"))
+    }
+
+    @Test
     func releaseForkScrubsInheritedRcodesignEnvironmentAcrossSignAndVerify() throws {
         let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh")
         let scriptText = try String(contentsOf: scriptURL, encoding: .utf8)

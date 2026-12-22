@@ -3369,8 +3369,12 @@ extension SharedProcessStateTests {
                 defer { window.cleanup() }
                 window.historyWindow.show()
                 await window.settle()
-                try #require(!window.list.tableRows.isSectionHeader(at: 0), "\(sortOption.rawValue)")
+                let hasRows = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                    !window.list.tableRows.isEmpty
+                }
+                try #require(hasRows, "\(sortOption.rawValue)")
                 try #require(window.list.tableRows.isItem(at: 0), "\(sortOption.rawValue)")
+                try #require(!window.list.tableRows.isSectionHeader(at: 0), "\(sortOption.rawValue)")
 
                 #expect(window.list.moveSelection(.down))
                 window.scroll(to: 800)
@@ -4413,6 +4417,72 @@ extension SharedProcessStateTests {
             #expect(harness.preferencesStore.loadForkPreferences().historySelection == "latestNonFavorite")
             #expect(harness.preferencesStore.load().rememberHistorySelection == false)
             #expect(harness.model.forkPreferences.historySelectionPreference == .latestNonFavorite)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func tagsSettingsViewDisablesTagActionsWhileStoreIsLocked() async throws {
+            TestSupport.ensureAppKitInitialized()
+
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.tags = [Tag(id: 1, name: "Work", color: "#FF0000")]
+            harness.model.storeLockState = .locked(.userCanceled)
+
+            let hostingView = NSHostingView(
+                rootView: TagsSettingsView(model: harness.model)
+                    .environmentObject(harness.coordinator)
+            )
+            hostingView.frame = NSRect(x: 0, y: 0, width: 680, height: 320)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 320),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.contentView = hostingView
+            window.orderBack(nil)
+            defer {
+                TestSupport.drainDelayedPerforms([window, hostingView])
+                window.orderOut(nil)
+                window.contentView = nil
+                TestSupport.drainDelayedPerforms([window, hostingView])
+            }
+            hostingView.layoutSubtreeIfNeeded()
+            hostingView.displayIfNeeded()
+
+            let axEnhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previousEnhancedAX = (NSApp.accessibilityAttributeValue(axEnhancedAttr) as? Bool) ?? false
+            NSApp.accessibilitySetValue(true, forAttribute: axEnhancedAttr)
+            defer {
+                NSApp.accessibilitySetValue(previousEnhancedAX, forAttribute: axEnhancedAttr)
+            }
+
+            let tagActionsTitle = L10n.string("Tag actions")
+            let newTagTitle = L10n.string("New Tag...")
+            func tagActionsButton() -> NSButton? {
+                allViewDescendants(in: hostingView, includeGlassContentView: false)
+                    .compactMap { $0 as? NSButton }
+                    .first { $0.toolTip == tagActionsTitle }
+            }
+
+            let lockedRendered = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                hostingView.layoutSubtreeIfNeeded()
+                return tagActionsButton() != nil && Self.findHostedButton(titled: newTagTitle, in: hostingView) != nil
+            }
+            #expect(lockedRendered)
+            #expect(tagActionsButton()?.isEnabled == false)
+            #expect(Self.findHostedButton(titled: newTagTitle, in: hostingView)?.isEnabled == false)
+
+            harness.model.storeLockState = .unlocked
+            let unlockedRendered = await TestSupport.waitUntil(timeout: .seconds(5)) {
+                hostingView.layoutSubtreeIfNeeded()
+                return tagActionsButton()?.isEnabled == true
+                    && Self.findHostedButton(titled: newTagTitle, in: hostingView)?.isEnabled == true
+            }
+            #expect(unlockedRendered)
         }
 
         @Test(.timeLimit(.minutes(1)))
