@@ -5190,14 +5190,9 @@ extension AppCoordinator: PasteboardMonitorDelegate {
         // is not an undo step, so older steps of the item no longer apply, and
         // the preview files the merge left without an owner go.
         purgeSessionUndoEntries(for: [item.id])
-        switch outcome {
-        case .updated(let previousItem, _, _, _, _, _, _, _, _), .updatedWithoutRecord(let previousItem, _):
-          if previousItem.linkPreviewDetails != nil {
-            cancelLinkPreviewTask(for: item.id)
-            removeLinkPreviewFiles(for: previousItem)
-          }
-        case .unchanged:
-          break
+        if let previousItem = outcome.previousItem, previousItem.linkPreviewDetails != nil {
+          cancelLinkPreviewTask(for: item.id)
+          removeLinkPreviewFiles(for: previousItem)
         }
         return
       }

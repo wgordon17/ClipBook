@@ -83,7 +83,7 @@ nonisolated extension GRDBHistoryStore {
         createdAt: Date,
         confidentialContentKey: Data?
     ) -> ClipboardRevisionSnapshot {
-        let holdsBody = item.kind != .image && item.kind != .file
+        let holdsBody = item.kind.keepsBodyInRevision
         return ClipboardRevisionSnapshot(
             summary: ClipboardRevisionSummary(
                 sequence: sequence,
@@ -238,6 +238,44 @@ nonisolated extension GRDBHistoryStore {
         ])
     }
 
+    /// Writes the item, then brings its revision header values in line with
+    /// the revision rows as they are now. Returns the item as saved.
+    private func persistWithRevisionHeader(
+        in db: Database,
+        keys: ClipBookDerivedKeys,
+        item: ClipboardItem,
+        idString: String,
+        convertingExternalAssets: Bool,
+        modifiedAt: Date?,
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?,
+        confidentialContentKey: Data?
+    ) throws -> ClipboardItem {
+        var saved = try persistUpsert(
+            in: db,
+            item: item,
+            keys: keys,
+            assetMode: convertingExternalAssets ? .reconcileManagedAssets : .nonDestructiveEncryptedStaging
+        )
+        let summary = try Self.recomputedRevisionSummary(in: db, idString: idString)
+        saved.setRevisionMetadata(
+            modifiedAt: modifiedAt,
+            revisionCount: summary.count,
+            hasSensitiveRevisions: summary.hasSensitiveRevisions
+        )
+        try Self.writeRevisionHeaderColumns(
+            in: db,
+            idString: idString,
+            modifiedAt: saved.modifiedAt,
+            revisionCount: summary.count,
+            hasSensitiveRevisions: summary.hasSensitiveRevisions,
+            lastAction: lastAction,
+            lastTransformRawValue: lastTransformRawValue,
+            confidentialContentKey: confidentialContentKey
+        )
+        return saved
+    }
+
     // MARK: - Revision blobs
 
     /// The row of a blob as it is stored: its bytes, how they are compressed and
@@ -379,7 +417,7 @@ nonisolated extension GRDBHistoryStore {
     ) throws {
         let summary = snapshot.summary
         let sealed = summary.isSensitive
-        let holdsBody = summary.kind != .image && summary.kind != .file
+        let holdsBody = summary.kind.keepsBodyInRevision
         let keepsUncompressed = summary.action == .copyAndMerge
 
         func store(_ plaintext: Data?, _ slot: EncodedRevisionPayload.Slot?) throws -> String? {
@@ -773,14 +811,14 @@ nonisolated extension GRDBHistoryStore {
                 keys: keys
             )
 
-            let holdsBody = updated.kind != .image && updated.kind != .file
+            let holdsBody = updated.kind.keepsBodyInRevision
             let encoded: (previous: EncodedRevisionSnapshot, post: EncodedRevisionPayload)?
             do {
                 let encodedPrevious = try EncodedRevisionSnapshot.encode(previous)
                 // A change that leaves the body as it was, a rename, has the
                 // same payload after it as before it.
                 let keepsBody = holdsBody
-                    && loaded.kind != .image && loaded.kind != .file
+                    && loaded.kind.keepsBodyInRevision
                     && loaded.text == updated.text
                     && loaded.html == updated.html
                     && loaded.rtfData == updated.rtfData
@@ -814,24 +852,13 @@ nonisolated extension GRDBHistoryStore {
                 evicted = try self.evictRevisionsBeyondLimit(in: db, clipID: clipID, limit: limit, keys: keys)
             }
 
-            var saved = try self.persistUpsert(
+            let saved = try self.persistWithRevisionHeader(
                 in: db,
-                item: updated,
                 keys: keys,
-                assetMode: convertingExternalAssets ? .reconcileManagedAssets : .nonDestructiveEncryptedStaging
-            )
-            let summary = try Self.recomputedRevisionSummary(in: db, idString: idString)
-            saved.setRevisionMetadata(
-                modifiedAt: modifiedAt,
-                revisionCount: summary.count,
-                hasSensitiveRevisions: summary.hasSensitiveRevisions
-            )
-            try Self.writeRevisionHeaderColumns(
-                in: db,
+                item: updated,
                 idString: idString,
-                modifiedAt: saved.modifiedAt,
-                revisionCount: summary.count,
-                hasSensitiveRevisions: summary.hasSensitiveRevisions,
+                convertingExternalAssets: convertingExternalAssets,
+                modifiedAt: modifiedAt,
                 lastAction: action,
                 lastTransformRawValue: transformRawValue,
                 confidentialContentKey: postConfidentialContentKey
@@ -1065,8 +1092,8 @@ nonisolated extension GRDBHistoryStore {
                 throw RevisionBlobCodecError.corruptedData
             }
             restored.title = target.summary.title
-            if current.kind != .image && current.kind != .file {
-                guard target.summary.kind != .image && target.summary.kind != .file else {
+            if current.kind.keepsBodyInRevision {
+                guard target.summary.kind.keepsBodyInRevision else {
                     throw HistoryStoreError.authenticationFailed
                 }
                 if restored.kind != target.summary.kind {
@@ -1117,24 +1144,13 @@ nonisolated extension GRDBHistoryStore {
             )
         }
 
-        var saved = try persistUpsert(
+        let saved = try persistWithRevisionHeader(
             in: db,
-            item: restored,
             keys: keys,
-            assetMode: convertingExternalAssets ? .reconcileManagedAssets : .nonDestructiveEncryptedStaging
-        )
-        let summary = try Self.recomputedRevisionSummary(in: db, idString: idString)
-        saved.setRevisionMetadata(
-            modifiedAt: plan.modifiedAt,
-            revisionCount: summary.count,
-            hasSensitiveRevisions: summary.hasSensitiveRevisions
-        )
-        try Self.writeRevisionHeaderColumns(
-            in: db,
+            item: restored,
             idString: idString,
-            modifiedAt: saved.modifiedAt,
-            revisionCount: summary.count,
-            hasSensitiveRevisions: summary.hasSensitiveRevisions,
+            convertingExternalAssets: convertingExternalAssets,
+            modifiedAt: plan.modifiedAt,
             lastAction: plan.lastAction,
             lastTransformRawValue: plan.lastTransformRawValue,
             confidentialContentKey: confidentialContentKey

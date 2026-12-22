@@ -191,6 +191,10 @@ nonisolated final class ClipBookArchiveService: Sendable {
     static let maxManifestBytes: UInt64 = 1024 * 1024
     static let maxRevisionsPerItem = 500
     static let maxTotalRevisions = 50_000
+    /// The most one revision carries, counting its title, text, formatting
+    /// and RTF together (`revisionPayloadByteCount`). The store holds each
+    /// body of a revision to `RevisionBlobCodec.defaultMaxOutputBytes`, which
+    /// is the same size, so a revision within this cap fits the store.
     static let maxRevisionPayloadBytes = 16 * 1024 * 1024
     static let maxTotalRevisionBytes = 512 * 1024 * 1024
     /// What an export carries of revision content in all, kept well under
@@ -321,12 +325,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         let stagingRoot: URL
         switch containerFormat {
         case .compressedSingleFile:
-            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-            stagingRoot = supportDirectory.appendingPathComponent(
-                ".export-staging-\(UUID().uuidString)",
-                isDirectory: true
-            )
-            try Self.createPrivateDirectory(at: stagingRoot)
+            stagingRoot = try makePrivateScratchDirectory(prefix: Self.exportStagingPrefix)
         case .directoryBundle:
             stagingRoot = try Self.makeStagingRoot(
                 appropriateFor: destinationParent,
@@ -491,12 +490,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 progress: progress
             )
         case .singleFile:
-            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-            let extractionRoot = supportDirectory.appendingPathComponent(
-                ".import-extract-\(UUID().uuidString)",
-                isDirectory: true
-            )
-            try Self.createPrivateDirectory(at: extractionRoot)
+            let extractionRoot = try makePrivateScratchDirectory(prefix: Self.importExtractPrefix)
             defer {
                 Self.secureRemoveDirectoryTree(at: extractionRoot)
             }
@@ -547,12 +541,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
 
         progress?(ClipBookArchiveProgress(completedItemCount: 0, totalItemCount: archiveItems.count))
 
-        try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-        let rollbackDirectory = supportDirectory.appendingPathComponent(
-            ".import-rollback-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try Self.createPrivateDirectory(at: rollbackDirectory)
+        let rollbackDirectory = try makePrivateScratchDirectory(prefix: Self.importRollbackPrefix)
         defer {
             Self.secureRemoveDirectoryTree(at: rollbackDirectory)
         }
@@ -1817,6 +1806,15 @@ nonisolated final class ClipBookArchiveService: Sendable {
     // The first bytes of an LZFSE stream written by AppleArchive: "pbze".
     private static let compressedStreamMagic: [UInt8] = [0x70, 0x62, 0x7A, 0x65]
 
+    /// Whether the file begins with the magic of a compressed stream.
+    private static func startsWithCompressedStreamMagic(_ fileDescriptor: FileDescriptor) throws -> Bool {
+        var magic = [UInt8](repeating: 0, count: compressedStreamMagic.count)
+        let magicCount = try magic.withUnsafeMutableBytes { rawBuffer in
+            try fileDescriptor.read(fromAbsoluteOffset: 0, into: rawBuffer)
+        }
+        return magicCount == compressedStreamMagic.count && magic == compressedStreamMagic
+    }
+
     private static var pathKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("PAT") }
     private static var typeKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("TYP") }
     private static var modeKey: ArchiveHeader.FieldKey { ArchiveHeader.FieldKey("MOD") }
@@ -1908,16 +1906,13 @@ nonisolated final class ClipBookArchiveService: Sendable {
             throw ClipBookArchiveError.invalidAssetPath(archiveName)
         }
 
-        var magic = [UInt8](repeating: 0, count: compressedStreamMagic.count)
-        let magicCount: Int
+        let hasMagic: Bool
         do {
-            magicCount = try magic.withUnsafeMutableBytes { rawBuffer in
-                try fileDescriptor.read(fromAbsoluteOffset: 0, into: rawBuffer)
-            }
+            hasMagic = try startsWithCompressedStreamMagic(fileDescriptor)
         } catch let error as Errno {
             throw posixError(error)
         }
-        guard magicCount == compressedStreamMagic.count, magic == compressedStreamMagic else {
+        guard hasMagic else {
             throw ClipBookArchiveError.corruptedArchive
         }
 
@@ -2221,11 +2216,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
                 }
             }
 
-            var magic = [UInt8](repeating: 0, count: compressedStreamMagic.count)
-            let magicCount = try magic.withUnsafeMutableBytes { rawBuffer in
-                try fileDescriptor.read(fromAbsoluteOffset: 0, into: rawBuffer)
-            }
-            guard magicCount == compressedStreamMagic.count, magic == compressedStreamMagic else {
+            guard try startsWithCompressedStreamMagic(fileDescriptor) else {
                 throw ClipBookArchiveError.corruptedArchive
             }
 
@@ -2379,7 +2370,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
         if let title, holdsSecret(title) {
             return true
         }
-        if kind == .image || kind == .file {
+        if !kind.keepsBodyInRevision {
             return SensitiveContent.detectsBodySecretAtRest(
                 kind: owner.kind,
                 text: owner.text,
@@ -2536,8 +2527,7 @@ nonisolated final class ClipBookArchiveService: Sendable {
             }
             // A picture or a file keeps no body in a revision, and a revision
             // of one is of the same kind.
-            let holdsNoBody = archiveKind == .image || archiveKind == .file
-                || revisionKind == .image || revisionKind == .file
+            let holdsNoBody = !archiveKind.keepsBodyInRevision || !revisionKind.keepsBodyInRevision
             if holdsNoBody {
                 guard revisionKind == archiveKind,
                       revision.text == nil, revision.html == nil, revision.rtfBase64 == nil else {
@@ -2778,7 +2768,23 @@ nonisolated final class ClipBookArchiveService: Sendable {
         ImageAssetStore.secureRemoveItem(at: rootURL)
     }
 
-    private static let stagingDirectoryPrefixes = [".export-staging-", ".import-extract-", ".import-rollback-"]
+    private static let exportStagingPrefix = ".export-staging-"
+    private static let importExtractPrefix = ".import-extract-"
+    private static let importRollbackPrefix = ".import-rollback-"
+    private static let stagingDirectoryPrefixes = [exportStagingPrefix, importExtractPrefix, importRollbackPrefix]
+
+    /// A new private folder in `supportDirectory` named by `prefix` and a
+    /// fresh identifier. The prefix is one of `stagingDirectoryPrefixes`, so
+    /// the sweep removes the folder if it is left behind.
+    private func makePrivateScratchDirectory(prefix: String) throws -> URL {
+        try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+        let directory = supportDirectory.appendingPathComponent(
+            "\(prefix)\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try Self.createPrivateDirectory(at: directory)
+        return directory
+    }
 
     /// Removes the folders an export or import left in `supportDirectory` when
     /// it did not finish. It must run only while no archive operation does,

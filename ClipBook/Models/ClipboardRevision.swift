@@ -164,6 +164,15 @@ nonisolated enum RevisionHistoryLimit: Equatable, Hashable, Sendable {
 
 // MARK: - Revisions
 
+nonisolated extension ClipboardKind {
+    /// Whether a revision of this kind keeps the text and formatting. A picture
+    /// or a file keeps none, since what it holds is read in again whenever it
+    /// is wanted.
+    var keepsBodyInRevision: Bool {
+        self != .image && self != .file
+    }
+}
+
 /// A revision of an item without its body. It is not `Codable`: archives carry
 /// their own revision type, so a preview or a confidential-content key never
 /// reaches a file by way of this one.
@@ -319,4 +328,22 @@ nonisolated enum ClipMutationOutcome: Equatable, Sendable {
         recordedSequence: Int?,
         evictedRevisions: [EncodedRevisionSnapshot]
     )
+
+    /// The item as it is after the change, without its body.
+    var resultingItem: ClipboardItem {
+        switch self {
+        case .unchanged(let item), .updatedWithoutRecord(_, let item), .updated(_, let item, _, _, _, _, _, _, _):
+            return item
+        }
+    }
+
+    /// The item as it was before the change, or nil when nothing changed.
+    var previousItem: ClipboardItem? {
+        switch self {
+        case .unchanged:
+            return nil
+        case .updatedWithoutRecord(let previousItem, _), .updated(let previousItem, _, _, _, _, _, _, _, _):
+            return previousItem
+        }
+    }
 }

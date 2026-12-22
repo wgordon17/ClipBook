@@ -50,11 +50,8 @@ nonisolated extension GRDBHistoryStore {
         try Self.forEachInClauseBatch(clipIDs.map(\.uuidString)) { placeholders, arguments in
             try db.execute(sql: """
                 UPDATE clips
-                SET revisionCount = (SELECT COUNT(*) FROM clip_revisions r WHERE r.clipId = clips.id),
-                    hasSensitiveRevisions = EXISTS (
-                        SELECT 1 FROM clip_revisions r
-                        WHERE r.clipId = clips.id AND (r.isSensitive != 0 OR r.isEncrypted != 0)
-                    )
+                SET revisionCount = \(Self.revisionCountSubquerySQL),
+                    hasSensitiveRevisions = \(Self.hasSensitiveRevisionsSubquerySQL)
                 WHERE id IN (\(placeholders))
                 """, arguments: arguments)
             if clearingModifiedAtWhenEmpty {
@@ -110,14 +107,7 @@ nonisolated extension GRDBHistoryStore {
 
         var candidateHashes: Set<String>?
         if collectsBlobHashes {
-            var hashes: Set<String> = []
-            let cursor = try Row.fetchCursor(db, sql: """
-                SELECT textHash, htmlHash, rtfHash FROM clip_revisions WHERE \(whereSQL)
-                """, arguments: arguments)
-            while let row = try cursor.next() {
-                hashes.formUnion(Self.blobHashes(in: row))
-            }
-            candidateHashes = hashes
+            candidateHashes = try collectRevisionBlobHashes(in: db, whereSQL: whereSQL, arguments: arguments)
         }
 
         try db.execute(sql: "DELETE FROM clip_revisions WHERE \(whereSQL)", arguments: arguments)
@@ -195,8 +185,7 @@ nonisolated extension GRDBHistoryStore {
         keys: ClipBookDerivedKeys
     ) throws -> Bool {
         guard let storedKey,
-              item.kind != .image,
-              item.kind != .file,
+              item.kind.keepsBodyInRevision,
               !SensitiveContent.detectsAnySecretAtRest(in: item),
               let updatedKey = Self.confidentialContentKey(for: item, keys: keys),
               updatedKey != storedKey else {
@@ -231,7 +220,7 @@ nonisolated extension GRDBHistoryStore {
                 let holdsSensitiveRevision = try Bool.fetchOne(db, sql: """
                     SELECT EXISTS (
                         SELECT 1 FROM clip_revisions
-                        WHERE clipId = ? AND (isSensitive != 0 OR isEncrypted != 0)
+                        WHERE clipId = ? AND \(Self.sensitiveRevisionPredicateSQL)
                     )
                     """, arguments: [idString]) ?? false
                 guard !holdsSensitiveRevision else {
@@ -312,7 +301,7 @@ nonisolated extension GRDBHistoryStore {
             try Self.forEachInClauseBatch(clipIDs.map(\.uuidString)) { placeholders, arguments in
                 let idStrings = try String.fetchAll(db, sql: """
                     SELECT DISTINCT clipId FROM clip_revisions
-                    WHERE clipId IN (\(placeholders)) AND (isSensitive != 0 OR isEncrypted != 0)
+                    WHERE clipId IN (\(placeholders)) AND \(Self.sensitiveRevisionPredicateSQL)
                     """, arguments: arguments)
                 holding.formUnion(idStrings.compactMap(UUID.init(uuidString:)))
             }
@@ -388,7 +377,7 @@ nonisolated extension GRDBHistoryStore {
     }
 
     func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem] {
-        let predicate = "(isSensitive != 0 OR isEncrypted != 0)"
+        let predicate = Self.sensitiveRevisionPredicateSQL
         if let clipIDs, clipIDs.isEmpty {
             return []
         }
@@ -479,9 +468,7 @@ nonisolated extension GRDBHistoryStore {
                 hasSensitiveRevisions: summary.hasSensitiveRevisions,
                 lastAction: lastAction,
                 lastTransformRawValue: lastTransformRawValue,
-                confidentialContentKey: current.sensitivity == .sensitive
-                    ? Self.confidentialContentKey(for: current, keys: keys)
-                    : nil
+                confidentialContentKey: Self.confidentialContentKeyForInsert(of: current, keys: keys)
             )
 
             try self.garbageCollectRevisionBlobs(in: db, candidateHashes: existingHashes)

@@ -64,7 +64,7 @@ nonisolated extension GRDBHistoryStore {
         guard item.isContentLoaded, !item.hasFormatting || item.isFormattingLoaded else {
             return nil
         }
-        let holdsBodyText = item.kind != .image && item.kind != .file
+        let holdsBodyText = item.kind.keepsBodyInRevision
         return HistoryCrypto.confidentialContentKey(
             kind: item.kind,
             text: holdsBodyText ? item.text : nil,
@@ -77,7 +77,7 @@ nonisolated extension GRDBHistoryStore {
     /// The key of the payload a revision holds. An image or a file keeps no
     /// body in its revision.
     static func confidentialContentKey(of snapshot: ClipboardRevisionSnapshot, keys: ClipBookDerivedKeys) -> Data? {
-        let holdsBody = snapshot.summary.kind != .image && snapshot.summary.kind != .file
+        let holdsBody = snapshot.summary.kind.keepsBodyInRevision
         return HistoryCrypto.confidentialContentKey(
             kind: snapshot.summary.kind,
             text: holdsBody ? snapshot.text : nil,
@@ -137,16 +137,43 @@ nonisolated extension GRDBHistoryStore {
     func collectRevisionBlobHashes(in db: Database, clipIDStrings: [String]) throws -> Set<String> {
         var hashes: Set<String> = []
         try Self.forEachInClauseBatch(clipIDStrings) { placeholders, arguments in
-            let cursor = try Row.fetchCursor(db, sql: """
-                SELECT textHash, htmlHash, rtfHash FROM clip_revisions
-                WHERE clipId IN (\(placeholders))
-                """, arguments: arguments)
-            while let row = try cursor.next() {
-                hashes.formUnion(Self.blobHashes(in: row))
-            }
+            hashes.formUnion(try self.collectRevisionBlobHashes(
+                in: db,
+                whereSQL: "clipId IN (\(placeholders))",
+                arguments: arguments
+            ))
         }
         return hashes
     }
+
+    /// The identifiers of the blobs the revisions `whereSQL` selects refer to.
+    func collectRevisionBlobHashes(
+        in db: Database,
+        whereSQL: String,
+        arguments: StatementArguments = StatementArguments()
+    ) throws -> Set<String> {
+        var hashes: Set<String> = []
+        let cursor = try Row.fetchCursor(db, sql: """
+            SELECT textHash, htmlHash, rtfHash FROM clip_revisions WHERE \(whereSQL)
+            """, arguments: arguments)
+        while let row = try cursor.next() {
+            hashes.formUnion(Self.blobHashes(in: row))
+        }
+        return hashes
+    }
+
+    /// The revision header values of a `clips` row, worked out from its
+    /// revision rows. The `r` alias keeps `isEncrypted` from reading as the
+    /// clip's own column inside the correlated subquery.
+    static let revisionCountSubquerySQL = "(SELECT COUNT(*) FROM clip_revisions r WHERE r.clipId = clips.id)"
+    static let hasSensitiveRevisionsSubquerySQL = """
+        EXISTS (SELECT 1 FROM clip_revisions r
+                WHERE r.clipId = clips.id AND (r.isSensitive != 0 OR r.isEncrypted != 0))
+        """
+
+    /// Selects the revisions that hold sensitive content, for a query on
+    /// `clip_revisions` alone.
+    static let sensitiveRevisionPredicateSQL = "(isSensitive != 0 OR isEncrypted != 0)"
 
     private static let unreferencedBlobPredicate = """
         NOT EXISTS (SELECT 1 FROM clip_revisions r WHERE r.textHash = clip_revision_blobs.hash)
@@ -193,11 +220,8 @@ nonisolated extension GRDBHistoryStore {
     /// revisions or giving it a confidential-content key, so those are made
     /// good here too. Run each time the store is opened, once its key is known.
     func sweepOrphanedRevisionBlobsAndRecomputeRevisionHeaders(in writer: any DatabaseWriter, keys: ClipBookDerivedKeys) {
-        let revisionCountSQL = "(SELECT COUNT(*) FROM clip_revisions r WHERE r.clipId = clips.id)"
-        let hasSensitiveSQL = """
-            EXISTS (SELECT 1 FROM clip_revisions r
-                    WHERE r.clipId = clips.id AND (r.isSensitive != 0 OR r.isEncrypted != 0))
-            """
+        let revisionCountSQL = Self.revisionCountSubquerySQL
+        let hasSensitiveSQL = Self.hasSensitiveRevisionsSubquerySQL
         try? writer.unsafeReentrantWrite { db in
             try db.inTransaction(.immediate) {
                 try self.garbageCollectRevisionBlobs(in: db, candidateHashes: nil)
@@ -329,19 +353,7 @@ nonisolated extension GRDBHistoryStore {
     /// when there is no such item or it is in the Trash.
     func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem? {
         try withRead { db, keys in
-            let idString = clipID.uuidString
-            let stmt = try db.cachedStatement(sql: "SELECT c.* FROM clips c WHERE c.id = ? AND c.deletedAt IS NULL LIMIT 1")
-            guard let row = try Row.fetchOne(stmt, arguments: [idString]) else {
-                return nil
-            }
-            let attachment = try self.fetchTagAttachment(in: db, clipIDString: idString)
-            return try self.decodeBatchRow(
-                row,
-                attachment: attachment,
-                hydratesBody: false,
-                keys: keys,
-                decoder: Self.makeJSONDecoder()
-            )
+            try self.fetchItemHeaders(in: db, ids: [clipID], keys: keys).first { $0.deletedAt == nil }
         }
     }
 

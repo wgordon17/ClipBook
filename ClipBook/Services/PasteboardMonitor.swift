@@ -546,15 +546,7 @@ final class PasteboardMonitor {
         defer {
             discardPendingCaptureResources(for: item.id)
         }
-        let mergedItem: ClipboardItem
-        switch outcome {
-        case .unchanged(let unchangedItem):
-            mergedItem = unchangedItem
-        case .updatedWithoutRecord(_, let updatedItem):
-            mergedItem = updatedItem
-        case .updated(_, let updatedItem, _, _, _, _, _, _, _):
-            mergedItem = updatedItem
-        }
+        let mergedItem = outcome.resultingItem
         // The item the store returns holds no body, so the text to copy is the
         // one the merge made.
         if preferences.copyToClipboardAfterMerge,
