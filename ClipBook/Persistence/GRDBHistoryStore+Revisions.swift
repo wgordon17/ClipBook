@@ -239,16 +239,20 @@ nonisolated extension GRDBHistoryStore {
     }
 
     /// Seals the revisions held in the clear of every item marked sensitive,
-    /// one item at a time so an item that cannot be sealed does not hold up the
-    /// rest, and gives each sensitive item that has none its
-    /// confidential-content key.
+    /// and marks as sensitive those that are sealed without saying so, one item
+    /// at a time so an item that cannot be sealed does not hold up the rest.
+    /// Each sensitive item that has none is given its confidential-content key.
     private func sealRevisionsOfSensitiveClips(in writer: any DatabaseWriter, keys: ClipBookDerivedKeys) {
         let idStrings = (try? writer.unsafeReentrantRead { db in
             try String.fetchAll(db, sql: """
                 SELECT c.id FROM clips c
                 WHERE c.sensitivity = ?
-                  AND EXISTS (SELECT 1 FROM clip_revisions r WHERE r.clipId = c.id AND r.isEncrypted = 0)
-                """, arguments: [ItemSensitivity.sensitive.rawValue])
+                  AND EXISTS (
+                      SELECT 1 FROM clip_revisions r
+                      WHERE r.clipId = c.id
+                        AND (r.isEncrypted = 0 OR r.sensitivity IS NULL OR r.sensitivity != ?)
+                  )
+                """, arguments: [ItemSensitivity.sensitive.rawValue, ItemSensitivity.sensitive.rawValue])
         }) ?? []
         for idString in idStrings {
             guard let clipID = UUID(uuidString: idString) else {

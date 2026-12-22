@@ -3444,7 +3444,6 @@ final class AppCoordinator: ObservableObject {
     } catch {
       // The step cannot be done, so nothing that came before it can be trusted.
       purgeSessionUndoEntries(for: [entry.itemID])
-      discardSessionUndoEntry(forToken: token)
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
   }

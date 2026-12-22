@@ -641,11 +641,19 @@ nonisolated extension GRDBHistoryStore {
     }
 
     /// A blob of a revision held in the clear, as it is stored, so it can be
-    /// held in memory without being decompressed and compressed again.
+    /// held in memory without being compressed again. The blob is decoded
+    /// to check its length and its digest against its name, so a damaged one
+    /// is an authentication failure and is not kept.
     private func storedRevisionSlot(in db: Database, hash: String) throws -> EncodedRevisionPayload.Slot {
         let blob = try storedRevisionBlob(in: db, hash: hash, sealed: false)
-        guard (0...RevisionBlobCodec.defaultMaxOutputBytes).contains(blob.rawByteLength),
-              blob.compression != .raw || blob.storedBytes.count == blob.rawByteLength else {
+        do {
+            _ = try RevisionBlobCodec.decode(
+                bytes: blob.storedBytes,
+                compression: blob.compression,
+                expectedRawByteLength: blob.rawByteLength,
+                expectedSHA256Hex: String(hash.dropFirst(2))
+            )
+        } catch is RevisionBlobCodecError {
             throw HistoryStoreError.authenticationFailed
         }
         return EncodedRevisionPayload.Slot(
@@ -825,11 +833,7 @@ nonisolated extension GRDBHistoryStore {
                 let encodedPrevious = try EncodedRevisionSnapshot.encode(previous)
                 // A change that leaves the body as it was, a rename, has the
                 // same payload after it as before it.
-                let keepsBody = holdsBody
-                    && loaded.kind.keepsBodyInRevision
-                    && loaded.text == updated.text
-                    && loaded.html == updated.html
-                    && loaded.rtfData == updated.rtfData
+                let keepsBody = holdsBody && Self.hasSameBody(loaded, updated)
                 encoded = (
                     previous: encodedPrevious,
                     post: keepsBody

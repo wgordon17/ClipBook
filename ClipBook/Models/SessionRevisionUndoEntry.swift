@@ -192,10 +192,9 @@ struct SessionRevisionUndoEntry {
         heldSnapshots.filter { $0.summary.sequence > 0 }.count
     }
 
-    /// Overwrites the bodies the step holds, for when the step is dropped. The
-    /// state after a change can share its buffers with the one before it. The
-    /// first of the two to be overwritten leaves a cleared copy of its own, and
-    /// the second then clears the buffers themselves.
+    /// Overwrites the bodies the step holds, for when the step is dropped. Each
+    /// payload is overwritten through the step's own copy of it, so storage
+    /// that a copy held outside the step still refers to is not cleared.
     mutating func zeroPayloads() {
         previousSnapshot?.payload.zeroBytes()
         postPayload?.zeroBytes()

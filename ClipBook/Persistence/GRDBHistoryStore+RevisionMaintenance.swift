@@ -440,9 +440,10 @@ nonisolated extension GRDBHistoryStore {
                     snapshot.summary.transformRawValue = nil
                 }
                 // A revision that says it is sensitive is sealed whatever else
-                // it says.
-                if snapshot.summary.sensitivity == .sensitive {
+                // it says, and so is every revision of an item marked sensitive.
+                if snapshot.summary.sensitivity == .sensitive || current.sensitivity == .sensitive {
                     snapshot.summary.isSensitive = true
+                    snapshot.summary.sensitivity = .sensitive
                     if snapshot.summary.confidentialContentKey == nil {
                         snapshot.summary.confidentialContentKey = Self.confidentialContentKey(of: snapshot, keys: keys)
                     }

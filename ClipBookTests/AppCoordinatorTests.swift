@@ -4109,15 +4109,10 @@ extension SharedProcessStateTests {
             #expect(harness.model.forkPreferences.revisionHistoryLimit == 25)
             #expect(harness.coordinator.sessionUndoEntriesByToken.count == stepCount)
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullText(harness, item.id) == "v29")
+            #expect(try harness.fullItem(item.id).text == "v29")
         }
 
         // MARK: Partial clear, revival and fork preferences
-
-        @MainActor
-        private static func fullText(_ harness: TestCoordinatorHarness, _ id: UUID) throws -> String? {
-            try harness.historyStore.loadingContent(of: try #require(harness.currentItem(id)), scope: .full).text
-        }
 
         @MainActor
         private static func undoStepItemIDs(_ harness: TestCoordinatorHarness) -> Set<UUID> {
@@ -4150,13 +4145,13 @@ extension SharedProcessStateTests {
             if keepsFavorites {
                 #expect(harness.model.items.map(\.id) == [favorite.id])
                 #expect(Self.undoStepItemIDs(harness) == [favorite.id])
-                #expect(try Self.fullText(harness, favorite.id) == "Favorite edited")
+                #expect(try harness.fullItem(favorite.id).text == "Favorite edited")
 
                 harness.coordinator.undoHistoryChange()
-                #expect(try Self.fullText(harness, favorite.id) == "Favorite original")
+                #expect(try harness.fullItem(favorite.id).text == "Favorite original")
                 #expect(harness.currentItem(favorite.id)?.modifiedAt == nil)
                 harness.coordinator.redoHistoryChange()
-                #expect(try Self.fullText(harness, favorite.id) == "Favorite edited")
+                #expect(try harness.fullItem(favorite.id).text == "Favorite edited")
             } else {
                 #expect(harness.model.items.isEmpty)
                 #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
@@ -4201,12 +4196,12 @@ extension SharedProcessStateTests {
             #expect(revived.modifiedAt == nil)
             #expect(revived.revisionCount == nil)
             #expect(Self.undoStepItemIDs(harness).isEmpty)
-            #expect(try Self.fullText(harness, item.id) == "Revival edited")
+            #expect(try harness.fullItem(item.id).text == "Revival edited")
 
             // Nothing is left that could put the text from before the item went to the Trash over the fresh copy.
             harness.coordinator.undoHistoryChange()
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullText(harness, item.id) == "Revival edited")
+            #expect(try harness.fullItem(item.id).text == "Revival edited")
             #expect(try harness.historyStore.fetchRevisions(for: item.id).isEmpty)
         }
 
@@ -4229,23 +4224,49 @@ extension SharedProcessStateTests {
             #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])
 
             harness.coordinator.undoHistoryChange()
-            #expect(try Self.fullText(harness, item.id) == "Recopy original")
+            #expect(try harness.fullItem(item.id).text == "Recopy original")
             #expect(harness.currentItem(item.id)?.copyCount == copyCountBefore + 1)
             harness.coordinator.redoHistoryChange()
-            #expect(try Self.fullText(harness, item.id) == "Recopy edited")
+            #expect(try harness.fullItem(item.id).text == "Recopy edited")
+        }
+
+        @Test
+        @MainActor
+        func anOrdinaryRecopyOfAnItemWhoseEditWasUndoneKeepsItsRedoStep() async throws {
+            let harness = try TestSupport.makeTestCoordinator(bindsMonitorDelegate: true)
+            defer { harness.cleanup() }
+            let item = Self.textItem("Undone original", at: 100)
+            try harness.seedHistory([item])
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "Undone edited")
+            harness.coordinator.undoHistoryChange()
+            #expect(harness.currentItem(item.id)?.modifiedAt == nil)
+            #expect(try harness.fullItem(item.id).text == "Undone original")
+            #expect(Self.undoStepItemIDs(harness) == [item.id])
+            let copyCountBefore = try #require(harness.currentItem(item.id)).copyCount
+
+            await Self.copy("Undone original", to: harness)
+
+            let recopied = try #require(harness.currentItem(item.id))
+            #expect(recopied.copyCount == copyCountBefore + 1)
+            #expect(recopied.modifiedAt == nil)
+            #expect(Self.undoStepItemIDs(harness) == [item.id])
+
+            harness.coordinator.redoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "Undone edited")
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
         }
 
         // MARK: Overwriting sensitive undo payloads
 
         @Test
-        func droppingAStepOverwritesTheBodiesItHeldIncludingOnesSharedBetweenItsStates() throws {
+        func droppingAStepZeroesEverySlotItHeld() throws {
             let secretBody = ["sk", "-proj-", "ZEROED_PAYLOAD_", String(repeating: "q", count: 600)].joined()
             let previous = ClipboardItem.fixture(text: secretBody, sensitivity: .sensitive)
             let post = ClipboardItem.fixture(id: previous.id, text: "after", sensitivity: .sensitive)
             let held = try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 3, text: secretBody, isSensitive: true))
             var entry = SessionRevisionUndoEntry(itemID: previous.id, previousItem: previous, postItem: post, recordedSequence: 3)
             entry.previousSnapshot = held
-            // A change that leaves the body as it was shares the buffers of the state before it.
+            // A change that leaves the body as it was holds the same payload as the state before it.
             entry.postPayload = held.payload
             entry.evictedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 1, text: secretBody, isSensitive: true))]
             entry.poppedRevisions = [try EncodedRevisionSnapshot.encode(Self.snapshot(sequence: 2, text: secretBody, isSensitive: true))]
@@ -5369,7 +5390,9 @@ extension SharedProcessStateTests {
             let failure = TestSQLiteFixtureError.stepFailed("Simulated pruneRevisions failure")
             spy.pruneRevisionsError = failure
             harness.model.lastError = nil
-            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: -1, confirmed: true)
+            harness.coordinator.applyRevisionHistoryLimit(
+                .originalOnly, previousLimit: RevisionHistoryLimit.unlimited.rawValue, confirmed: true
+            )
 
             #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.unlimited.rawValue)
             #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == RevisionHistoryLimit.unlimited.rawValue)
@@ -5379,7 +5402,9 @@ extension SharedProcessStateTests {
 
             // The choice can be made again once the store works.
             spy.pruneRevisionsError = nil
-            harness.coordinator.applyRevisionHistoryLimit(.originalOnly, previousLimit: -1, confirmed: true)
+            harness.coordinator.applyRevisionHistoryLimit(
+                .originalOnly, previousLimit: RevisionHistoryLimit.unlimited.rawValue, confirmed: true
+            )
             #expect(harness.model.forkPreferences.revisionHistoryLimit == RevisionHistoryLimit.originalOnly.rawValue)
             #expect(harness.preferencesStore.loadForkPreferences().revisionHistoryLimit == RevisionHistoryLimit.originalOnly.rawValue)
             #expect(try harness.historyStore.fetchRevisions(for: item.id).map(\.sequence) == [0])

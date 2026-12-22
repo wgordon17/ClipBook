@@ -6869,6 +6869,128 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
         }
 
+        @Test
+        func openingTheStoreMarksSealedRevisionsOfSensitiveClipsAsSensitiveWhenTheyDoNotSayTheyAre() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let secret = ["sk", "-proj-", "SWEEPSTAMP_", "0123456789abcdef"].joined()
+                // The item says nothing about its sensitivity, so the revision
+                // that holds the secret is sealed without being marked sensitive.
+                let item = ClipboardItem.fixture(text: secret)
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(item)
+                    try Self.mutate(seed, item.id) { $0.text = "clean" }
+                    seed.close()
+                }
+                let idClause = "clipId = '\(item.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND sensitivity IS NULL") == 1)
+                try Self.exec(at: dbURL, "UPDATE clips SET sensitivity = 'sensitive' WHERE id = '\(item.id.uuidString)';")
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL") == 1)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.text == secret)
+                #expect(bundle.revisions.first?.summary.sensitivity == .sensitive)
+            }
+        }
+
+        @Test
+        func evictingRevisionsLeavesOutAnUnsealedRevisionWhoseBlobNoLongerMatchesItsName() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "evict", mutations: 3)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                // The blob keeps its length and its name but not its bytes.
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revision_blobs SET bytes = zeroblob(length(bytes))
+                    WHERE hash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(item.id.uuidString)' AND sequence = 1);
+                    """)
+
+                let outcome = try Self.mutate(store, item.id, limit: .originalOnly) { $0.text = "evict v4" }
+
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(update.evictedRevisions.map(\.summary.sequence) == [2])
+                #expect(try update.evictedRevisions.map { try $0.decodedSnapshot().text } == ["evict v2"])
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+            }
+        }
+
+        @Test
+        func restoringAStateWithTheSameBodyKeepsTheSensitivityAndTheEarlierExpiryTheItemHasNow() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                var item = ClipboardItem.fixture(text: "same body")
+                item.expiresAt = Date(timeIntervalSince1970: 4_000_000_000)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id, action: .rename) { $0.title = "Renamed" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(update.previousSnapshot.summary.sensitivity == nil)
+                #expect(update.previousSnapshot.summary.expiresAt == Date(timeIntervalSince1970: 4_000_000_000))
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 3900000000 WHERE id = '\(item.id.uuidString)';")
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(restored.title == update.previousItem.title)
+                #expect(restored.sensitivity == .sensitive)
+                #expect(restored.expiresAt == Date(timeIntervalSince1970: 3_900_000_000))
+            }
+        }
+
+        @Test
+        func restoringAStateWithADifferentBodyTakesItsSensitivityAndExpiry() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                var item = ClipboardItem.fixture(text: "before")
+                item.expiresAt = Date(timeIntervalSince1970: 4_000_000_000)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "after" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 3900000000 WHERE id = '\(item.id.uuidString)';")
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "before")
+                #expect(restored.sensitivity == nil)
+                #expect(restored.expiresAt == Date(timeIntervalSince1970: 4_000_000_000))
+            }
+        }
+
+        /// The request that undoes the change.
+        static func undoRequest(of update: TrackedMutationUpdate) -> ClipboardRevisionRestoreRequest {
+            ClipboardRevisionRestoreRequest(
+                clipID: update.item.id,
+                restoresBodyAndFormatting: true,
+                target: update.previousSnapshot,
+                linkPreviewDetails: nil,
+                targetCopyMetadata: nil,
+                modifiedAt: nil,
+                lastAction: nil,
+                lastTransformRawValue: nil,
+                insertingRevisions: update.evictedRevisions,
+                deletingSequences: update.recordedSequence.map { [$0] } ?? []
+            )
+        }
+
         // MARK: Sensitivity, clearing, pruning and expiry
 
         /// Stores an item and changes its text `mutations` times, so it holds
@@ -7209,6 +7331,56 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 #expect(summaries[1].title == nil)
                 #expect(summaries[2].title == "Title 3")
                 #expect(try store.replaceRevisions([], for: UUID(), modifiedAt: nil, lastAction: nil, lastTransformRawValue: nil) == nil)
+            }
+        }
+
+        @Test
+        func replacingTheRevisionsOfASensitiveItemSealsEveryRevisionItInserts() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let textCanary = "IMPORTCANARY_TEXT_0123456789abcdef"
+                let titleCanary = "IMPORTCANARY_TITLE_fedcba9876543210"
+                let item = ClipboardItem.fixture(text: "owner body", sensitivity: .sensitive)
+                try store.upsert(item)
+
+                func plainSnapshot(_ sequence: Int) -> ClipboardRevisionSnapshot {
+                    let text = "\(textCanary) \(sequence)"
+                    return ClipboardRevisionSnapshot(
+                        summary: ClipboardRevisionSummary(
+                            sequence: sequence, action: nil, transformRawValue: nil,
+                            createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence)), kind: .text,
+                            title: titleCanary, byteSize: text.utf8.count, preview: text, isSensitive: false,
+                            sensitivity: nil, expiresAt: nil
+                        ),
+                        text: text, html: nil, rtfData: nil
+                    )
+                }
+                _ = try #require(try store.replaceRevisions(
+                    (0..<3).map(plainSnapshot),
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_000_500),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                ))
+
+                let idClause = "clipId = '\(item.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL AND confidentialContentKey IS NOT NULL") == 3)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 0") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+
+                store.flushPendingFreePageRelease()
+                for name in ["History.sqlite", "History.sqlite-wal"] {
+                    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent(name)) else { continue }
+                    for canary in [textCanary, titleCanary] {
+                        for (label, needle) in Self.rawBytePatterns(for: canary) {
+                            #expect(bytes.range(of: needle) == nil, "\(label) canary found in \(name)")
+                        }
+                    }
+                }
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == (0..<3).map { "\(textCanary) \($0)" })
+                #expect(bundle.revisions.allSatisfy { $0.summary.title == titleCanary })
             }
         }
 
@@ -7619,8 +7791,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             name: String,
             edit: (inout [[String: Any]]) -> Void
         ) throws -> (error: Error?, itemCount: Int, revisionRows: Int) {
-            let sourceSupport = workspace.appendingPathComponent("Source-\(name)", isDirectory: true)
-            try fileManager.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+            let sourceSupport = try makeSupportDirectory(in: workspace, named: "Source-\(name)")
             let source = makeStore(sourceSupport)
             defer { source.close() }
             let item = ClipboardItem.fixture(text: "owner body")
@@ -7646,8 +7817,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             edit(&items)
             try JSONSerialization.data(withJSONObject: items).write(to: historyURL)
 
-            let destSupport = workspace.appendingPathComponent("Dest-\(name)", isDirectory: true)
-            try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+            let destSupport = try makeSupportDirectory(in: workspace, named: "Dest-\(name)")
             let dest = makeStore(destSupport)
             defer { dest.close() }
             var thrown: Error?
