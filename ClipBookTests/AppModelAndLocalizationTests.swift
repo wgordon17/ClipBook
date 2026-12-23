@@ -1308,7 +1308,8 @@ enum AppModelAndLocalizationTests {
             "This item is too large to keep a saved version of it.",
             "This change cannot be undone.",
             "This item is too large to keep a saved version of it. If you continue, the change is made anyway, and neither it nor the changes before it can be undone.",
-            "Continue"
+            "Continue",
+            "The archive was saved without modification history because it was too large."
         ]
 
         @Test

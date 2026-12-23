@@ -121,18 +121,22 @@ final class ImportExportArchiveFlowState: ObservableObject {
                 guard let self else { return }
                 switch result {
                 case .success(let exportResult):
+                    var message = L10n.string(
+                        "Exported %d items and %d tags to %@.",
+                        exportResult.itemCount,
+                        exportResult.tagCount,
+                        exportResult.url.lastPathComponent
+                    )
+                    if exportResult.leftOutRevisionHistory {
+                        message += " " + L10n.string(
+                            "The archive was saved without modification history because it was too large."
+                        )
+                    }
                     operationProgress = ArchiveOperationProgress(
                         kind: .exportArchive,
                         completedItemCount: exportResult.itemCount,
                         totalItemCount: exportResult.itemCount,
-                        result: .success(
-                            L10n.string(
-                                "Exported %d items and %d tags to %@.",
-                                exportResult.itemCount,
-                                exportResult.tagCount,
-                                exportResult.url.lastPathComponent
-                            )
-                        )
+                        result: .success(message)
                     )
                 case .failure(let error):
                     let message = PersistenceErrorLocalization.message(for: error)

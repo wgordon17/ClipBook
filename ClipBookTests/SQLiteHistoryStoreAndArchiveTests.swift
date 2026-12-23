@@ -332,7 +332,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
 
                         let rawBytes = try Data(contentsOf: fileURL)
                         for canary in allCanaries {
-                            for (encodingLabel, needle) in Self.canaryBytePatterns(for: canary) {
+                            for (encodingLabel, needle) in TestSupport.plaintextPatterns(for: canary) {
                                 #expect(
                                     rawBytes.range(of: needle) == nil,
                                     "Found \(canary) (\(encodingLabel)) in \(fileURL.path)"
@@ -1279,7 +1279,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 for checkURL in [dbURL, walURL] where fileManager.fileExists(atPath: checkURL.path) {
                     let rawBytes = try Data(contentsOf: checkURL)
                     for canary in [canaryDeleteMain, canaryDeleteWAL, canaryUpgradePlain] {
-                        for (label, needle) in Self.canaryBytePatterns(for: canary) {
+                        for (label, needle) in TestSupport.plaintextPatterns(for: canary) {
                             #expect(
                                 rawBytes.range(of: needle) == nil,
                                 "Found \(canary) (\(label)) in \(checkURL.lastPathComponent)"
@@ -2045,7 +2045,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                         #expect(!name.contains(".migrating"))
                         #expect(!name.hasSuffix(".scrubbing"))
                         let rawBytes = try Data(contentsOf: fileURL)
-                        for (encodingLabel, needle) in Self.canaryBytePatterns(for: secretCanaryB) {
+                        for (encodingLabel, needle) in TestSupport.plaintextPatterns(for: secretCanaryB) {
                             #expect(
                                 rawBytes.range(of: needle) == nil,
                                 "Found canary (\(encodingLabel)) in \(fileURL.path)"
@@ -3718,32 +3718,6 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 }
             }
             return urls
-        }
-
-        private static func canaryBytePatterns(for canary: String) -> [(label: String, bytes: Data)] {
-            var patterns: [(String, Data)] = [
-                ("utf8", Data(canary.utf8)),
-            ]
-            if let utf16LE = canary.data(using: .utf16LittleEndian) {
-                patterns.append(("utf16LE", utf16LE))
-            }
-            if let utf16BE = canary.data(using: .utf16BigEndian) {
-                patterns.append(("utf16BE", utf16BE))
-            }
-            // Check all 3 Base64 byte-triplet alignments so Base64-encoded JSON/RTF blobs cannot hide canaries.
-            let rawUTF8 = Data(canary.utf8)
-            for padLen in 0..<3 {
-                let padded = Data(repeating: 0x41, count: padLen) + rawUTF8
-                let b64 = padded.base64EncodedString()
-                let dropLeadingChars = padLen == 0 ? 0 : 4
-                let usableChars = ((padded.count) / 3) * 4 - dropLeadingChars
-                if usableChars >= 8 {
-                    let start = b64.index(b64.startIndex, offsetBy: dropLeadingChars)
-                    let end = b64.index(start, offsetBy: usableChars)
-                    patterns.append(("base64-align\(padLen)", Data(b64[start..<end].utf8)))
-                }
-            }
-            return patterns
         }
 
         nonisolated private static func hexString(_ data: Data) -> String {
@@ -7953,9 +7927,9 @@ extension SQLiteHistoryStoreAndArchiveTests {
                     lastAction: .edit,
                     lastTransformRawValue: nil
                 )
-                func export(budget: UInt64, history: Bool, named name: String) throws -> String {
+                func export(budget: UInt64, history: Bool, named name: String) throws -> (json: String, leftOutHistory: Bool) {
                     let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
-                    try ClipBookArchiveService(
+                    let result = try ClipBookArchiveService(
                         supportDirectory: sourceSupport,
                         kdfIterations: Self.testIterations,
                         allowTestIterations: true,
@@ -7968,15 +7942,23 @@ extension SQLiteHistoryStoreAndArchiveTests {
                         containerFormat: .directoryBundle,
                         loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
                     )
-                    return try String(contentsOf: url.appendingPathComponent("history.json"), encoding: .utf8)
+                    let json = try String(contentsOf: url.appendingPathComponent("history.json"), encoding: .utf8)
+                    return (json, result.leftOutRevisionHistory)
                 }
 
+                let withRoom = try export(budget: .max, history: true, named: "Full")
+                #expect(withRoom.json.contains("first original"))
+                #expect(!withRoom.leftOutHistory)
+
                 // The two items without history, between the brackets of the array.
-                let itemsBytes = UInt64(try export(budget: .max, history: false, named: "Plain").utf8.count - 2)
+                let plain = try export(budget: .max, history: false, named: "Plain")
+                #expect(!plain.leftOutHistory)
+                let itemsBytes = UInt64(plain.json.utf8.count - 2)
                 // The first item's original would take the room the second item needs.
-                let json = try export(budget: itemsBytes + 10, history: true, named: "Retried")
-                #expect(json.contains("first body") && json.contains("second body"))
-                #expect(!json.contains("revisions") && !json.contains("first original"))
+                let retried = try export(budget: itemsBytes + 10, history: true, named: "Retried")
+                #expect(retried.json.contains("first body") && retried.json.contains("second body"))
+                #expect(!retried.json.contains("revisions") && !retried.json.contains("first original"))
+                #expect(retried.leftOutHistory)
             }
         }
 
@@ -8012,7 +7994,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             // An item that fits is written as it is.
             #expect(try ClipBookArchiveService.fitEncodedItem(
                 item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(encoded.count)
-            ) == encoded)
+            ) == ClipBookArchiveService.FittedArchiveItem(data: encoded, carriesRevisions: true))
 
             var bare = item
             bare.revisions = nil
@@ -8021,12 +8003,12 @@ extension SQLiteHistoryStoreAndArchiveTests {
             // The original carries no action, so it encodes shorter than the revisions after it.
             let originalBytes = try encoder.encode(revisions[0]).count
             let laterBytes = try encoder.encode(revisions[5]).count
-            func fitted(_ remaining: Int) throws -> (data: Data, item: ClipBookArchiveItem) {
-                let data = try ClipBookArchiveService.fitEncodedItem(
+            func fitted(_ remaining: Int) throws -> (carriesRevisions: Bool, item: ClipBookArchiveItem) {
+                let fitted = try ClipBookArchiveService.fitEncodedItem(
                     item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(remaining)
                 )
-                #expect(data.count <= remaining)
-                return (data, try decoder.decode(ClipBookArchiveItem.self, from: data))
+                #expect(fitted.data.count <= remaining)
+                return (fitted.carriesRevisions, try decoder.decode(ClipBookArchiveItem.self, from: fitted.data))
             }
 
             // Room for the original and two more: the two newest are kept, numbered again.
@@ -8035,6 +8017,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             #expect(three.item.revisions?.map(\.sequence) == [0, 1, 2])
             #expect(three.item.revisions?.first?.action == nil)
             #expect(three.item.modifiedAt != nil)
+            #expect(three.carriesRevisions)
 
             // Room for the original alone.
             let original = try fitted(bareBytes + 16 + originalBytes)
@@ -8045,6 +8028,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             let none = try fitted(bareBytes + 15)
             #expect(none.item.revisions == nil)
             #expect(none.item.modifiedAt == nil && none.item.lastAction == nil)
+            #expect(!none.carriesRevisions)
 
             #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
                 _ = try ClipBookArchiveService.fitEncodedItem(
@@ -8283,7 +8267,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 let legacyManifestBytes = try ClipBookArchiveService.makeEncoder().encode(manifest)
                 try legacyManifestBytes.write(to: manifestURL)
                 for entry in entries {
-                    try HistoryCrypto.sealLegacyArchiveEntry(
+                    try HistoryCrypto.sealLegacyArchiveEntryForTesting(
                         entry.plaintext,
                         key: keys.aeadKey,
                         archiveID: encryption.archiveID,
@@ -9193,7 +9177,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
             }
 
             func sealLegacy(_ plaintext: Data) throws -> Data {
-                try HistoryCrypto.sealLegacyArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
+                try HistoryCrypto.sealLegacyArchiveEntryForTesting(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
             }
 
             func open(_ blob: Data, maxOutputBytes: Int = HistoryCrypto.maxArchiveEntryPlaintextBytes, willProduceOutput: ((Int) throws -> Void)? = nil) throws -> Data {
@@ -9368,7 +9352,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
             func sealed(_ plaintext: Data, at relativePath: String, legacy: Bool) throws -> Data {
                 legacy
-                    ? try HistoryCrypto.sealLegacyArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
+                    ? try HistoryCrypto.sealLegacyArchiveEntryForTesting(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
                     : try HistoryCrypto.sealArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
             }
         }
@@ -9563,27 +9547,5 @@ extension SQLiteHistoryStoreAndArchiveTests {
                 }
             }
         }
-    }
-}
-
-extension HistoryCrypto {
-    /// Seals an entry in the layout older archives use, which holds the
-    /// plaintext as it is, so tests can build legacy archives to import.
-    static func sealLegacyArchiveEntry(
-        _ plaintext: Data,
-        key: SymmetricKey,
-        archiveID: UUID,
-        manifestDigest: Data,
-        relativePath: String
-    ) throws -> Data {
-        try sealArchiveEntryBytes(
-            plaintext,
-            magic: archiveEntryMagic,
-            entryEncoding: archiveEntryEncodingLegacy,
-            key: key,
-            archiveID: archiveID,
-            manifestDigest: manifestDigest,
-            relativePath: relativePath
-        )
     }
 }

@@ -3341,6 +3341,52 @@
         }
       }
     },
+    "The archive was saved without modification history because it was too large." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Archiv wurde ohne Änderungsverlauf gespeichert, weil es zu groß war."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The archive was saved without modification history because it was too large."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El archivo se guardó sin el historial de modificaciones porque era demasiado grande."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'archivio è stato salvato senza la cronologia modifiche perché era troppo grande."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アーカイブが大きすぎたため、変更履歴なしで保存されました。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O arquivo foi salvo sem o histórico de modificações porque era grande demais."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "归档过大，因此已在不含修改历史的情况下保存。"
+          }
+        }
+      }
+    },
     "The encrypted ClipBook archive is damaged or was modified (%@)." : {
       "localizations" : {
         "de" : {
