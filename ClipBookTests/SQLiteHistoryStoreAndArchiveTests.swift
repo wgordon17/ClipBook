@@ -6602,7 +6602,8 @@ extension SQLiteHistoryStoreAndArchiveTests {
             try TestSupport.withTemporaryHistoryStore { store, _ in
                 let cap = RevisionBlobCodec.defaultMaxOutputBytes
                 let small = ClipboardItem.fixture(text: "small body")
-                let atCap = ClipboardItem.fixture(text: String(repeating: "a", count: cap))
+                let atCap = ClipboardItem.fixture(text: TestSupport.quicklyScannedText(utf8Count: cap))
+                #expect(atCap.text?.utf8.count == cap)
                 let overCap = ClipboardItem.fixture(text: String(repeating: "b", count: cap + 1))
                 let sealedOverCap = ClipboardItem.fixture(
                     text: String(repeating: "c", count: cap + 1), sensitivity: .sensitive
@@ -7681,7 +7682,7 @@ extension SQLiteHistoryStoreAndArchiveTests {
 
         @Test
         func anExportLeavesOutRevisionsOverTheSizeCapAndNumbersTheRestAgainFromTheOriginal() {
-            let oversized = String(repeating: "b", count: ClipBookArchiveService.maxRevisionPayloadBytes)
+            let oversized = TestSupport.quicklyScannedText(utf8Count: ClipBookArchiveService.maxRevisionPayloadBytes)
             var budget = ClipBookArchiveService.RevisionExportBudget()
 
             // A revision over the cap goes, and the others keep their order.

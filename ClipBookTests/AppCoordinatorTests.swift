@@ -5056,12 +5056,13 @@ extension SharedProcessStateTests {
         func aTransformThatGrowsABodyPastTheLimitIsRecordedUndoesExactlyAndCannotBeRedone() throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
-            let original = String(repeating: "a", count: 9 * 1024 * 1024)
+            // Base64 makes a body a third longer, which takes this one past the limit.
+            let original = TestSupport.quicklyScannedText(utf8Count: 13 * 1024 * 1024)
             let item = Self.textItem(original)
             try harness.seedHistory([item])
-            #expect(!harness.coordinator.changeCannotBeRecorded(.transform(.hexEncode), for: item))
+            #expect(!harness.coordinator.changeCannotBeRecorded(.transform(.base64Encode), for: item))
 
-            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .hexEncode)
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .base64Encode)
 
             #expect(harness.model.lastError == nil)
             #expect(try harness.fullItem(item.id).text?.utf8.count ?? 0 > RevisionBlobCodec.defaultMaxOutputBytes)

@@ -549,6 +549,13 @@ enum TestSupport {
         #expect(hits.isEmpty, "\(hits)", sourceLocation: sourceLocation)
     }
 
+    /// Text of exactly `count` UTF-8 bytes. It holds a third as many UTF-16 units and none of the word
+    /// characters the secret patterns start at, so an item with megabytes of it is made about ten
+    /// times faster than one of as many ASCII letters.
+    nonisolated static func quicklyScannedText(utf8Count count: Int) -> String {
+        String(repeating: "あ", count: count / 3) + String(repeating: "a", count: count % 3)
+    }
+
     static let snapshotScale = 2
     /// Layer backing scale pinned for offscreen snapshots so layer-backed icons and SwiftUI views
     /// rasterize identically across 1x headless/external displays and 2x Retina displays.
@@ -719,14 +726,14 @@ enum TestSupport {
     // The helpers that tests with `await` in them use have a synchronous and an `async` form,
     // because a closure cannot be both. The setup and the cleanup are shared.
 
-    private static func makeTemporaryDirectory() throws -> URL {
+    nonisolated private static func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClipBookTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
+    nonisolated static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         return try body(directory)
