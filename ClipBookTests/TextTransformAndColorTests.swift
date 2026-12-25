@@ -148,6 +148,51 @@ enum TextTransformAndColorTests {
                 "A,B\n1,\"unclosed,field",
                 "| A | B |\n| --- | --- |\n| 1 | unclosed,field |"
             ),
+            Row(
+                .csvToMarkdownTable,
+                "Name,Note\nAlice,\"line 1\nline 2, \"\"x\"\"|y\"\nBob,ok",
+                "| Name | Note |\n| --- | --- |\n| Alice | line 1<br>line 2, \"x\"\\|y |\n| Bob | ok |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "\"First\r\nName\",B\r\n\"a\r\n\r\nb\",2\r\n",
+                "| First<br>Name | B |\n| --- | --- |\n| a<br><br>b | 2 |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"unclosed,field\n3,4",
+                "| A | B |\n| --- | --- |\n| 1 | unclosed,field |\n| 3 | 4 |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"open\n3,\"\"",
+                "| A | B |\n| --- | --- |\n| 1 | open |\n| 3 |  |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"open\n2,\"ok\"",
+                "| A | B |\n| --- | --- |\n| 1 | open |\n| 2 | ok |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"x\ty\nz\"",
+                "| A | B |\n| --- | --- |\n| 1 | x\ty<br>z |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "\"open\tB\n1,2",
+                "| \"open | B |\n| --- | --- |\n| 1,2 |  |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "\"A\tB\" (draft)",
+                "| \"A | B\" (draft) |\n| --- | --- |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A,B\n1,\"x\\\ny\"",
+                "| A | B |\n| --- | --- |\n| 1 | x\\\\<br>y |"
+            ),
             // wrapInCodeBlock
             Row(.wrapInCodeBlock, "let x = 1", "```\nlet x = 1\n```"),
             Row(.wrapInCodeBlock, "line1\r\nline2\rline3", "```\nline1\nline2\nline3\n```"),
@@ -342,6 +387,12 @@ enum TextTransformAndColorTests {
             ("<img src=\"https://example.com/a(1) b.png\" alt=\"pic\">", "![pic](https://example.com/a%281%29%20b.png)"),
             ("<ul><li>one</li><li>two</li></ul>", "- one\n- two"),
             ("<ol><li>first</li><li>second</li></ol>", "1. first\n2. second"),
+            ("<ol start=\"5\"><li>five</li><li>six</li></ol>", "5. five\n6. six"),
+            ("<ol start=\"0\"><li>zero</li><li>one</li></ol>", "0. zero\n1. one"),
+            ("<ol start=\"&#53;\"><li>five</li></ol>", "5. five"),
+            ("<ol start=\"999999999\"><li>a</li><li>b</li></ol>", "999999999. a\n999999999. b"),
+            ("<ol start=\"-3\"><li>first</li></ol>", "1. first"),
+            ("<ol start=\"abc\"><li>first</li></ol>", "1. first"),
             ("<ul><li><input type=\"checkbox\" checked> Done</li><li><input type=\"checkbox\"> Todo</li></ul>", "- [x] Done\n- [ ] Todo"),
             ("<blockquote><p>First</p>\n<p>Second</p></blockquote>", "> First\n>\n> Second"),
             ("<table><thead><tr><th>A | B</th><th>Code</th></tr></thead><tbody><tr><td><p>x</p><div>y<br>z</div></td><td>&lt;tag&gt;</td></tr></tbody></table>", "| A \\| B | Code |\n| --- | --- |\n| x y z | <tag> |"),
@@ -471,6 +522,8 @@ enum TextTransformAndColorTests {
             ("```swift\" onclick=\"alert(1)\ncode\n```", "<pre><code class=\"language-swift\">code</code></pre>"),
             ("# Heading\n\n---\n\n> quote 1\n> quote 2", "<h1>Heading</h1>\n<hr>\n<blockquote><p>quote 1<br>quote 2</p></blockquote>"),
             ("| A | B |\n| --- | --- |\n| 1 | 2 |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"),
+            ("| A | B |\n| --- | --- |\n| 1 | x<br>**y<br>z** `<br>` |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>x<br><strong>y<br>z</strong> <code>&lt;br&gt;</code></td></tr></tbody></table>"),
+            ("a<br>b", "<p>a&lt;br&gt;b</p>"),
             ("- [x] Done\n- [ ] Todo", "<ul>\n<li><input type=\"checkbox\" checked disabled> Done</li>\n<li><input type=\"checkbox\" disabled> Todo</li>\n</ul>"),
             ("- one\n- two", "<ul>\n<li>one</li>\n<li>two</li>\n</ul>"),
             ("2. two\n3. three", "<ol start=\"2\">\n<li>two</li>\n<li>three</li>\n</ol>"),
@@ -785,6 +838,41 @@ enum TextTransformAndColorTests {
             let maxNine = "999999999. ninth\n1. tenth"
             let maxNinePlain = ClipboardTextTransform.markdownToRTFData(maxNine).plainText
             #expect(maxNinePlain == "999999999. ninth\n1000000000. tenth")
+        }
+
+        @Test
+        func tableCellLineBreaksStayInTheirRowAsPlainText() {
+            let markdown = "| A | B |\n| --- | --- |\n| 1 | x<br>y |"
+            #expect(ClipboardTextTransform.markdownToPlainText(markdown) == "A\tB\n1\tx y")
+            #expect(ClipboardTextTransform.markdownToRTFData(markdown).plainText == "A\tB\n1\tx y")
+        }
+
+        @Test
+        func csvCellBackslashBeforeLineBreakSurvivesRendering() {
+            let markdown = ClipboardTextTransform.csvToMarkdownTable("A,B\n1,\"x\\\ny\"")
+            #expect(ClipboardTextTransform.markdownToHTML(markdown).contains("<td>x\\<br>y</td>"))
+        }
+
+        @Test(arguments: [
+            (cell: "&lt;br&gt;", markdown: "\\<br>", html: "&lt;br&gt;"),
+            (cell: "<code>&lt;br&gt;</code>", markdown: "`<br>`", html: "<code>&lt;br&gt;</code>"),
+            (cell: "`&lt;br&gt;`", markdown: "`<br>`", html: "<code>&lt;br&gt;</code>"),
+            (
+                cell: "<a href=\"https://example.com\">&lt;br&gt;</a>",
+                markdown: "[\\<br>](https://example.com)",
+                html: ">&lt;br&gt;</a>"
+            ),
+        ])
+        func literalBreakTagTextSurvivesHTMLTableRoundTrip(cell: String, markdown: String, html: String) {
+            let table = ClipboardTextTransform.htmlToMarkdown("<table><tr><td>\(cell)</td></tr></table>")
+            #expect(table == "| \(markdown) |\n| --- |")
+            #expect(ClipboardTextTransform.markdownToHTML(table).contains(html))
+        }
+
+        @Test
+        func literalBreakTagTextSurvivesRTFTableConversion() {
+            let rtf = Data("{\\rtf1\\ansi A\\tab B\\par 1\\tab <br>\\par}".utf8)
+            #expect(ClipboardTextTransform.rtfToMarkdown(rtf) == "| A | B |\n| --- | --- |\n| 1 | \\<br> |")
         }
 
         @Test
@@ -1208,6 +1296,8 @@ enum TextTransformAndColorTests {
             (expr: "30 14 * * *", expectedDescription: "Every day at 2:30 PM", expectedFieldCount: 5),
             (expr: "0 9 * * 1-5", expectedDescription: "At 9:00 AM, Monday through Friday", expectedFieldCount: 5),
             (expr: "0 9 * * 5-7", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
+            (expr: "0 9 15 * 1", expectedDescription: "At 9:00 AM, on day 15 of the month or on Monday", expectedFieldCount: 5),
+            (expr: "0 9 1,15 JAN 1-5", expectedDescription: "At 9:00 AM, on days 1 and 15 of the month or Monday through Friday, only in January", expectedFieldCount: 5),
             (expr: "0 9 * * FRI-SUN", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
         ])
         func parsesStandardPosixAndVixieExpressions(

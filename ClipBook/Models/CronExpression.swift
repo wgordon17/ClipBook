@@ -1278,15 +1278,18 @@ private nonisolated extension CronExpression {
             }
         }
 
-        // Day of Month clause
-        if !domSpec.isUnconstrained {
+        // When both day fields are restricted, cron runs on days matching either one
+        if !domSpec.isUnconstrained, !dowSpec.isUnconstrained,
+           let domClause = describeDayOfMonthClause(domSpec),
+           let dowClause = describeDayOfWeekClause(dowSpec, exclusive: false) {
+            clauses.append("\(domClause) or \(dowClause)")
+        } else if !domSpec.isUnconstrained {
+            // Day of Month clause
             if let domClause = describeDayOfMonthClause(domSpec) {
                 clauses.append(domClause)
             }
-        }
-
-        // Day of Week clause
-        if !dowSpec.isUnconstrained {
+        } else if !dowSpec.isUnconstrained {
+            // Day of Week clause
             if let dowClause = describeDayOfWeekClause(dowSpec) {
                 clauses.append(dowClause)
             }
@@ -1362,7 +1365,7 @@ private nonisolated extension CronExpression {
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
-    static func describeDayOfWeekClause(_ spec: DayOfWeekSpec) -> String? {
+    static func describeDayOfWeekClause(_ spec: DayOfWeekSpec, exclusive: Bool = true) -> String? {
         var parts: [String] = []
         if !spec.weekdays.isEmpty {
             if let range = contiguousRange(in: spec.weekdays), range.count >= 3,
@@ -1371,7 +1374,7 @@ private nonisolated extension CronExpression {
                 parts.append("\(startName) through \(endName)")
             } else {
                 let ordered = spec.weekdays.sorted().compactMap { fullWeekdayNames[$0] }
-                parts.append("only on \(joinList(ordered))")
+                parts.append("\(exclusive ? "only on" : "on") \(joinList(ordered))")
             }
         }
         for wd in spec.lastWeekdays.sorted() {

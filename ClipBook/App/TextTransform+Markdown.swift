@@ -94,65 +94,126 @@ extension ClipboardTextTransform {
       return ""
     }
 
-    let isTSV = nonEmptyLines.contains { $0.contains("\t") }
+    let parsedCSV = parseCSVRows(lines(in: text).joined(separator: "\n"))
     let rows: [[String]]
-    if isTSV {
+    if parsedCSV.hasUnquotedTab {
       rows = nonEmptyLines.map {
         $0.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
       }
     } else {
-      rows = nonEmptyLines.map { parseCSVRow($0) }
+      rows = parsedCSV.rows
     }
 
     return formatMarkdownTable(rows: rows)
   }
 
-  private nonisolated static func parseCSVRow(_ line: String) -> [String] {
+  /// Parses CSV text with "\n" line endings, skipping blank lines and rendering line breaks in quoted cells as `<br>`.
+  /// A tab outside quoted cells on a non-blank line means the text is TSV.
+  private nonisolated static func parseCSVRows(_ text: String) -> (rows: [[String]], hasUnquotedTab: Bool) {
+    var rows: [[String]] = []
+    var hasUnquotedTab = false
+    var lineHasUnquotedTab = false
     var fields: [String] = []
     var current = ""
     var inQuotes = false
     var atFieldStart = true
     var closedQuotedField = false
-    var index = line.startIndex
+    // The first line break in the open quoted cell, where parsing resumes if the quote is not properly closed.
+    var firstQuotedBreak: (index: String.Index, cell: String)?
+    var index = text.startIndex
 
-    while index < line.endIndex {
-      let character = line[index]
+    func finishField() {
+      fields.append(
+        current.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\n", with: "<br>")
+      )
+      current.removeAll(keepingCapacity: true)
+    }
+
+    func finishRow() {
+      let isBlankLine = fields.isEmpty && atFieldStart
+      finishField()
+      if !isBlankLine {
+        rows.append(fields)
+        hasUnquotedTab = hasUnquotedTab || lineHasUnquotedTab
+      }
+      fields.removeAll()
+      atFieldStart = true
+      closedQuotedField = false
+      lineHasUnquotedTab = false
+    }
+
+    func resume(at lineBreak: (index: String.Index, cell: String)) {
+      index = lineBreak.index
+      current = lineBreak.cell
+      inQuotes = false
+      lineHasUnquotedTab = lineHasUnquotedTab || current.contains("\t")
+    }
+
+    while index < text.endIndex {
+      let character = text[index]
       if inQuotes {
         if character == "\"" {
-          let nextIndex = line.index(after: index)
-          if nextIndex < line.endIndex, line[nextIndex] == "\"" {
+          let nextIndex = text.index(after: index)
+          if nextIndex < text.endIndex, text[nextIndex] == "\"" {
             current.append("\"")
-            index = line.index(after: nextIndex)
-            continue
+            index = nextIndex
           } else {
+            if let next = text[nextIndex...].first(where: { $0 != " " && $0 != "\t" }),
+               next != ",", next != "\n" {
+              // After a line break, a quote followed by other text opens a later cell instead of closing this one.
+              if let lineBreak = firstQuotedBreak {
+                resume(at: lineBreak)
+                continue
+              }
+              // Otherwise the quotes are literal text, so a tab between them separates TSV columns.
+              lineHasUnquotedTab = lineHasUnquotedTab || current.contains("\t")
+            }
             inQuotes = false
             closedQuotedField = true
           }
         } else {
+          if character == "\n" {
+            if firstQuotedBreak == nil {
+              firstQuotedBreak = (index, current)
+            }
+            // Double trailing backslashes so they do not escape the `<br>` that replaces this line break.
+            current += String(repeating: "\\", count: current.reversed().prefix(while: { $0 == "\\" }).count)
+          }
           current.append(character)
         }
       } else {
         if character == "\"", atFieldStart, !closedQuotedField {
           current.removeAll(keepingCapacity: true)
           inQuotes = true
+          firstQuotedBreak = nil
           atFieldStart = false
         } else if character == "," {
-          fields.append(current.trimmingCharacters(in: .whitespaces))
-          current.removeAll(keepingCapacity: true)
+          finishField()
           atFieldStart = true
           closedQuotedField = false
+        } else if character == "\n" {
+          finishRow()
         } else {
           if !character.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) {
             atFieldStart = false
           }
+          if character == "\t" {
+            lineHasUnquotedTab = true
+          }
           current.append(character)
         }
       }
-      index = line.index(after: index)
+      index = text.index(after: index)
+      if index == text.endIndex, inQuotes, let lineBreak = firstQuotedBreak {
+        resume(at: lineBreak)
+      }
     }
 
-    fields.append(current.trimmingCharacters(in: .whitespaces))
-    return fields
+    if inQuotes, current.contains("\t") {
+      lineHasUnquotedTab = true
+    }
+    finishRow()
+    return (rows, hasUnquotedTab)
   }
 
   nonisolated static func wrapInCodeBlock(_ text: String) -> String {
@@ -393,6 +454,7 @@ extension ClipboardTextTransform {
     case bold([MarkdownInline])
     case italic([MarkdownInline])
     case strikethrough([MarkdownInline])
+    case lineBreak
   }
 
   private nonisolated static func parseMarkdownBlocks(_ markdown: String) -> [MarkdownBlock] {
@@ -467,11 +529,11 @@ extension ClipboardTextTransform {
             } else if cells.count > headerCells.count {
               cells = Array(cells.prefix(headerCells.count))
             }
-            bodyRows.append(cells.map { parseMarkdownInlines($0) })
+            bodyRows.append(cells.map { parseMarkdownInlines($0, isTableCell: true) })
             index += 1
           }
           blocks.append(.table(
-            headers: headerCells.map { parseMarkdownInlines($0) },
+            headers: headerCells.map { parseMarkdownInlines($0, isTableCell: true) },
             rows: bodyRows
           ))
           continue
@@ -804,11 +866,10 @@ extension ClipboardTextTransform {
     return dest
   }
 
-  private nonisolated static func parseMarkdownInlines(_ text: String, allowLinks: Bool = true) -> [MarkdownInline] {
-    guard !text.isEmpty else {
-      return []
-    }
-    let chars = Array(text)
+  /// Returns each backtick run's length and each code span's closing run, keyed by run start.
+  private nonisolated static func backtickSpans(
+    in chars: [Character]
+  ) -> (runLengthAt: [Int: Int], matchingClose: [Int: Int]) {
     let count = chars.count
 
     // Precompute matching backtick spans in O(N), tracking odd-backslash escapes
@@ -848,10 +909,50 @@ extension ClipboardTextTransform {
       nextRunByLength[run.length] = run.start
     }
 
+    return (backtickRunLengthAt, matchingBacktickClose)
+  }
+
+  /// Escapes literal `<br>` text outside code spans, so a table cell does not render it as a line break.
+  nonisolated static func escapingTableBreakTags(_ cell: String) -> String {
+    guard cell.contains("<br>") else {
+      return cell
+    }
+    let chars = Array(cell)
+    let (runLengthAt, matchingClose) = backtickSpans(in: chars)
+    var result = ""
+    var i = 0
+    while i < chars.count {
+      var end = i + 1
+      if chars[i] == "\\", end < chars.count, markdownEscapableCharacters.contains(chars[end]) {
+        end += 1
+      } else if let runLength = runLengthAt[i], let closeStart = matchingClose[i] {
+        end = closeStart + runLength
+      } else if chars[i...].starts(with: "<br>") {
+        result.append("\\")
+      }
+      result.append(contentsOf: chars[i..<end])
+      i = end
+    }
+    return result
+  }
+
+  private nonisolated static func parseMarkdownInlines(
+    _ text: String,
+    allowLinks: Bool = true,
+    isTableCell: Bool = false
+  ) -> [MarkdownInline] {
+    guard !text.isEmpty else {
+      return []
+    }
+    let chars = Array(text)
+    let count = chars.count
+
+    let (backtickRunLengthAt, matchingBacktickClose) = backtickSpans(in: chars)
+
     // Precompute link/image ranges in O(N)
     var bracketStack: [Int] = []
     var matchingCloseBracket = [Int: Int]()
-    scan = 0
+    var scan = 0
     while scan < count {
       if chars[scan] == "\\" {
         scan += 2
@@ -1042,6 +1143,14 @@ extension ClipboardTextTransform {
         if ch == "\\", i + 1 < end, markdownEscapableCharacters.contains(chars[i + 1]) {
           plainBuffer.append(chars[i + 1])
           i += 2
+          continue
+        }
+
+        // Line break in a table cell, which cannot contain a newline
+        if isTableCell, ch == "<", i + 4 <= end, String(chars[i..<(i + 4)]) == "<br>" {
+          flushPlain()
+          result.append(.lineBreak)
+          i += 4
           continue
         }
 
@@ -1263,6 +1372,8 @@ extension ClipboardTextTransform {
         result += "<em>\(renderHTMLInlines(children))</em>"
       case let .strikethrough(children):
         result += "<del>\(renderHTMLInlines(children))</del>"
+      case .lineBreak:
+        result += "<br>"
       }
     }
     return result
@@ -1293,6 +1404,8 @@ extension ClipboardTextTransform {
              let .italic(children),
              let .strikethrough(children):
           appendInlines(children)
+        case .lineBreak:
+          output += " "
         }
       }
     }
@@ -1432,6 +1545,8 @@ extension ClipboardTextTransform {
           appendInlines(children, currentFont: italicFont, isStrike: isStrike, linkURL: linkURL, paragraphStyle: paragraphStyle)
         case let .strikethrough(children):
           appendInlines(children, currentFont: currentFont, isStrike: true, linkURL: linkURL, paragraphStyle: paragraphStyle)
+        case .lineBreak:
+          appendStyled(" ", font: currentFont)
         }
       }
     }

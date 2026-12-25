@@ -77,7 +77,7 @@ extension ClipboardTextTransform {
           idx += 1
         }
         if tableRows.count >= 2 {
-          outputChunks.append(formatMarkdownTable(rows: tableRows))
+          outputChunks.append(formatMarkdownTable(rows: tableRows.map { $0.map(escapingTableBreakTags) }))
         } else {
           outputChunks.append(tableRows[0].joined(separator: "\t"))
         }
