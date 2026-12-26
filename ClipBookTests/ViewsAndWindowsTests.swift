@@ -837,6 +837,576 @@ extension SharedProcessStateTests {
             #expect(multiFields.contains { $0.stringValue == L10n.string("Files") })
         }
 
+        // MARK: Schedule of a cron expression
+
+        private static let scheduleText = "0 9 * * *"
+        private static let frequentScheduleText = "*/5 * * * *"
+        private static let dash = "—"
+
+        private static func schedule(_ text: String) throws -> CronExpression {
+            try #require(CronExpression(text))
+        }
+
+        private static func scheduleItem(_ text: String = scheduleText, sensitivity: ItemSensitivity? = nil) -> ClipboardItem {
+            .fixture(kind: .text, text: text, sensitivity: sensitivity)
+        }
+
+        @MainActor
+        private static func scheduleController(
+            _ item: ClipboardItem,
+            presentation: ItemPreviewDialogController.Presentation = .sheet,
+            arrangement: ItemPreviewDetailsView.Arrangement = .inline,
+            reveals: Bool = false
+        ) -> ItemPreviewDialogController {
+            TestSupport.ensureAppKitInitialized()
+            let controller = ItemPreviewDialogController(
+                item: item,
+                maximumContentSize: NSSize(width: 1200, height: 900),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: reveals,
+                presentation: presentation,
+                showsPreview: true,
+                loadContent: { item, _ in item }
+            )
+            controller.detailsArrangement = arrangement
+            return controller
+        }
+
+        /// Puts the controller's view in a window of `size`, held by constraints as a container is: whatever
+        /// the view holds on to above the priority a window keeps its size at makes the window grow.
+        @MainActor
+        private static func host(_ controller: ItemPreviewDialogController, size: NSSize, appearance: NSAppearance.Name = .aqua) -> NSWindow {
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            let view = controller.view
+            view.translatesAutoresizingMaskIntoConstraints = false
+            window.contentView = view
+            settle(window)
+            return window
+        }
+
+        /// `TestSupport.tearDownWindow` asks for the title bar accessories, which a borderless window raises on.
+        @MainActor
+        private static func tearDownHosted(_ window: NSWindow, _ controller: ItemPreviewDialogController) {
+            TestSupport.drainDelayedPerforms([controller])
+            window.orderOut(nil)
+            window.contentView = nil
+            controller.tearDownContent()
+        }
+
+        /// The wrapping labels measure themselves in a layout pass and ask for another, so one pass is not enough.
+        @MainActor
+        private static func settle(_ window: NSWindow) {
+            for _ in 0..<3 {
+                window.contentView?.needsLayout = true
+                window.layoutIfNeeded()
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+        }
+
+        @MainActor
+        private static func contentSize(of window: NSWindow) -> NSSize {
+            window.contentRect(forFrameRect: window.frame).size
+        }
+
+        /// What the views show or say about themselves: label and text view text, tool tips and accessibility
+        /// labels, whether the view is in sight or not.
+        @MainActor
+        private static func shownStrings(in roots: [NSView]) -> [String] {
+            var strings: [String] = []
+            for view in roots.flatMap({ allViewDescendants(in: $0) }) {
+                if let field = view as? NSTextField {
+                    strings += [field.stringValue, field.attributedStringValue.string]
+                }
+                if let textView = view as? NSTextView {
+                    strings.append(textView.string)
+                }
+                strings += [view.toolTip, view.accessibilityLabel(), view.accessibilityTitle(), view.accessibilityValue() as? String].compactMap { $0 }
+            }
+            return strings
+        }
+
+        /// The words that only a schedule puts on screen.
+        @MainActor
+        private static func scheduleStrings(_ text: String = scheduleText) throws -> [String] {
+            [text, try schedule(text).humanDescription, L10n.string("Schedule"), L10n.string("Next Runs")]
+        }
+
+        @MainActor
+        private static func showsSchedule(_ strings: [String], _ text: String = scheduleText) throws -> Bool {
+            let markers = try scheduleStrings(text)
+            return strings.contains { string in markers.contains { string.contains($0) } }
+        }
+
+        @MainActor
+        private static func detailsView(of controller: ItemPreviewDialogController) throws -> ItemPreviewDetailsView {
+            try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewDetailsView }.first)
+        }
+
+        @MainActor
+        private static func scheduleValueField(in details: NSView) -> NSTextField? {
+            let fields = allViewDescendants(in: details).compactMap { $0 as? NSTextField }
+            guard let title = fields.first(where: { $0.stringValue == L10n.string("Schedule") }) else {
+                return nil
+            }
+            return title.superview?.subviews.compactMap { $0 as? NSTextField }.first { $0 !== title }
+        }
+
+        /// A schedule card as laid out: the four parts that are on screen, and the room above the details.
+        private struct CardParts {
+            var previewRect: NSRect
+            var expression: NSTextField?
+            var description: NSTextField?
+            var breakdown: NSStackView?
+            var nextRuns: NSStackView?
+        }
+
+        @MainActor
+        private static func cardParts(of controller: ItemPreviewDialogController, cron: CronExpression) -> CardParts {
+            let root = controller.view
+            let details = allViewDescendants(in: root).first { $0 is ItemPreviewDetailsView }
+            let outsideDetails = allViewDescendants(in: root).filter { view in
+                !(details.map { view === $0 || view.isDescendant(of: $0) } ?? false)
+            }
+            func isShown(_ view: NSView) -> Bool {
+                view.window != nil && !view.isHiddenOrHasHiddenAncestor
+            }
+            func enclosingStack(of view: NSView, holding count: Int) -> NSStackView? {
+                var current = view.superview
+                while let ancestor = current {
+                    if let stack = ancestor as? NSStackView, stack.arrangedSubviews.count == count {
+                        return stack
+                    }
+                    current = ancestor.superview
+                }
+                return nil
+            }
+            let fields = outsideDetails.compactMap { $0 as? NSTextField }.filter(isShown)
+            let detailsTop = details.map { $0.isHidden ? 0 : $0.frame.maxY } ?? 0
+            let kindName = cron.fields[0].kind.localizedName
+            return CardParts(
+                previewRect: NSRect(x: 0, y: detailsTop, width: root.bounds.width, height: root.bounds.height - detailsTop),
+                expression: fields.first { $0.stringValue == cron.rawExpression },
+                description: fields.first { $0.stringValue == cron.humanDescription },
+                breakdown: fields.first { $0.stringValue == kindName }.flatMap { enclosingStack(of: $0, holding: cron.fields.count) },
+                nextRuns: fields.first { $0.stringValue == L10n.string("Next Runs") }.flatMap { enclosingStack(of: $0, holding: 4) }
+            )
+        }
+
+        @MainActor
+        private static func frame(of view: NSView, in root: NSView) -> NSRect {
+            view.convert(view.bounds, to: root)
+        }
+
+        @MainActor
+        private static func isWithin(_ view: NSView, _ rect: NSRect, in root: NSView) -> Bool {
+            let viewFrame = frame(of: view, in: root)
+            return viewFrame.height > 0 && viewFrame.width > 0 && rect.insetBy(dx: -0.5, dy: -0.5).contains(viewFrame)
+        }
+
+        @Test(arguments: ["floating", "dockedInline", "dockedList"])
+        @MainActor
+        func theDetailsShowAScheduleThatFollowsTheEditorAndGivesWayToADashForOtherText(placement: String) throws {
+            TestSupport.ensureAppKitInitialized()
+            let item = Self.scheduleItem()
+            let details = ItemPreviewDetailsView(item: item, style: placement == "floating" ? .floating : .docked)
+            if placement == "dockedList" {
+                details.arrangement = .list
+            }
+            details.frame = NSRect(x: 0, y: 0, width: 640, height: 200)
+            details.layoutSubtreeIfNeeded()
+
+            func expectValue(_ expected: String, _ step: String) throws {
+                details.layoutSubtreeIfNeeded()
+                let value = try #require(Self.scheduleValueField(in: details), "\(step)")
+                #expect(value.stringValue == expected, "\(step)")
+                #expect(value.superview?.toolTip == expected, "\(step)")
+            }
+            let description = try Self.schedule(Self.scheduleText).humanDescription
+            try expectValue(description, "item")
+
+            details.showLength(of: Self.frequentScheduleText)
+            try expectValue(try Self.schedule(Self.frequentScheduleText).humanDescription, "edited to another schedule")
+            details.showLength(of: "plain words")
+            try expectValue(Self.dash, "edited to words")
+            // The expression CronExpression reads past a character that the text view marks.
+            details.showLength(of: Self.scheduleText + "\u{200B}")
+            try expectValue(Self.dash, "edited to hidden characters")
+
+            // An item that is no schedule has no field for the editor to fill.
+            details.update(item: Self.scheduleItem("plain words"))
+            details.showLength(of: Self.scheduleText)
+            #expect(Self.scheduleValueField(in: details) == nil)
+            #expect(!(try Self.showsSchedule(Self.shownStrings(in: [details]))))
+            details.update(item: item)
+            try expectValue(description, "item again")
+        }
+
+        @Test
+        @MainActor
+        func aHiddenItemShowsNoScheduleInTheDetailsAndTheSameItemRevealedDoes() throws {
+            TestSupport.ensureAppKitInitialized()
+            let item = Self.scheduleItem(sensitivity: .sensitive)
+            for style in [ItemPreviewDetailsView.Style.floating, .docked] {
+                let details = ItemPreviewDetailsView(item: item, style: style, hidesSensitiveContent: true)
+                details.frame = NSRect(x: 0, y: 0, width: 640, height: 200)
+                details.layoutSubtreeIfNeeded()
+                #expect(!(try Self.showsSchedule(Self.shownStrings(in: [details]))))
+
+                details.update(item: item, hidesSensitiveContent: false)
+                details.layoutSubtreeIfNeeded()
+                #expect(try Self.showsSchedule(Self.shownStrings(in: [details])))
+
+                details.update(item: item, hidesSensitiveContent: true)
+                #expect(!(try Self.showsSchedule(Self.shownStrings(in: [details]))))
+                details.update(item: item, hidesSensitiveContent: false)
+                details.hideSensitiveContent()
+                #expect(!(try Self.showsSchedule(Self.shownStrings(in: [details]))))
+            }
+        }
+
+        @Test
+        @MainActor
+        func aSheetNeverShowsTheScheduleOfAHiddenItemWhichItShowsOnceRevealedAndHidesAgain() throws {
+            let controller = Self.scheduleController(Self.scheduleItem(sensitivity: .sensitive))
+            let accessory = controller.makeCloseAccessory()
+            defer { TestSupport.drainDelayedPerforms([controller, accessory]) }
+            _ = controller.view
+            func strings() -> [String] {
+                controller.view.layoutSubtreeIfNeeded()
+                accessory.view.layoutSubtreeIfNeeded()
+                return Self.shownStrings(in: [controller.view, accessory.view])
+            }
+            let expression = try Self.schedule(Self.scheduleText)
+
+            #expect(!(try Self.showsSchedule(strings())), "hidden")
+            #expect(strings().contains { $0.contains(SensitiveContent.wholeMask) }, "hidden item shows its mask")
+
+            controller.update(item: controller.item, revealsSensitiveContent: true)
+            let revealed = strings()
+            #expect(revealed.contains(Self.scheduleText), "card shows the expression")
+            #expect(revealed.contains(expression.humanDescription), "card shows the description")
+            #expect(revealed.contains(L10n.string("Next Runs")))
+            #expect(revealed.contains(L10n.string("Schedule")), "details show the field")
+            #expect(!revealed.contains { $0.contains(SensitiveContent.wholeMask) })
+
+            controller.update(item: controller.item, revealsSensitiveContent: false)
+            #expect(!(try Self.showsSchedule(strings())), "hidden again")
+            #expect(strings().contains { $0.contains(SensitiveContent.wholeMask) })
+        }
+
+        @Test
+        @MainActor
+        func aSheetReusedForAVisibleScheduleAHiddenOneAndPlainTextShowsAScheduleOnlyForTheFirst() throws {
+            let visible = Self.scheduleItem()
+            let hidden = Self.scheduleItem(Self.frequentScheduleText, sensitivity: .sensitive)
+            let plain = Self.scheduleItem("plain words")
+            let controller = Self.scheduleController(visible)
+            let accessory = controller.makeCloseAccessory()
+            defer { TestSupport.drainDelayedPerforms([controller, accessory]) }
+            _ = controller.view
+            func strings() -> [String] {
+                controller.view.layoutSubtreeIfNeeded()
+                return Self.shownStrings(in: [controller.view, accessory.view])
+            }
+
+            #expect(try Self.showsSchedule(strings()))
+            controller.update(item: hidden, revealsSensitiveContent: false)
+            #expect(!(try Self.showsSchedule(strings())))
+            #expect(!(try Self.showsSchedule(strings(), Self.frequentScheduleText)))
+            controller.update(item: plain, revealsSensitiveContent: false)
+            #expect(!(try Self.showsSchedule(strings())))
+            #expect(!(try Self.showsSchedule(strings(), Self.frequentScheduleText)))
+            #expect(strings().contains("plain words"))
+            controller.update(item: visible, revealsSensitiveContent: false)
+            #expect(try Self.showsSchedule(strings()))
+        }
+
+        @Test
+        @MainActor
+        func anItemHiddenWhileItIsBeingEditedLosesItsScheduleFromTheDetailsAtOnce() throws {
+            let item = Self.scheduleItem(sensitivity: .sensitive)
+            let controller = Self.scheduleController(item, reveals: true)
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            controller.beginEditing()
+            #expect(controller.isEditing)
+            let details = try Self.detailsView(of: controller)
+            details.layoutSubtreeIfNeeded()
+            #expect(try Self.showsSchedule(Self.shownStrings(in: [details])), "the field is there while the item is shown")
+
+            controller.update(item: item, revealsSensitiveContent: false)
+
+            details.layoutSubtreeIfNeeded()
+            #expect(controller.isEditing, "the edit goes on, and the rest of the update waits")
+            #expect(!(try Self.showsSchedule(Self.shownStrings(in: [details]))))
+            #expect(Self.scheduleValueField(in: details) == nil)
+        }
+
+        @Test
+        @MainActor
+        func theDetailsFollowTheTextInTheEditorWhileAScheduleIsEdited() throws {
+            let controller = Self.scheduleController(Self.scheduleItem())
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            controller.beginEditing()
+            let editor = try #require(findEditableTextView(in: controller.view))
+            let details = try Self.detailsView(of: controller)
+            details.layoutSubtreeIfNeeded()
+
+            editor.string = Self.frequentScheduleText
+            editor.didChangeText()
+            #expect(Self.scheduleValueField(in: details)?.stringValue == (try Self.schedule(Self.frequentScheduleText)).humanDescription)
+            editor.string = "plain words"
+            editor.didChangeText()
+            #expect(Self.scheduleValueField(in: details)?.stringValue == Self.dash)
+        }
+
+        /// The header the history list holds for `item`, as the store makes it.
+        @MainActor
+        private static func storedHeader(of item: ClipboardItem) throws -> ClipboardItem {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                try store.saveAndReconcileItem(item, convertingExternalAssets: true)
+                let header = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(!header.isContentLoaded)
+                return header
+            }
+        }
+
+        @Test(arguments: [
+            ("0 9 * * *", true),
+            (" 0 9 * * *", true),
+            ("\n0 9 * * *\n", true),
+            ("\u{200B}0 9 * * *", false),
+            ("0 9 * * *\u{200B}", false),
+            // The header's preview leaves off the spaces, so it alone would be short enough to be read.
+            (String(repeating: " ", count: 300) + "0 9 * * *", false)
+        ])
+        @MainActor
+        func theCardAndTheDetailsOfAnItemKnownByItsHeaderShowTheSameSchedule(text: String, holdsSchedule: Bool) throws {
+            TestSupport.ensureAppKitInitialized()
+            let loaded = Self.scheduleItem(text)
+            let header = try Self.storedHeader(of: loaded)
+            for presentation in [ItemPreviewDialogController.Presentation.sheet, .pane] {
+                let controller = ItemPreviewDialogController(
+                    item: header,
+                    maximumContentSize: NSSize(width: 1200, height: 900),
+                    detectsSensitiveContent: true,
+                    revealsSensitiveContent: false,
+                    presentation: presentation,
+                    loadContent: { _, _ in loaded }
+                )
+                defer { TestSupport.drainDelayedPerforms([controller]) }
+                _ = controller.view
+                func expectAgreement(_ step: String) throws {
+                    let shown = Self.shownStrings(in: [controller.view])
+                    #expect(shown.contains(L10n.string("Next Runs")) == holdsSchedule, "card, \(step)")
+                    #expect((Self.scheduleValueField(in: try Self.detailsView(of: controller)) != nil) == holdsSchedule, "details, \(step)")
+                }
+                try expectAgreement("opened")
+                controller.update(item: Self.scheduleItem("plain words"), revealsSensitiveContent: false)
+                #expect(Self.scheduleValueField(in: try Self.detailsView(of: controller)) == nil)
+                controller.update(item: header, revealsSensitiveContent: false)
+                try expectAgreement("moved back to")
+            }
+        }
+
+        @Test
+        @MainActor
+        func theNextRunsMoveOnOnceTheFirstHasPassedAndGoAwayAfterTheLast() throws {
+            let expression = "0 9 1 1 * 2098-2099"
+            let cron = try Self.schedule(expression)
+            let runs = cron.nextRuns(count: 3)
+            #expect(runs.count == 2)
+            let controller = Self.scheduleController(Self.scheduleItem(expression))
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            let caption = try #require(
+                allViewDescendants(in: controller.view).compactMap { $0 as? NSTextField }
+                    .first { $0.stringValue == L10n.string("Next Runs") }
+            )
+            let list = try #require(caption.superview as? NSStackView)
+            func shownRuns() -> [String] {
+                list.arrangedSubviews.compactMap { $0 as? NSTextField }
+                    .filter { $0 !== caption && !$0.isHidden }.map(\.stringValue)
+            }
+            let initial = shownRuns()
+            #expect(initial.count == 2)
+
+            controller.refreshCronNextRuns(after: runs[0].addingTimeInterval(1))
+            #expect(shownRuns() == [initial[1]])
+            #expect(!list.isHidden)
+            controller.refreshCronNextRuns(after: runs[1].addingTimeInterval(1))
+            #expect(list.isHidden)
+        }
+
+        @Test(arguments: ["0 9 * * *", "0 0/15 8-18 ? * MON-FRI 2027"])
+        @MainActor
+        func theScheduleCardInASheetShowsAllFourPartsWithoutOverlapOrClipping(expression: String) throws {
+            let cron = try Self.schedule(expression)
+            let controller = Self.scheduleController(Self.scheduleItem(expression))
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            let size = controller.windowContentSize
+            let window = Self.host(controller, size: size)
+            defer { Self.tearDownHosted(window, controller) }
+
+            #expect(Self.contentSize(of: window) == size, "the sheet keeps its size")
+            let parts = Self.cardParts(of: controller, cron: cron)
+            let root = controller.view
+            let expressionField = try #require(parts.expression)
+            let descriptionField = try #require(parts.description)
+            let breakdown = try #require(parts.breakdown)
+            let nextRuns = try #require(parts.nextRuns)
+            let views: [NSView] = [expressionField, descriptionField, breakdown, nextRuns]
+            for view in views {
+                #expect(Self.isWithin(view, parts.previewRect, in: root), "\(view) is outside the room above the details")
+            }
+            for (index, view) in views.enumerated() {
+                for other in views[(index + 1)...] {
+                    #expect(!Self.frame(of: view, in: root).intersects(Self.frame(of: other, in: root)), "\(view) overlaps \(other)")
+                }
+            }
+            let labels = views.flatMap { allViewDescendants(in: $0).compactMap { $0 as? NSTextField } }
+            for label in labels {
+                #expect(label.frame.height + 0.5 >= label.intrinsicContentSize.height, "\(label.stringValue) is clipped")
+            }
+            #expect(expressionField.frame.width + 0.5 >= expressionField.intrinsicContentSize.width)
+            for label in allViewDescendants(in: breakdown).compactMap({ $0 as? NSTextField }) {
+                let room = label.alignmentRect(forFrame: label.frame).size
+                let needed = label.attributedStringValue.boundingRect(
+                    with: NSSize(width: room.width, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading]
+                )
+                #expect(label.expansionFrame(withFrame: label.bounds) == .zero, "\(label.stringValue) is cut short")
+                #expect(needed.height <= room.height + 0.5, "\(label.stringValue) needs more lines")
+            }
+            let tokens = Set(breakdown.arrangedSubviews.flatMap { allViewDescendants(in: $0).compactMap { ($0 as? NSTextField)?.stringValue } })
+            for field in cron.fields {
+                #expect(tokens.contains(field.rawToken) && tokens.contains(field.kind.localizedName))
+            }
+        }
+
+        enum PaneCase: String, CaseIterable, CustomTestStringConvertible {
+            case tallWithListedDetails
+            case wideWithInlineDetails
+            case tinyWithoutDetails
+            case tinyWithInlineDetails
+
+            var testDescription: String { rawValue }
+
+            var size: NSSize {
+                switch self {
+                case .tallWithListedDetails: NSSize(width: 240, height: 520)
+                case .wideWithInlineDetails: NSSize(width: 600, height: 200)
+                case .tinyWithoutDetails, .tinyWithInlineDetails: NSSize(width: 220, height: 120)
+                }
+            }
+
+            var arrangement: ItemPreviewDetailsView.Arrangement {
+                self == .tallWithListedDetails ? .list : .inline
+            }
+
+            var showsDetails: Bool {
+                self != .tinyWithoutDetails
+            }
+        }
+
+        @Test(arguments: PaneCase.allCases)
+        @MainActor
+        func theScheduleCardInAPaneKeepsThePaneItsSizeAndGivesWayToTheExpressionAndItsDescription(paneCase: PaneCase) throws {
+            let cron = try Self.schedule(Self.scheduleText)
+            let controller = Self.scheduleController(Self.scheduleItem(), presentation: .pane, arrangement: paneCase.arrangement)
+            controller.showsDetails = paneCase.showsDetails
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            let window = Self.host(controller, size: paneCase.size)
+            defer { Self.tearDownHosted(window, controller) }
+
+            let contentSize = Self.contentSize(of: window)
+            if paneCase == .tinyWithInlineDetails {
+                // The details bar alone is taller than this pane, so the card has no room and may ask for
+                // none: the pane is as tall as with the text of an item under the same bar.
+                let bar = controller.detailsHeight(forWidth: paneCase.size.width)
+                #expect(bar > paneCase.size.height)
+                let text = Self.scheduleController(Self.scheduleItem(Self.scheduleText + "\u{200B}"), presentation: .pane)
+                defer { TestSupport.drainDelayedPerforms([text]) }
+                let textWindow = Self.host(text, size: paneCase.size)
+                defer { Self.tearDownHosted(textWindow, text) }
+                let textRoom = Self.contentSize(of: textWindow).height - text.detailsHeight(forWidth: paneCase.size.width)
+                #expect(contentSize.width == paneCase.size.width, "the card widens the pane")
+                #expect(contentSize.height - bar <= textRoom, "the card makes the pane taller")
+            } else {
+                #expect(contentSize == paneCase.size, "the pane keeps its size")
+            }
+            if paneCase == .tinyWithInlineDetails {
+                return
+            }
+
+            let parts = Self.cardParts(of: controller, cron: cron)
+            let root = controller.view
+            // Nothing that is shown is cut off, and a part that does not fit is not shown at all.
+            for view in [parts.expression, parts.description, parts.breakdown, parts.nextRuns].compactMap({ $0 }) {
+                #expect(Self.isWithin(view, parts.previewRect, in: root), "\(view) is cut off")
+            }
+            #expect(try Self.isWithin(#require(parts.expression), parts.previewRect, in: root), "the expression is missing")
+            #expect(try Self.isWithin(#require(parts.description), parts.previewRect, in: root), "the description is missing")
+            if paneCase == .tinyWithoutDetails {
+                #expect(parts.breakdown == nil, "the breakdown makes way")
+                #expect(parts.nextRuns == nil, "the next runs make way")
+            }
+            if paneCase == .tallWithListedDetails {
+                #expect(try #require(parts.breakdown).orientation == .vertical)
+                #expect(parts.nextRuns != nil)
+            }
+        }
+
+        @Test
+        @MainActor
+        func theScheduleCardInAPaneFollowsTheArrangementOfTheDetails() throws {
+            let cron = try Self.schedule(Self.scheduleText)
+            let controller = Self.scheduleController(Self.scheduleItem(), presentation: .pane, arrangement: .inline)
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            let window = Self.host(controller, size: NSSize(width: 360, height: 520))
+            defer { Self.tearDownHosted(window, controller) }
+            #expect(try #require(Self.cardParts(of: controller, cron: cron).breakdown).orientation == .horizontal)
+
+            controller.detailsArrangement = .list
+            Self.settle(window)
+            #expect(try #require(Self.cardParts(of: controller, cron: cron).breakdown).orientation == .vertical)
+            controller.detailsArrangement = .inline
+            Self.settle(window)
+            #expect(try #require(Self.cardParts(of: controller, cron: cron).breakdown).orientation == .horizontal)
+        }
+
+        @Test
+        @MainActor
+        func aLongMinuteListNeitherWidensTheSheetNorTheDetailsAndKeepsItsFullTextInTheToolTip() throws {
+            let long = (0..<30).map { String($0 * 2 + 1) }.joined(separator: ",") + " * * * *"
+            let longCron = try Self.schedule(long)
+            #expect(longCron.humanDescription.count > 100, "the list has to be long for this to mean anything")
+
+            // The details bar sets how wide the sheet is, so a long value may widen it by the cap and no more.
+            let shortDetails = ItemPreviewDetailsView(item: Self.scheduleItem(), style: .floating)
+            let longDetails = ItemPreviewDetailsView(item: Self.scheduleItem(long), style: .floating)
+            #expect(longDetails.preferredWidth - shortDetails.preferredWidth <= 240)
+            let shortValue = try #require(Self.scheduleValueField(in: shortDetails))
+            let longValue = try #require(Self.scheduleValueField(in: longDetails))
+            #expect(longValue.intrinsicContentSize.width > 400, "uncapped, the list would be this wide")
+            #expect(longValue.fittingSize.width <= 240 + shortValue.fittingSize.width)
+
+            let wide = Self.scheduleController(Self.scheduleItem(long))
+            defer { TestSupport.drainDelayedPerforms([wide]) }
+            _ = wide.view
+            let window = Self.host(wide, size: wide.windowContentSize)
+            defer { Self.tearDownHosted(window, wide) }
+            #expect(Self.contentSize(of: window) == wide.windowContentSize, "the sheet keeps its size")
+            let value = try #require(Self.scheduleValueField(in: try Self.detailsView(of: wide)))
+            #expect(value.stringValue == longCron.humanDescription)
+            #expect(value.frame.width < 260)
+            #expect(value.superview?.toolTip == longCron.humanDescription)
+        }
+
         private static func makeRuntimeSecret(tag: String) -> String {
             ["sk", "-proj-", tag, "-", String(repeating: "h7J3pQ5w", count: 4)].joined()
         }
@@ -6856,6 +7426,52 @@ extension SharedProcessStateTests {
             #expect(!allViewDescendants(in: controller.view).contains { $0 is WKWebView })
             let textView = try #require(allViewDescendants(in: controller.view).compactMap { $0 as? ItemPreviewTextView }.first)
             #expect(textView.string == "x[RLO]y")
+        }
+
+        /// The words only a schedule puts on screen, in a sheet for `text`.
+        @MainActor
+        private func scheduleWords(inSheetFor text: String) throws -> (strings: [String], showsSchedule: Bool) {
+            let item = ClipboardItem.fixture(kind: .text, text: text)
+            let controller = ItemPreviewDialogController(
+                item: item,
+                maximumContentSize: NSSize(width: 800, height: 600),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                loadContent: { item, _ in item }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            controller.view.layoutSubtreeIfNeeded()
+            var strings: [String] = []
+            for view in allViewDescendants(in: controller.view) {
+                if let textView = view as? NSTextView {
+                    strings.append(textView.string)
+                }
+                if let field = view as? NSTextField {
+                    strings += [field.stringValue, field.toolTip].compactMap { $0 }
+                }
+                strings += [view.toolTip, view.accessibilityLabel()].compactMap { $0 }
+            }
+            let markers = [L10n.string("Schedule"), L10n.string("Next Runs"), try #require(CronExpression(text)).humanDescription]
+            return (strings, strings.contains { string in markers.contains { string.contains($0) } })
+        }
+
+        /// `CharacterSet.whitespacesAndNewlines` holds U+200B, so a schedule with one at its end is read by
+        /// the parser, while the text view marks the character. The preview shows the text, marks and all.
+        @MainActor
+        @Test(arguments: [1, 8])
+        func aScheduleWithHiddenCharactersStaysATextWithItsMarksAndNoSchedule(count: Int) throws {
+            TestSupport.ensureAppKitInitialized()
+            let clean = "0 9 * * *"
+            let marked = clean + String(repeating: "\u{200B}", count: count)
+            #expect(CronExpression(marked) != nil, "the parser reads the text, so only the check for hidden characters is left")
+
+            let shown = try scheduleWords(inSheetFor: clean)
+            #expect(shown.showsSchedule, "a clean expression has a schedule, so the other has none for another reason")
+            let hidden = try scheduleWords(inSheetFor: marked)
+            #expect(!hidden.showsSchedule)
+            // One is marked as "[ZWSP]", and a run of them as "[ZW ×8]".
+            #expect(hidden.strings.contains { $0.contains("[ZW") })
+            #expect(ItemPreviewDetailsView.cronExpression(for: ClipboardItem.fixture(kind: .text, text: marked), hidesSensitiveContent: false) == nil)
         }
 
         @MainActor
