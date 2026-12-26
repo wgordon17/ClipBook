@@ -1788,10 +1788,9 @@ final class ItemPreviewDialogController: NSViewController {
     contentStack.setVisibilityPriority(.mustHold, for: descriptionField)
     contentStack.setVisibilityPriority(Self.cronBreakdownVisibility, for: breakdownView)
 
-    if let nextRunsView = makeCronNextRunsView(for: cron) {
-      contentStack.addArrangedSubview(nextRunsView)
-      contentStack.setVisibilityPriority(Self.cronNextRunsVisibility, for: nextRunsView)
-    }
+    let nextRunsView = makeCronNextRunsView(for: cron)
+    contentStack.addArrangedSubview(nextRunsView)
+    contentStack.setVisibilityPriority(Self.cronNextRunsVisibility, for: nextRunsView)
 
     containerView.addSubview(contentStack)
     // The description is as wide as the card allows, so it wraps to that width.
@@ -1899,18 +1898,14 @@ final class ItemPreviewDialogController: NSViewController {
     return formatter
   }
 
-  private func makeCronNextRunsView(for cron: CronExpression) -> NSStackView? {
-    let runCount = cron.nextRuns(count: Self.cronNextRunCount).count
-    guard runCount > 0 else {
-      return nil
-    }
-
+  // Hidden while there is no next run, which a change of the clock can bring back.
+  private func makeCronNextRunsView(for cron: CronExpression) -> NSStackView {
     let captionField = Self.makeCronLabel(
       L10n.string("Next Runs"),
       font: .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
       color: .secondaryLabelColor
     )
-    let runFields = (0..<runCount).map { _ in
+    let runFields = (0..<Self.cronNextRunCount).map { _ in
       Self.makeCronLabel(
         "",
         font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular),

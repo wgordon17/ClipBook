@@ -1283,6 +1283,29 @@ extension SharedProcessStateTests {
             #expect(shown == expected)
         }
 
+        /// The clock can be ahead when the card opens, so that its last run seems to have passed.
+        @Test
+        @MainActor
+        func theNextRunsAppearWhenTheClockGoesBackBeforeTheLastOne() throws {
+            let expression = "0 9 1 1 * 2020"
+            #expect(try Self.schedule(expression).nextRuns(count: 1).isEmpty)
+            let controller = Self.scheduleController(Self.scheduleItem(expression))
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            let window = Self.host(controller, size: controller.windowContentSize)
+            defer { Self.tearDownHosted(window, controller) }
+            func showsNextRuns() -> Bool {
+                Self.settle(window)
+                return allViewDescendants(in: controller.view).contains {
+                    ($0 as? NSTextField)?.stringValue == L10n.string("Next Runs") && !$0.isHiddenOrHasHiddenAncestor
+                }
+            }
+            #expect(!showsNextRuns())
+
+            controller.refreshCronNextRuns(after: Date(timeIntervalSince1970: 1_560_000_000))
+
+            #expect(showsNextRuns())
+        }
+
         @Test
         @MainActor
         func theNextRunsAreKeptCurrentOnlyWhileTheCardIsOnScreen() throws {
