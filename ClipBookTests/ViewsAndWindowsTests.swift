@@ -1241,7 +1241,103 @@ extension SharedProcessStateTests {
             #expect(list.isHidden)
         }
 
-        @Test(arguments: ["0 9 * * *", "0 0/15 8-18 ? * MON-FRI 2027"])
+        @Test
+        @MainActor
+        func theNextRunsAreKeptCurrentOnlyWhileTheCardIsOnScreen() throws {
+            let expression = "0 9 1 1 * 2098-2099"
+            let firstRun = try #require(try Self.schedule(expression).nextRuns(count: 1).first)
+            let controller = Self.scheduleController(Self.scheduleItem(expression))
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            #expect(controller.cronNextRunsTimer == nil)
+
+            controller.viewWillAppear()
+            let timer = try #require(controller.cronNextRunsTimer)
+            #expect(timer.isValid)
+            #expect(abs(timer.fireDate.timeIntervalSince(firstRun)) < 1)
+            // The clock moving on its own lists the runs again.
+            NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+            #expect(!timer.isValid)
+            #expect(controller.cronNextRunsTimer?.isValid == true)
+
+            controller.update(item: Self.scheduleItem("plain words"), revealsSensitiveContent: false)
+            #expect(controller.cronNextRunsTimer == nil, "text has no runs")
+            controller.update(item: Self.scheduleItem(expression), revealsSensitiveContent: false)
+            #expect(controller.cronNextRunsTimer?.isValid == true, "a new card starts its own")
+            controller.viewDidDisappear()
+            #expect(controller.cronNextRunsTimer == nil)
+            NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+            #expect(controller.cronNextRunsTimer == nil)
+        }
+
+        @Test
+        @MainActor
+        func theCardGetsItsPartsBackWhenThePaneGrows() throws {
+            let expression = "0 0/15 8-18 ? * MON-FRI 2099"
+            let cron = try Self.schedule(expression)
+            let controller = Self.scheduleController(Self.scheduleItem(expression), presentation: .pane)
+            controller.showsDetails = false
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            let window = Self.host(controller, size: NSSize(width: 800, height: 400))
+            defer { Self.tearDownHosted(window, controller) }
+            func breakdownWidths() throws -> [CGFloat] {
+                try #require(Self.cardParts(of: controller, cron: cron).breakdown).arrangedSubviews.map(\.frame.width)
+            }
+            let initial = try breakdownWidths()
+
+            window.setContentSize(NSSize(width: 220, height: 120))
+            Self.settle(window)
+            #expect(Self.contentSize(of: window) == NSSize(width: 220, height: 120))
+            #expect(Self.cardParts(of: controller, cron: cron).breakdown == nil)
+            #expect(Self.cardParts(of: controller, cron: cron).nextRuns == nil)
+
+            window.setContentSize(NSSize(width: 800, height: 400))
+            Self.settle(window)
+            #expect(Self.cardParts(of: controller, cron: cron).nextRuns != nil)
+            let restored = try breakdownWidths()
+            #expect(zip(initial, restored).allSatisfy { abs($0 - $1) < 1 }, "\(initial) became \(restored)")
+        }
+
+        @Test
+        @MainActor
+        func theDetailsGetTheScheduleWhenThePreviewIsTurnedOnAndLoadsTheText() throws {
+            TestSupport.ensureAppKitInitialized()
+            let loaded = Self.scheduleItem(" 0 9 * * *")
+            let controller = ItemPreviewDialogController(
+                item: try Self.storedHeader(of: loaded),
+                maximumContentSize: NSSize(width: 1200, height: 900),
+                detectsSensitiveContent: true,
+                revealsSensitiveContent: false,
+                presentation: .pane,
+                showsPreview: false,
+                loadContent: { _, _ in loaded }
+            )
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            controller.showsPreview = true
+            #expect(Self.shownStrings(in: [controller.view]).contains(L10n.string("Next Runs")))
+            #expect(Self.scheduleValueField(in: try Self.detailsView(of: controller)) != nil)
+        }
+
+        @Test
+        @MainActor
+        func aLanguageChangeWhileAHiddenItemIsEditedDoesNotBringItsScheduleBack() throws {
+            let item = Self.scheduleItem(sensitivity: .sensitive)
+            let controller = Self.scheduleController(item, reveals: true)
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+            controller.beginEditing()
+            controller.refreshLocalization()
+            #expect(Self.scheduleValueField(in: try Self.detailsView(of: controller)) != nil, "shown while revealed")
+            controller.update(item: item, revealsSensitiveContent: false)
+
+            controller.refreshLocalization()
+
+            #expect(controller.isEditing)
+            #expect(Self.scheduleValueField(in: try Self.detailsView(of: controller)) == nil)
+        }
+
+        @Test(arguments: ["0 9 * * *", "0 0/15 8-18 ? * MON-FRI 2099"])
         @MainActor
         func theScheduleCardInASheetShowsAllFourPartsWithoutOverlapOrClipping(expression: String) throws {
             let cron = try Self.schedule(expression)

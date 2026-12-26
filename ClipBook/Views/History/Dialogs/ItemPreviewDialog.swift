@@ -59,7 +59,7 @@ final class ItemPreviewDialogController: NSViewController {
   private static let cronLabelVerticalResistance = NSLayoutConstraint.Priority(
     rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 20
   )
-  private static let cronDescriptionWidthPriority = NSLayoutConstraint.Priority(
+  private static let cronLayoutPriority = NSLayoutConstraint.Priority(
     rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10
   )
   private static let cronStackClippingResistance = NSLayoutConstraint.Priority(
@@ -288,7 +288,9 @@ final class ItemPreviewDialogController: NSViewController {
     let fields: [NSTextField]
   }
   private var cronNextRuns: CronNextRuns?
-  private var cronNextRunsTimer: Timer?
+  // Readable so tests can tell when it fires.
+  private(set) var cronNextRunsTimer: Timer?
+  private var clockObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
   private var isOnScreen = false
 
   // Whether the item is previewed as the card of its schedule.
@@ -606,7 +608,6 @@ final class ItemPreviewDialogController: NSViewController {
     self.revealsSensitiveContent = revealsSensitiveContent
 
     if presentation == .pane && !showsPreview {
-      detailsView.update(item: item, hidesSensitiveContent: sensitiveContent.hidesContent)
       clearHiddenPanePreview()
       return
     }
@@ -674,6 +675,7 @@ final class ItemPreviewDialogController: NSViewController {
   private func clearHiddenPanePreview() {
     cachedBody = nil
     resolvedItem = item
+    detailsView.update(item: item, hidesSensitiveContent: sensitiveContent.hidesContent)
     toolbar.update(item: item, sensitiveContent: sensitiveContent)
     installPaneContentView(for: nil)
   }
@@ -688,6 +690,11 @@ final class ItemPreviewDialogController: NSViewController {
       return
     }
     let content = makeContent(for: resolvedItem)
+    detailsView.update(
+      item: item,
+      loadedItem: resolvedItem,
+      hidesSensitiveContent: sensitiveContent.hidesContent
+    )
     toolbar.update(item: resolvedItem, sensitiveContent: sensitiveContent)
     if presentation == .pane {
       installPaneContentView(for: content)
@@ -714,14 +721,40 @@ final class ItemPreviewDialogController: NSViewController {
   override func viewWillAppear() {
     super.viewWillAppear()
     isOnScreen = true
+    observeClock()
     refreshCronNextRuns()
   }
 
   override func viewDidDisappear() {
     super.viewDidDisappear()
     isOnScreen = false
+    stopObservingClock()
     cronNextRunsTimer?.invalidate()
     cronNextRunsTimer = nil
+  }
+
+  // A timer does not count the time the Mac sleeps, and the runs are worded for
+  // the clock and the time zone of the moment they were listed.
+  private func observeClock() {
+    stopObservingClock()
+    let sources: [(NotificationCenter, Notification.Name)] = [
+      (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+      (.default, .NSSystemClockDidChange),
+      (.default, .NSSystemTimeZoneDidChange)
+    ]
+    clockObservers = sources.map { center, name in
+      let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.refreshCronNextRuns()
+        }
+      }
+      return (center, token)
+    }
+  }
+
+  private func stopObservingClock() {
+    clockObservers.forEach { $0.center.removeObserver($0.token) }
+    clockObservers = []
   }
 
   // Lists the runs from now on, and again once the first of them has passed.
@@ -947,7 +980,6 @@ final class ItemPreviewDialogController: NSViewController {
     }
 
     if presentation == .pane && !showsPreview {
-      detailsView.update(item: item, hidesSensitiveContent: sensitiveContent.hidesContent)
       clearHiddenPanePreview()
       return
     }
@@ -1767,7 +1799,7 @@ final class ItemPreviewDialogController: NSViewController {
       equalTo: containerView.previewArea.widthAnchor,
       constant: -margin * 2
     )
-    descriptionWidth.priority = Self.cronDescriptionWidthPriority
+    descriptionWidth.priority = Self.cronLayoutPriority
     // The margins give way like the rest, as the details can leave no room at all.
     let marginConstraints = [
       contentStack.leadingAnchor.constraint(
@@ -1787,7 +1819,7 @@ final class ItemPreviewDialogController: NSViewController {
         constant: -margin
       )
     ]
-    marginConstraints.forEach { $0.priority = Self.cronDescriptionWidthPriority }
+    marginConstraints.forEach { $0.priority = Self.cronLayoutPriority }
     containerView.clipsToBounds = true
     NSLayoutConstraint.activate([
       descriptionWidth,

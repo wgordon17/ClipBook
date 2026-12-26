@@ -1458,6 +1458,21 @@ extension SharedProcessStateTests {
             }
         }
 
+        @Test(arguments: ["de", "es", "it", "ja", "pt-BR", "zh-Hans"])
+        @MainActor
+        func theScheduleLabelsAreShownInTheChosenLanguage(language: String) {
+            defer { L10n.setLanguage("en") }
+            let keys = ["Schedule", "Next Runs"]
+            L10n.setLanguage("en")
+            #expect(keys.map { L10n.string(forKey: $0) } == keys)
+
+            L10n.setLanguage(language)
+
+            for key in keys {
+                #expect(L10n.string(forKey: key) != key)
+            }
+        }
+
         @Test
         @MainActor
         func l10nSetLanguageAndFallback() {
