@@ -3379,7 +3379,6 @@ final class AppCoordinator: ObservableObject {
         case .convertToMarkdown:
           Self.convertToMarkdown(
             &updated,
-            using: transform,
             tagNamesByID: tagNamesByID,
             treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
           )
@@ -3412,13 +3411,12 @@ final class AppCoordinator: ObservableObject {
 
   /// Writes the item as Markdown. Raw HTML in the text is converted first,
   /// since the HTML a code editor puts beside it only colours the code. Text
-  /// that has formatting counts as raw HTML only when it begins with a tag, as
+  /// that has formatting counts as raw HTML only when tags begin and end it, as
   /// a page can mention one. Then the item's own formatting is read, and the
-  /// text is the last resort. An item that has formatting always changes, as
+  /// text only when it has none. An item that has formatting always changes, as
   /// the Markdown replaces it.
   private static func convertToMarkdown(
     _ updated: inout ClipboardItem,
-    using transform: ClipboardTextTransform,
     tagNamesByID: [Int: String],
     treatsDigitNumbersAsColor: Bool
   ) {
@@ -3426,15 +3424,18 @@ final class AppCoordinator: ObservableObject {
     let isRich = updated.kind == .richText || updated.hasFormatting
     let html = updated.html
     let rtfData = updated.rtfData
-    let holdsRawHTML = (!isRich || currentText.first { !$0.isWhitespace } == "<")
+    let hasFormats = html != nil || rtfData != nil
+    let holdsRawHTML = hasFormats
+      && currentText.first { !$0.isWhitespace } == "<"
+      && currentText.last { !$0.isWhitespace } == ">"
       && ClipboardTextTransform.looksLikeHTML(currentText)
     // Each source is only converted when the ones before it gave nothing.
     let sources: [() -> String?] = [
       { holdsRawHTML ? ClipboardTextTransform.htmlToMarkdown(currentText) : nil },
-      { isRich ? html.map { ClipboardTextTransform.htmlToMarkdown($0) } : nil },
-      { isRich ? rtfData.flatMap { ClipboardTextTransform.rtfToMarkdown($0) } : nil },
-      // The transform reads any tag as HTML, which formatted text only mentions.
-      { isRich ? nil : transform.apply(to: currentText) }
+      { html.map { ClipboardTextTransform.htmlToMarkdown($0) } },
+      { rtfData.flatMap { ClipboardTextTransform.rtfToMarkdown($0) } },
+      // This reads any tag as HTML, which formatted text can only mention.
+      { hasFormats ? nil : ClipboardTextTransform.convertToMarkdown(currentText) }
     ]
     let markdown = sources.lazy
       .compactMap { $0() }
@@ -3470,8 +3471,11 @@ final class AppCoordinator: ObservableObject {
           html != nil || rich.rtfData != nil else {
       return
     }
-    if updated.hasFormatting,
-       rich.plainText.split(whereSeparator: \.isWhitespace) == currentText.split(whereSeparator: \.isWhitespace) {
+    // Raw text is escaped in the HTML, so any tag but a paragraph's is Markdown.
+    let holdsMarkdown = html?.replacingOccurrences(of: "<p>", with: "")
+      .replacingOccurrences(of: "</p>", with: "").contains("<") == true
+      || rich.plainText.split(whereSeparator: \.isWhitespace) != currentText.split(whereSeparator: \.isWhitespace)
+    guard holdsMarkdown || !updated.hasFormatting else {
       return
     }
 
@@ -3489,9 +3493,8 @@ final class AppCoordinator: ObservableObject {
   /// Runs a change of the item's format and keeps the item as hidden and as
   /// short-lived as it was. The format decides what the detectors can read: a
   /// password in a code font becomes backticked text they skip, and a link
-  /// with a credential becomes only its label. When a secret that was found in
-  /// the text is not found in the new one, the item becomes sensitive, whether
-  /// or not another secret still is. One the user marked stays as marked.
+  /// with a credential becomes only its label. The item becomes sensitive when
+  /// that happens to any of its secrets. One the user marked stays as marked.
   private static func keepingProtection(
     of updated: inout ClipboardItem,
     whileChanging change: (inout ClipboardItem) -> Void
@@ -3501,24 +3504,13 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    let previousSecrets = secretsInText(of: updated)
-    let expiresAt = updated.expiresAt
+    let previous = updated
     change(&updated)
-
-    let secrets = secretsInText(of: updated)
-    guard previousSecrets.contains(where: { previous in !secrets.contains { $0.contains(previous) } }) else {
+    guard SensitiveContent.losesTrackOfSecret(from: previous, to: updated) else {
       return
     }
     updated.sensitivity = .sensitive
-    updated.expiresAt = expiresAt
-  }
-
-  private static func secretsInText(of item: ClipboardItem) -> [String] {
-    let text = item.text ?? ""
-    return SensitiveContentDetector.secrets(
-      in: text,
-      detectsPasswordLikeText: item.kind == .text || item.kind == .richText
-    ).map { (text as NSString).substring(with: $0.range) }
+    updated.expiresAt = previous.expiresAt
   }
 
   private func tagNamesByIDForMutation() -> [Int: String] {

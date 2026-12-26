@@ -349,6 +349,83 @@ nonisolated enum SensitiveContent {
         }
     }
 
+    /// Whether a secret found in `previous` is one the detector no longer finds
+    /// after the item changed its format to `updated`: the text shows it where no
+    /// secret is found, or a secret of the text is only left in the formatting. A
+    /// secret of the formatting that is gone altogether is not one.
+    static func losesTrackOfSecret(from previous: ClipboardItem, to updated: ClipboardItem) -> Bool {
+        let previousText = previous.text ?? ""
+        let text = updated.text ?? ""
+        let rtf = previous.rtfData.map { String(decoding: $0, as: UTF8.self) }
+        // Bodies this large count as secrets without being searched.
+        guard [previousText, text, previous.html ?? "", rtf ?? ""].allSatisfy({
+            $0.utf8.count <= maxEncryptionScanUTF16Length
+        }) else {
+            return !shouldEncryptAtRest(updated)
+        }
+
+        let previousRanges = secretRanges(in: previousText, isWholeText: true)
+        let ranges = secretRanges(in: text, isWholeText: true)
+        // One the new text holds as often as the old one is still found.
+        var unmatched: [String: Int] = [:]
+        for range in previousRanges {
+            unmatched[(previousText as NSString).substring(with: range), default: 0] += 1
+        }
+        for range in ranges {
+            unmatched[(text as NSString).substring(with: range), default: 0] -= 1
+        }
+        let textSecrets = Set(unmatched.filter { $0.value > 0 }.keys)
+        var formatSecrets: Set<String> = []
+        for format in [previous.html, rtf].compactMap({ $0 }) {
+            for range in secretRanges(in: format, isWholeText: false) {
+                let secret = ClipboardTextTransform.decodeHTMLEntities((format as NSString).substring(with: range))
+                formatSecrets.insert(secret)
+            }
+        }
+        // Each is searched for in the whole text, so a great many are not told apart.
+        guard textSecrets.count + formatSecrets.count <= 200 else {
+            return true
+        }
+
+        if textSecrets.contains(where: { !text.contains($0) }) {
+            return true
+        }
+        return textSecrets.union(formatSecrets).contains { secret in
+            unfoundOccurrences(of: secret, in: text, secretRanges: ranges)
+                > unfoundOccurrences(of: secret, in: previousText, secretRanges: previousRanges)
+        }
+    }
+
+    private static func secretRanges(in text: String, isWholeText: Bool) -> [NSRange] {
+        SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: isWholeText).map(\.range)
+    }
+
+    /// How often `text` shows `secret`, as it is or as an address spells it,
+    /// outside the ranges found to be secrets.
+    private static func unfoundOccurrences(of secret: String, in text: String, secretRanges: [NSRange]) -> Int {
+        let string = text as NSString
+        let encoded = secret.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
+        var count = 0
+        for spelling in Set([secret, encoded ?? secret]) where !spelling.isEmpty {
+            var location = 0
+            while location < string.length {
+                let found = string.range(
+                    of: spelling,
+                    options: .literal,
+                    range: NSRange(location: location, length: string.length - location)
+                )
+                guard found.location != NSNotFound else {
+                    break
+                }
+                if !secretRanges.contains(where: { NSIntersectionRange($0, found).length == found.length }) {
+                    count += 1
+                }
+                location = NSMaxRange(found)
+            }
+        }
+        return count
+    }
+
     static func requiresEncryptedAsset(for item: ClipboardItem, role: AssetRole = .image) -> Bool {
         shouldEncryptAtRest(item) || (role == .image && item.hasUnverifiedEncryptedImageAsset)
     }
