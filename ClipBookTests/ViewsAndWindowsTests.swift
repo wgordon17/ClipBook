@@ -1241,6 +1241,48 @@ extension SharedProcessStateTests {
             #expect(list.isHidden)
         }
 
+        /// Cron runs on days that match either day field, unless one of them starts with `*`. Then both have to match.
+        @Test(arguments: [
+            // From December 2026 on, a Monday that is day 1, 11, 21 or 31 of its month.
+            (
+                expression: "0 9 */10 * 1",
+                description: "At 9:00 AM, on days 1, 11, 21, and 31 of the month, only on Monday",
+                runs: [[2026, 12, 21], [2027, 1, 11], [2027, 2, 1]]
+            ),
+            // The Mondays of December 2026, and the 15th, which is a Tuesday.
+            (
+                expression: "0 9 15 * 1",
+                description: "At 9:00 AM, on day 15 of the month or on Monday",
+                runs: [[2026, 12, 7], [2026, 12, 14], [2026, 12, 15]]
+            )
+        ])
+        @MainActor
+        func theCardAndTheDetailsFollowCronsRuleForTwoDayFields(expression: String, description: String, runs: [[Int]]) throws {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            func date(_ day: [Int], hour: Int) throws -> Date {
+                try #require(calendar.date(from: DateComponents(year: day[0], month: day[1], day: day[2], hour: hour)))
+            }
+            let controller = Self.scheduleController(Self.scheduleItem(expression))
+            defer { TestSupport.drainDelayedPerforms([controller]) }
+            _ = controller.view
+
+            controller.refreshCronNextRuns(after: try date([2026, 12, 1], hour: 0))
+
+            #expect(Self.scheduleValueField(in: try Self.detailsView(of: controller))?.stringValue == description)
+            let fields = allViewDescendants(in: controller.view).compactMap { $0 as? NSTextField }
+            #expect(fields.filter { $0.stringValue == description }.count == 2, "the card and the details")
+            let caption = try #require(fields.first { $0.stringValue == L10n.string("Next Runs") })
+            let formatter = DateFormatter()
+            formatter.locale = L10n.currentLocale
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .short
+            let shown = try #require(caption.superview as? NSStackView).arrangedSubviews
+                .compactMap { $0 as? NSTextField }.filter { $0 !== caption }.map(\.stringValue)
+            let expected = try runs.map { formatter.string(from: try date($0, hour: 9)) }
+            #expect(shown == expected)
+        }
+
         @Test
         @MainActor
         func theNextRunsAreKeptCurrentOnlyWhileTheCardIsOnScreen() throws {

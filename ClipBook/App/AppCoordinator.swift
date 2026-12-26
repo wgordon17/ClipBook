@@ -3396,12 +3396,20 @@ final class AppCoordinator: ObservableObject {
             return
           }
 
-          Self.replaceText(
-            of: &updated,
-            with: transformedText,
-            tagNamesByID: tagNamesByID,
-            treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
-          )
+          let change: (inout ClipboardItem) -> Void = { item in
+            Self.replaceText(
+              of: &item,
+              with: transformedText,
+              tagNamesByID: tagNamesByID,
+              treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+            )
+          }
+          // A table holds the same content in another format.
+          if transform == .csvToMarkdownTable {
+            Self.keepingProtection(of: &updated, whileChanging: change)
+          } else {
+            change(&updated)
+          }
         }
       }
     } catch {

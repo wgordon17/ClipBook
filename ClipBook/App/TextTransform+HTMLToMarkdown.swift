@@ -278,7 +278,11 @@ extension ClipboardTextTransform {
   }
 
   nonisolated static func convertToMarkdown(_ text: String) -> String {
-    if looksLikeHTML(text) {
+    // A Markdown table can hold tags, `<br>` above all, and is Markdown already.
+    let textOutsideTables = text.contains("|")
+      ? lines(in: text).filter { $0.first { $0 != " " } != "|" }.joined(separator: "\n")
+      : text
+    if looksLikeHTML(textOutsideTables) {
       return htmlToMarkdown(text)
     }
     return normalizeUnicodeBullets(text)

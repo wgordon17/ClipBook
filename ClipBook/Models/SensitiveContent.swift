@@ -370,17 +370,28 @@ nonisolated enum SensitiveContent {
         let previousValues = previousRanges.map { secretValue(in: previousText, at: $0) }
         var unmatched: [String: Int] = [:]
         for value in previousValues {
-            unmatched[value, default: 0] += 1
+            unmatched[spelledAlike(value), default: 0] += 1
         }
         for range in ranges {
-            unmatched[secretValue(in: text, at: range), default: 0] -= 1
+            unmatched[spelledAlike(secretValue(in: text, at: range)), default: 0] -= 1
         }
         let textSecrets = Set(unmatched.filter { $0.value > 0 }.keys)
             .filter { !SensitiveContentDetector.isPlaceholder($0) }
         var formatSecrets: Set<String> = []
-        for format in [previous.html, rtf].compactMap({ $0 }) {
-            for range in secretRanges(in: format, isWholeText: false) {
-                formatSecrets.insert(ClipboardTextTransform.decodeHTMLEntities(secretValue(in: format, at: range)))
+        if let rtf {
+            for range in secretRanges(in: rtf, isWholeText: false) {
+                formatSecrets.insert(secretValue(in: rtf, at: range))
+            }
+        }
+        if let html = previous.html {
+            for range in secretRanges(in: html, isWholeText: false) {
+                var secret = secretValue(in: html, at: range)
+                // The detector ends a secret at a semicolon, which leaves the start of an entity on it.
+                let end = NSMaxRange(range)
+                if end < html.utf16.count, (html as NSString).character(at: end) == 0x3B {
+                    secret = secret.replacingOccurrences(of: "&[a-zA-Z0-9#]+$", with: "", options: .regularExpression)
+                }
+                formatSecrets.insert(ClipboardTextTransform.decodeHTMLEntities(secret))
             }
         }
         // The ones the text holds as well are already counted with it.
@@ -392,6 +403,14 @@ nonisolated enum SensitiveContent {
         }
 
         if textSecrets.contains(where: { !text.contains($0) }) {
+            return true
+        }
+        // One that only the formatting gave away, and that the text shows. Without a digit it is more likely the
+        // type of a field in some code.
+        if !shouldEncryptAtRest(updated),
+           formatSecrets.contains(where: {
+               $0.contains(where: \.isNumber) && unfoundOccurrences(of: $0, in: text, secretRanges: ranges) > 0
+           }) {
             return true
         }
         return textSecrets.union(formatSecrets).contains { secret in
@@ -407,6 +426,14 @@ nonisolated enum SensitiveContent {
         let secret = (text as NSString).substring(with: range)
         let trimmed = secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~"))
         return trimmed.count < 4 ? secret : trimmed
+    }
+
+    /// The secret with its escapes and line breaks, which Markdown and plain
+    /// text write differently, written one way.
+    private static func spelledAlike(_ secret: String) -> String {
+        secret
+            .replacingOccurrences(of: "\\\\([!-/:-@\\[-`{-~])", with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: "(\\s|<br>)+", with: " ", options: .regularExpression)
     }
 
     private static func secretRanges(in text: String, isWholeText: Bool) -> [NSRange] {

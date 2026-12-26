@@ -4783,7 +4783,9 @@ extension SharedProcessStateTests {
             ("Hello <b>bold</b>", nil, false, "Hello **bold**"),
             ("\n<p>Hello <b>bold</b></p>\n", "<span>&lt;p&gt;Hello</span>", false, "Hello **bold**"),
             // Formatting with nothing to show leaves the text as it is.
-            ("Only <br> text", "<p> </p>", false, "Only <br> text")
+            ("Only <br> text", "<p> </p>", false, "Only <br> text"),
+            // A Markdown table is Markdown already, with its line breaks and its literal tags.
+            ("| A |\n| --- |\n| x <br>y |\n| \\<br> |", nil, false, "| A |\n| --- |\n| x <br>y |\n| \\<br> |")
         ] as [(String, String?, Bool, String)])
         @MainActor
         func theMarkdownComesFromTheFirstSourceThatHasText(text: String, html: String?, hasRTF: Bool, expected: String) throws {
@@ -5934,6 +5936,120 @@ extension SharedProcessStateTests {
             #expect(converted.expiresAt == nil)
         }
 
+        /// A table in which the detector no longer finds the password it found in the text.
+        @Test(arguments: ["A,B\n1,\"password:\n%@\"", "A\tpassword:\t%@"])
+        @MainActor
+        func aPasswordThatATableTakesFromTheDetectorIsHiddenAndExpires(format: String) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt", "er22", "xq"].joined()
+            let expiry = Self.expiry()
+            var item = ClipboardItem.fixture(kind: .text, text: format.replacingOccurrences(of: "%@", with: secret))
+            item.expiresAt = expiry
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .csvToMarkdownTable)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text?.hasPrefix("| A |") == true)
+            #expect(converted.text?.contains(secret) == true)
+            #expect(converted.sensitivity == .sensitive)
+            #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
+        }
+
+        @Test
+        @MainActor
+        func aPasswordWithAnEscapedCharacterIsMaskedWithoutHidingItsTable() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let start = ["Pw", "7x"].joined()
+            let item = ClipboardItem.fixture(kind: .text, text: "| A |\n| --- |\n| password: \(start)\\|ss1234 |\n| note |")
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .markdownToRichText)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text?.contains("\(start)|ss1234") == true)
+            #expect(converted.sensitivity == nil)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(!shown.contains(start) && shown.contains("note"))
+        }
+
+        @Test
+        @MainActor
+        func aConversionDoesNotHideAKeyThatIsStillFoundOrCodeThatNamesAType() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let marks = ["BEGIN", "END"].map { ["-----\($0) PRIV", "ATE KEY-----"].joined() }
+            let body = String(repeating: "h7J3pQ5w", count: 6)
+            let key = ClipboardItem.fixture(
+                kind: .text, text: "| Key |\n| --- |\n| \(marks[0]) <br>\(body) <br>\(marks[1]) |\n| note |"
+            )
+            #expect(SensitiveContent.shouldEncryptAtRest(key))
+            let code = ClipboardItem.fixture(
+                kind: .richText, text: "let password: Binding<String>", html: "<pre>let password: Binding&lt;String&gt;</pre>"
+            )
+            try harness.seedHistory([key, code])
+
+            harness.coordinator.transform(try Self.current(harness, key.id), using: .markdownToRichText)
+            harness.coordinator.transform(try Self.current(harness, code.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(key.id)
+            #expect(converted.kind == .richText && converted.sensitivity == nil)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(!shown.contains(body) && shown.contains("note"))
+            let convertedCode = try harness.fullItem(code.id)
+            #expect(convertedCode.kind == .text && convertedCode.sensitivity == nil)
+        }
+
+        @Test
+        @MainActor
+        func aPasswordOnlyTheHTMLGaveAwayStaysProtectedBesideALiteralTag() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt", "er22", "xq"].joined()
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "password: \(secret)<br>note",
+                html: "<table><tr><td>password: \(secret)&lt;br&gt;note</td></tr></table>"
+            )
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text?.contains(secret) == true)
+            #expect(converted.sensitivity == .sensitive)
+        }
+
+        /// A password before a line break in a table cell, through every form the table takes.
+        @Test
+        @MainActor
+        func aPasswordBeforeALineBreakInATableStaysMaskedFromCSVToRichTextAndBack() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt", "er22", "xq"].joined()
+            let expiry = Self.expiry()
+            var item = ClipboardItem.fixture(kind: .text, text: "A,B\n1,\"password: \(secret)\nnote\"")
+            item.expiresAt = expiry
+            try harness.seedHistory([item])
+
+            for transform in [ClipboardTextTransform.csvToMarkdownTable, .markdownToRichText, .convertToMarkdown] {
+                harness.coordinator.transform(try Self.current(harness, item.id), using: transform)
+
+                let converted = try harness.fullItem(item.id)
+                let text = try #require(converted.text)
+                #expect(converted.kind == (transform == .markdownToRichText ? .richText : .text), "\(transform)")
+                #expect(text.contains(secret) && text.contains("note"), "\(transform)")
+                #expect(SensitiveContent.shouldEncryptAtRest(converted), "\(transform)")
+                #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001, "\(transform)")
+                #expect(converted.sensitivity == nil, "\(transform): the password alone is masked")
+                let shown = SensitiveContent.maskedText(text, for: converted, detectsAutomatically: true)
+                #expect(!shown.contains(secret) && shown.contains("note"), "\(transform)")
+            }
+        }
+
         @Test
         @MainActor
         func aLongListOfSecretsThatAreStillFoundIsNotHiddenAsAWhole() throws {
@@ -5956,7 +6072,7 @@ extension SharedProcessStateTests {
         }
 
         /// A format in which the detector no longer finds a secret it found before, though the text shows it.
-        @Test(arguments: ["tokenOfALink", "tokenOfAnRTFLink", "repeatedPassword"], [true, false])
+        @Test(arguments: ["tokenOfALink", "tokenWithABackslash", "tokenOfALinkInATable", "tokenOfAnRTFLink", "repeatedPassword"], [true, false])
         @MainActor
         func aSecretTheMarkdownShowsWhereTheDetectorDoesNotFindItIsHiddenAndExpires(
             scenario: String, detectsSensitiveContent: Bool
@@ -5968,8 +6084,15 @@ extension SharedProcessStateTests {
             let address = "https://app.example.com/reset?token=\(secret)"
             var item: ClipboardItem
             switch scenario {
+            case "tokenWithABackslash":
+                item = .fixture(kind: .richText, text: "Reset it", html: "<a href=\"\(address)\\_1x\">Reset it</a>")
             case "tokenOfALink":
                 item = .fixture(kind: .richText, text: "Reset it", html: "<a href=\"\(address)\">Reset it</a>")
+            case "tokenOfALinkInATable":
+                item = .fixture(
+                    kind: .richText, text: "Step\nReset it today",
+                    html: "<table><tr><td>Step</td></tr><tr><td><a href=\"\(address)\">Reset it</a><br>today</td></tr></table>"
+                )
             case "tokenOfAnRTFLink":
                 let link = NSAttributedString(string: "Reset it", attributes: [.link: try #require(URL(string: address))])
                 let rtf = try link.data(
