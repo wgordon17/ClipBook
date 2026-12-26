@@ -68,9 +68,12 @@ final class ItemPreviewDetailsView: NSView {
   private static let listHorizontalInset: CGFloat = 10
   private static let listTopInset: CGFloat = 6
   private static let listBottomInset: CGFloat = 10
+  // A long list of minutes would otherwise widen the bar and the sheet.
+  private static let maximumInlineScheduleWidth: CGFloat = 240
 
   // Fields whose value follows the editor while the item is being edited.
   private enum FieldKey {
+    case schedule
     case characters
     case size
   }
@@ -86,6 +89,10 @@ final class ItemPreviewDetailsView: NSView {
     // How a value too long for its room gives way. A path keeps its start and
     // the file name at its end, so it loses its middle instead.
     var lineBreakMode: NSLineBreakMode
+    // How wide the value gets next to the other fields, which a long value
+    // would otherwise widen the bar and the sheet for. The list has the width
+    // of the pane and ignores it.
+    var maximumInlineValueWidth: CGFloat?
 
     init(
       title: String,
@@ -94,7 +101,8 @@ final class ItemPreviewDetailsView: NSView {
       key: FieldKey? = nil,
       showsValue: Bool = true,
       showsToolTip: Bool = true,
-      lineBreakMode: NSLineBreakMode = .byTruncatingTail
+      lineBreakMode: NSLineBreakMode = .byTruncatingTail,
+      maximumInlineValueWidth: CGFloat? = nil
     ) {
       self.title = title
       self.value = value
@@ -103,6 +111,7 @@ final class ItemPreviewDetailsView: NSView {
       self.showsValue = showsValue
       self.showsToolTip = showsToolTip
       self.lineBreakMode = lineBreakMode
+      self.maximumInlineValueWidth = maximumInlineValueWidth
     }
   }
 
@@ -151,13 +160,22 @@ final class ItemPreviewDetailsView: NSView {
   private let fieldsView = ItemPreviewDetailsFieldsView()
   private let style: Style
   private var item: ClipboardItem
+  // The item with its text, when the preview has loaded it. The schedule is read
+  // from it, so the details and the preview read the same text.
+  private var loadedItem: ClipboardItem?
   private var hidesSensitiveContent: Bool
   // The line between the docked bar and the preview above it.
   private var topSeparatorView: NSView?
 
-  init(item: ClipboardItem, style: Style = .floating, hidesSensitiveContent: Bool = false) {
+  init(
+    item: ClipboardItem,
+    loadedItem: ClipboardItem? = nil,
+    style: Style = .floating,
+    hidesSensitiveContent: Bool = false
+  ) {
     self.style = style
     self.item = item
+    self.loadedItem = loadedItem
     self.hidesSensitiveContent = hidesSensitiveContent
     backdropView = style == .floating
       ? Self.makeBackdropView(contentView: fieldsView)
@@ -206,9 +224,22 @@ final class ItemPreviewDetailsView: NSView {
     return hitView
   }
 
-  func update(item: ClipboardItem, hidesSensitiveContent: Bool = false) {
+  func update(item: ClipboardItem, loadedItem: ClipboardItem? = nil, hidesSensitiveContent: Bool = false) {
     self.item = item
+    self.loadedItem = loadedItem
     self.hidesSensitiveContent = hidesSensitiveContent
+    rebuild(for: item)
+  }
+
+  // An update that hides the item reaches the bar while the item is being
+  // edited, which holds the rest of the update back until the edit ends. What
+  // the item's content gave the bar, a schedule, goes at once.
+  func hideSensitiveContent() {
+    guard !hidesSensitiveContent else {
+      return
+    }
+
+    hidesSensitiveContent = true
     rebuild(for: item)
   }
 
@@ -218,12 +249,18 @@ final class ItemPreviewDetailsView: NSView {
   }
 
   // While the item is being edited the committed values are stale, so the
-  // length of the text in the editor is shown instead.
+  // length of the text in the editor is shown instead, and the schedule the
+  // text holds, when the item has one to show.
   func showLength(of text: String) {
     valueFieldsByKey[.characters]?.stringValue = Self.numberString(text.count)
     valueFieldsByKey[.size]?.stringValue = Self.sizeString(byteCount: text.utf8.count)
+    if let scheduleField = valueFieldsByKey[.schedule] {
+      scheduleField.stringValue = Self.cronExpression(forText: text)?.humanDescription ?? "—"
+    }
     for (_, valueField) in valueFieldsByKey {
       valueField.superview?.toolTip = valueField.stringValue
+      // List rows place their value by hand, from its new width.
+      valueField.superview?.needsLayout = true
     }
     // The values change width, so the panel has to be resized and the row
     // packed and centered again.
@@ -433,6 +470,7 @@ final class ItemPreviewDetailsView: NSView {
     // a file; the bar under the list would spend a whole line of its own on it.
     let fields = Self.fields(
       for: item,
+      loadedItem: loadedItem ?? item,
       includesSource: style == .floating,
       includesFilePath: style == .docked && arrangement == .list,
       hidesSensitiveContent: hidesSensitiveContent
@@ -582,6 +620,11 @@ final class ItemPreviewDetailsView: NSView {
       showsToolTip: field.showsToolTip,
       hidesSensitiveContent: hidesSensitiveContent
     )
+    if let maximumWidth = field.maximumInlineValueWidth {
+      // The label gives way to the cap, truncating its tail.
+      valueField.translatesAutoresizingMaskIntoConstraints = false
+      valueField.widthAnchor.constraint(lessThanOrEqualToConstant: maximumWidth).isActive = true
+    }
 
     let titleField = NSTextField(labelWithString: field.title)
     titleField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -628,6 +671,7 @@ final class ItemPreviewDetailsView: NSView {
 
   private static func fields(
     for item: ClipboardItem,
+    loadedItem: ClipboardItem,
     includesSource: Bool,
     includesFilePath: Bool,
     hidesSensitiveContent: Bool
@@ -636,7 +680,10 @@ final class ItemPreviewDetailsView: NSView {
     if includesFilePath, let filePathField = filePathField(for: item, hidesSensitiveContent: hidesSensitiveContent) {
       fields.append(filePathField)
     }
-    fields.append(contentsOf: contentFields(for: item))
+    fields.append(contentsOf: contentFields(
+      for: item,
+      cron: cronExpression(for: loadedItem, hidesSensitiveContent: hidesSensitiveContent)
+    ))
     fields.append(
       Field(
         title: L10n.string("Size"),
@@ -670,8 +717,9 @@ final class ItemPreviewDetailsView: NSView {
 
   // The leading field describes the payload itself and therefore depends on the
   // kind of the item: pixels for images, characters for everything text based
-  // and nothing at all for files, whose size already says it all.
-  private static func contentFields(for item: ClipboardItem) -> [Field] {
+  // and nothing at all for files, whose size already says it all. A text that
+  // is a cron expression also says what it schedules.
+  private static func contentFields(for item: ClipboardItem, cron: CronExpression?) -> [Field] {
     switch item.kind {
     case .image:
       guard let dimensions = item.imageDimensions else {
@@ -687,14 +735,67 @@ final class ItemPreviewDetailsView: NSView {
       }
       return [dimensionsField(width: dimensions.width, height: dimensions.height)]
     case .text, .richText, .link, .email, .color:
-      return [
+      var fields: [Field] = []
+      if let cron {
+        fields.append(
+          Field(
+            title: L10n.string("Schedule"),
+            value: cron.humanDescription,
+            key: .schedule,
+            maximumInlineValueWidth: maximumInlineScheduleWidth
+          )
+        )
+      }
+      fields.append(
         Field(
           title: L10n.string("Characters"),
           value: numberString(item.characterCount),
           key: .characters
         )
-      ]
+      )
+      return fields
     }
+  }
+
+  // The schedule the item holds, when it is a text that is nothing but a cron
+  // expression and shows its content. The details and the preview both ask, so
+  // they agree on which items have one. Only a text that is known in full is
+  // read, not the title the preview falls back to. An expression with a
+  // character the text view marks is not shown as a schedule either, since the
+  // card would hide the mark.
+  static func cronExpression(for item: ClipboardItem, hidesSensitiveContent: Bool) -> CronExpression? {
+    guard !hidesSensitiveContent,
+          item.kind == .text,
+          !item.isCorruptPlaceholder else {
+      return nil
+    }
+
+    let text: String?
+    if item.isContentLoaded {
+      text = item.text
+    } else if item.hasCompleteTextPreview {
+      text = item.textPreview
+    } else {
+      text = nil
+    }
+    // Almost no item is a cron expression, so it is parsed before the cache is asked.
+    guard let text, let cron = CronExpression(text),
+          HiddenUnicodeCache.report(for: item).findings.isEmpty else {
+      return nil
+    }
+
+    return cron
+  }
+
+  // The same for the text in the editor, which belongs to no stored item, so
+  // its check is not kept.
+  private static func cronExpression(forText text: String) -> CronExpression? {
+    guard let cron = CronExpression(text),
+          HiddenUnicodeCache.report(forText: text, cachesResult: false).findings.isEmpty else {
+      return nil
+    }
+
+    return cron
   }
 
   // The kind of the item, with the plural name for a multiple file item.

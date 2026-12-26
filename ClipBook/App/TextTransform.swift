@@ -456,6 +456,27 @@ enum ClipboardTextTransform: String, CaseIterable {
     }
   }
 
+  /// What the result has of the text it is made from.
+  enum ContentUse {
+    /// All of it, written another way.
+    case rewrites
+    /// The parts that match, each on a line of its own.
+    case extracts
+    /// Nothing the text can be read back from.
+    case replaces
+  }
+
+  var contentUse: ContentUse {
+    switch self {
+    case .extractEmails, .extractNumbers, .extractURLs:
+      return .extracts
+    case .generateUUID, .md5Hash, .sha256Hash, .cronToHumanReadable:
+      return .replaces
+    default:
+      return .rewrites
+    }
+  }
+
   func apply(to text: String) -> String {
     switch self {
     case .apTitleCase:

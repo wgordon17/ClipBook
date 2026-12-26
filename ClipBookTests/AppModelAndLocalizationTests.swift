@@ -1147,7 +1147,10 @@ enum AppModelAndLocalizationTests {
             "Month",
             "Day (Week)",
             "Year",
-            "At startup"
+            "At startup",
+            // 2 schedule preview keys
+            "Schedule",
+            "Next Runs"
         ]
 
         @Test
@@ -1161,7 +1164,7 @@ enum AppModelAndLocalizationTests {
             #expect(root["sourceLanguage"] as? String == "en")
 
             let stringsDict = try #require(root["strings"] as? [String: Any])
-            #expect(Self.markdownAndCronCatalogKeys.count == 31)
+            #expect(Self.markdownAndCronCatalogKeys.count == 33)
 
             for key in Self.markdownAndCronCatalogKeys {
                 let entry = try #require(stringsDict[key] as? [String: Any], Comment(rawValue: "Missing xcstrings key: \(key)"))
@@ -1452,6 +1455,21 @@ extension SharedProcessStateTests {
                         #expect(localized != english, "\(language) is not translated for \(testCase.key)")
                     }
                 }
+            }
+        }
+
+        @Test(arguments: ["de", "es", "it", "ja", "pt-BR", "zh-Hans"])
+        @MainActor
+        func theScheduleLabelsAreShownInTheChosenLanguage(language: String) {
+            defer { L10n.setLanguage("en") }
+            let keys = ["Schedule", "Next Runs"]
+            L10n.setLanguage("en")
+            #expect(keys.map { L10n.string(forKey: $0) } == keys)
+
+            L10n.setLanguage(language)
+
+            for key in keys {
+                #expect(L10n.string(forKey: key) != key)
             }
         }
 
