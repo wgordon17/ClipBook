@@ -394,6 +394,8 @@ private nonisolated extension CronExpression {
         var lastWeekday: Bool
         var lastDayOffsets: Set<Int>
         var nearestWeekdays: Set<Int>
+        /// Whether the field starts with `*`, as in `*/2`, so cron also requires the day of week to match.
+        var startsWithStar = false
 
         static let unconstrained = DayOfMonthSpec(
             isUnconstrained: true,
@@ -466,6 +468,8 @@ private nonisolated extension CronExpression {
         var weekdays: Set<Int>       // 0...6
         var lastWeekdays: Set<Int>   // 0...6
         var nthWeekdays: Set<NthWeekday>
+        /// Whether the field starts with `*`, as in `*/2`, so cron also requires the day of month to match.
+        var startsWithStar = false
 
         static let unconstrained = DayOfWeekSpec(
             isUnconstrained: true,
@@ -547,7 +551,8 @@ private nonisolated extension CronExpression {
             if domRestricted && dowRestricted {
                 let domDays = dayOfMonth.matchingDays(year: year, month: month, daysInMonth: daysInMonth, calendar: calendar)
                 let dowDays = dayOfWeek.matchingDays(year: year, month: month, daysInMonth: daysInMonth, calendar: calendar)
-                return domDays.union(dowDays).sorted()
+                let requiresBoth = dayOfMonth.startsWithStar || dayOfWeek.startsWithStar
+                return (requiresBoth ? domDays.intersection(dowDays) : domDays.union(dowDays)).sorted()
             } else if domRestricted {
                 return dayOfMonth.matchingDays(year: year, month: month, daysInMonth: daysInMonth, calendar: calendar).sorted()
             } else if dowRestricted {
@@ -1009,7 +1014,8 @@ private nonisolated extension CronExpression {
             lastDay: false,
             lastWeekday: false,
             lastDayOffsets: [],
-            nearestWeekdays: []
+            nearestWeekdays: [],
+            startsWithStar: token.hasPrefix("*")
         )
 
         for item in items {
@@ -1053,7 +1059,8 @@ private nonisolated extension CronExpression {
             isUnconstrained: false,
             weekdays: [],
             lastWeekdays: [],
-            nthWeekdays: []
+            nthWeekdays: [],
+            startsWithStar: token.hasPrefix("*")
         )
 
         for item in items {
@@ -1278,16 +1285,20 @@ private nonisolated extension CronExpression {
             }
         }
 
-        // Day of Month clause
-        if !domSpec.isUnconstrained {
-            if let domClause = describeDayOfMonthClause(domSpec) {
+        // When both day fields are restricted, cron runs on days matching either one, unless one of them starts with `*`
+        if !domSpec.isUnconstrained, !dowSpec.isUnconstrained,
+           !domSpec.startsWithStar, !dowSpec.startsWithStar,
+           let domClause = describeDayOfMonthClause(domSpec),
+           let dowClause = describeDayOfWeekClause(dowSpec, exclusive: false) {
+            clauses.append("\(domClause) or \(dowClause)")
+        } else {
+            // Day of Month clause
+            if !domSpec.isUnconstrained, let domClause = describeDayOfMonthClause(domSpec) {
                 clauses.append(domClause)
             }
-        }
 
-        // Day of Week clause
-        if !dowSpec.isUnconstrained {
-            if let dowClause = describeDayOfWeekClause(dowSpec) {
+            // Day of Week clause
+            if !dowSpec.isUnconstrained, let dowClause = describeDayOfWeekClause(dowSpec) {
                 clauses.append(dowClause)
             }
         }
@@ -1362,7 +1373,7 @@ private nonisolated extension CronExpression {
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
-    static func describeDayOfWeekClause(_ spec: DayOfWeekSpec) -> String? {
+    static func describeDayOfWeekClause(_ spec: DayOfWeekSpec, exclusive: Bool = true) -> String? {
         var parts: [String] = []
         if !spec.weekdays.isEmpty {
             if let range = contiguousRange(in: spec.weekdays), range.count >= 3,
@@ -1371,7 +1382,7 @@ private nonisolated extension CronExpression {
                 parts.append("\(startName) through \(endName)")
             } else {
                 let ordered = spec.weekdays.sorted().compactMap { fullWeekdayNames[$0] }
-                parts.append("only on \(joinList(ordered))")
+                parts.append("\(exclusive ? "only on" : "on") \(joinList(ordered))")
             }
         }
         for wd in spec.lastWeekdays.sorted() {
