@@ -367,23 +367,27 @@ nonisolated enum SensitiveContent {
         let previousRanges = secretRanges(in: previousText, isWholeText: true)
         let ranges = secretRanges(in: text, isWholeText: true)
         // One the new text holds as often as the old one is still found.
+        let previousValues = previousRanges.map { secretValue(in: previousText, at: $0) }
         var unmatched: [String: Int] = [:]
-        for range in previousRanges {
-            unmatched[(previousText as NSString).substring(with: range), default: 0] += 1
+        for value in previousValues {
+            unmatched[value, default: 0] += 1
         }
         for range in ranges {
-            unmatched[(text as NSString).substring(with: range), default: 0] -= 1
+            unmatched[secretValue(in: text, at: range), default: 0] -= 1
         }
         let textSecrets = Set(unmatched.filter { $0.value > 0 }.keys)
+            .filter { !SensitiveContentDetector.isPlaceholder($0) }
         var formatSecrets: Set<String> = []
         for format in [previous.html, rtf].compactMap({ $0 }) {
             for range in secretRanges(in: format, isWholeText: false) {
-                let secret = ClipboardTextTransform.decodeHTMLEntities((format as NSString).substring(with: range))
-                formatSecrets.insert(secret)
+                formatSecrets.insert(ClipboardTextTransform.decodeHTMLEntities(secretValue(in: format, at: range)))
             }
         }
+        // The ones the text holds as well are already counted with it.
+        formatSecrets.subtract(previousValues)
+        formatSecrets = formatSecrets.filter { !SensitiveContentDetector.isPlaceholder($0) }
         // Each is searched for in the whole text, so a great many are not told apart.
-        guard textSecrets.count + formatSecrets.count <= 200 else {
+        guard textSecrets.count + formatSecrets.count <= 50 else {
             return true
         }
 
@@ -396,18 +400,28 @@ nonisolated enum SensitiveContent {
         }
     }
 
+    /// The secret without the Markdown marks around it, which the detector takes
+    /// for a part of it and a change of format removes. Too little left to tell
+    /// from other text means that the marks were a part of it.
+    private static func secretValue(in text: String, at range: NSRange) -> String {
+        let secret = (text as NSString).substring(with: range)
+        let trimmed = secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~"))
+        return trimmed.count < 4 ? secret : trimmed
+    }
+
     private static func secretRanges(in text: String, isWholeText: Bool) -> [NSRange] {
         SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: isWholeText).map(\.range)
     }
 
     /// How often `text` shows `secret`, as it is or as an address spells it,
-    /// outside the ranges found to be secrets.
+    /// outside the ranges found to be secrets, which are in order and apart.
     private static func unfoundOccurrences(of secret: String, in text: String, secretRanges: [NSRange]) -> Int {
         let string = text as NSString
         let encoded = secret.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         var count = 0
         for spelling in Set([secret, encoded ?? secret]) where !spelling.isEmpty {
             var location = 0
+            var rangeIndex = 0
             while location < string.length {
                 let found = string.range(
                     of: spelling,
@@ -417,7 +431,10 @@ nonisolated enum SensitiveContent {
                 guard found.location != NSNotFound else {
                     break
                 }
-                if !secretRanges.contains(where: { NSIntersectionRange($0, found).length == found.length }) {
+                while rangeIndex < secretRanges.count, NSMaxRange(secretRanges[rangeIndex]) < NSMaxRange(found) {
+                    rangeIndex += 1
+                }
+                if rangeIndex == secretRanges.count || secretRanges[rangeIndex].location > found.location {
                     count += 1
                 }
                 location = NSMaxRange(found)
@@ -1089,9 +1106,13 @@ nonisolated enum SensitiveContentDetector {
         "required", "self", "this", "password", "secret", "token", "changeme", "example"
     ]
 
+    static func isPlaceholder(_ value: String) -> Bool {
+        placeholderValues.contains(value.lowercased().trimmingCharacters(in: .punctuationCharacters))
+    }
+
     private static func isSecretValue(_ value: String, assignedTo name: String) -> Bool {
         let lowercasedValue = value.lowercased()
-        guard !placeholderValues.contains(lowercasedValue.trimmingCharacters(in: .punctuationCharacters)),
+        guard !isPlaceholder(value),
               // A call, a property, a variable or a template stands for a
               // secret that is somewhere else.
               value.rangeOfCharacter(from: CharacterSet(charactersIn: "()[]{}<>")) == nil,

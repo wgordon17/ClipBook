@@ -3457,8 +3457,9 @@ final class AppCoordinator: ObservableObject {
   }
 
   /// Writes the item as rich text, with the HTML and RTF of its Markdown. A
-  /// Markdown with no text to show leaves the item as it is, and so does text
-  /// with no Markdown in it that already has formatting, which would be lost.
+  /// Markdown with no text to show leaves the item as it is. So does Markdown
+  /// that adds no formatting to an item that has some, as converting it would
+  /// lose what the item has.
   private static func convertToRichText(
     _ updated: inout ClipboardItem,
     tagNamesByID: [Int: String],
@@ -3471,11 +3472,9 @@ final class AppCoordinator: ObservableObject {
           html != nil || rich.rtfData != nil else {
       return
     }
-    // Raw text is escaped in the HTML, so any tag but a paragraph's is Markdown.
-    let holdsMarkdown = html?.replacingOccurrences(of: "<p>", with: "")
-      .replacingOccurrences(of: "</p>", with: "").contains("<") == true
-      || rich.plainText.split(whereSeparator: \.isWhitespace) != currentText.split(whereSeparator: \.isWhitespace)
-    guard holdsMarkdown || !updated.hasFormatting else {
+    guard !updated.hasFormatting
+            || words(in: rich.plainText) != words(in: currentText)
+            || (html.map(holdsBlocks) == true && updated.html.map(isFormattedHTML) == false) else {
       return
     }
 
@@ -3488,6 +3487,26 @@ final class AppCoordinator: ObservableObject {
         treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
       )
     }
+  }
+
+  /// The words of a text without its bullets, which differ from one format to another.
+  private static func words(in text: String) -> [Substring] {
+    text.split(whereSeparator: \.isWhitespace).filter { !["-", "*", "+", "•"].contains($0) }
+  }
+
+  /// Whether HTML made from Markdown has more than paragraphs. Raw text is
+  /// escaped in it, so any other tag comes from the Markdown.
+  private static func holdsBlocks(_ html: String) -> Bool {
+    html.replacingOccurrences(of: "<p>", with: "").replacingOccurrences(of: "</p>", with: "").contains("<")
+  }
+
+  /// Whether the HTML formats its text, rather than only coloring it or
+  /// showing it as code, as the HTML of a code editor or a code block does.
+  private static func isFormattedHTML(_ html: String) -> Bool {
+    html.range(
+      of: "<(a|b|i|u|s|em|strong|del|h[1-6]|ol|ul|li|table|blockquote|img)[\\s>]",
+      options: [.regularExpression, .caseInsensitive]
+    ) != nil
   }
 
   /// Runs a change of the item's format and keeps the item as hidden and as

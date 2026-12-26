@@ -4827,13 +4827,13 @@ extension SharedProcessStateTests {
             #expect(converted.html?.contains("<strong>bold</strong>") == true)
         }
 
-        @Test
+        @Test(arguments: ["<pre>1. Install\n2. Run</pre>", "<pre><code>1. Install\n2. Run</code></pre>"])
         @MainActor
-        func aNumberedListFromACodeEditorBecomesAListThoughItsWordsStayTheSame() throws {
+        func aListFromACodeEditorOrACodeBlockBecomesAListThoughItsWordsStayTheSame(html: String) throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
             let item = ClipboardItem.fixture(
-                kind: .richText, text: "1. Install\n2. Run", html: "<pre>1. Install\n2. Run</pre>",
+                kind: .richText, text: "1. Install\n2. Run", html: html,
                 copiedAt: Self.baseDate.addingTimeInterval(100)
             )
             try harness.seedHistory([item])
@@ -4841,6 +4841,41 @@ extension SharedProcessStateTests {
             harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
 
             #expect(try harness.fullItem(item.id).html?.contains("<ol>") == true)
+        }
+
+        @Test
+        @MainActor
+        func aFormattedListWhoseBulletsAreDashesKeepsItsFormatting() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let html = "<ul><li><b>one</b></li></ul>"
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "- one", html: html, copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+
+            #expect(try harness.fullItem(item.id).html == html)
+            #expect(try Self.revisions(harness, item).isEmpty)
+        }
+
+        @Test
+        @MainActor
+        func convertingMarkdownToRichTextTwiceKeepsWhatTheFirstTimeMade() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = Self.textItem("1. **Install** [guide](https://example.com)")
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+            let first = try harness.fullItem(item.id)
+            #expect(first.html?.contains("<strong>Install</strong>") == true)
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+
+            let second = try harness.fullItem(item.id)
+            #expect(second.html == first.html && second.rtfData == first.rtfData)
+            #expect(try Self.revisions(harness, item).count == 1)
         }
 
         @Test(arguments: ["htmlAndRTF", "htmlOnly", "rtfOnly"])
@@ -5899,12 +5934,36 @@ extension SharedProcessStateTests {
             #expect(converted.expiresAt == nil)
         }
 
-        /// A format in which the detector no longer finds a secret it found before, though the text shows it.
-        @Test(arguments: ["tokenOfALink", "tokenOfAnRTFLink", "repeatedPassword"])
+        @Test
         @MainActor
-        func aSecretTheMarkdownShowsWhereTheDetectorDoesNotFindItIsHiddenAndExpires(scenario: String) throws {
+        func aLongListOfSecretsThatAreStillFoundIsNotHiddenAsAWhole() throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
+            let secrets = (100..<160).map { ["hunt", "er", "\($0)", "xq"].joined() }
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: secrets.map { "password: \($0)" }.joined(separator: "\n"),
+                html: secrets.map { "<p>password: \($0)</p>" }.joined()
+            )
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.kind == .text)
+            #expect(converted.sensitivity == nil)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(!secrets.contains { shown.contains($0) })
+        }
+
+        /// A format in which the detector no longer finds a secret it found before, though the text shows it.
+        @Test(arguments: ["tokenOfALink", "tokenOfAnRTFLink", "repeatedPassword"], [true, false])
+        @MainActor
+        func aSecretTheMarkdownShowsWhereTheDetectorDoesNotFindItIsHiddenAndExpires(
+            scenario: String, detectsSensitiveContent: Bool
+        ) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            harness.model.preferences.detectSensitiveContent = detectsSensitiveContent
             let secret = ["abc1", "23de", "f456"].joined()
             let address = "https://app.example.com/reset?token=\(secret)"
             var item: ClipboardItem
@@ -5935,7 +5994,44 @@ extension SharedProcessStateTests {
             #expect(converted.text?.contains(secret) == true)
             #expect(converted.sensitivity == .sensitive)
             #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
-            #expect(!SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true).contains(secret))
+            #expect(!SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: detectsSensitiveContent).contains(secret))
+        }
+
+        @Test
+        @MainActor
+        func aConversionDoesNotHideADocumentThatHoldsNoSecretOrWhoseSecretIsStillFound() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt", "er22", "xq"].joined()
+            let texts = [
+                "Field `password: string` is required",
+                "Set `DB_PASSWORD=\(secret)` in .env",
+                "**password: \(secret)**"
+            ]
+            // The same texts as a code block and as an RTF copy hold them.
+            let items = try texts.flatMap { text in
+                let plain = NSAttributedString(string: text)
+                let rtf = try plain.data(
+                    from: NSRange(location: 0, length: plain.length),
+                    documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+                )
+                return [
+                    ClipboardItem.fixture(kind: .text, text: text),
+                    ClipboardItem.fixture(kind: .richText, text: text, html: "<pre>\(text)</pre>"),
+                    ClipboardItem.fixture(kind: .richText, text: text, rtfData: rtf)
+                ]
+            }
+            try harness.seedHistory(items)
+
+            for item in items {
+                harness.coordinator.transform(try Self.current(harness, item.id), using: .markdownToRichText)
+
+                let converted = try harness.fullItem(item.id)
+                let text = try #require(converted.text)
+                #expect(converted.kind == .richText)
+                #expect(converted.sensitivity == nil, "\(text.count) characters are hidden")
+                #expect(!SensitiveContent.maskedText(text, for: converted, detectsAutomatically: true).contains(secret))
+            }
         }
 
         @Test(arguments: ConversionScenario.allCases)

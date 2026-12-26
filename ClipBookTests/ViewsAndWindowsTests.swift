@@ -1422,7 +1422,7 @@ extension SharedProcessStateTests {
             let contentSize = Self.contentSize(of: window)
             if paneCase == .tinyWithInlineDetails {
                 // The details bar alone is taller than this pane, so the card has no room and may ask for
-                // none: the pane is as tall as with the text of an item under the same bar.
+                // none: beyond its bar, the pane is as tall as with the text of an item over its own.
                 let bar = controller.detailsHeight(forWidth: paneCase.size.width)
                 #expect(bar > paneCase.size.height)
                 let text = Self.scheduleController(Self.scheduleItem(Self.scheduleText + "\u{200B}"), presentation: .pane)
