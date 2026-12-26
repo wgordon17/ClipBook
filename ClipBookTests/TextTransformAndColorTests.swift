@@ -151,12 +151,12 @@ enum TextTransformAndColorTests {
             Row(
                 .csvToMarkdownTable,
                 "Name,Note\nAlice,\"line 1\nline 2, \"\"x\"\"|y\"\nBob,ok",
-                "| Name | Note |\n| --- | --- |\n| Alice | line 1<br>line 2, \"x\"\\|y |\n| Bob | ok |"
+                "| Name | Note |\n| --- | --- |\n| Alice | line 1 <br>line 2, \"x\"\\|y |\n| Bob | ok |"
             ),
             Row(
                 .csvToMarkdownTable,
                 "\"First\r\nName\",B\r\n\"a\r\n\r\nb\",2\r\n",
-                "| First<br>Name | B |\n| --- | --- |\n| a<br><br>b | 2 |"
+                "| First <br>Name | B |\n| --- | --- |\n| a <br> <br>b | 2 |"
             ),
             Row(
                 .csvToMarkdownTable,
@@ -176,7 +176,7 @@ enum TextTransformAndColorTests {
             Row(
                 .csvToMarkdownTable,
                 "A,B\n1,\"x\ty\nz\"",
-                "| A | B |\n| --- | --- |\n| 1 | x\ty<br>z |"
+                "| A | B |\n| --- | --- |\n| 1 | x\ty <br>z |"
             ),
             Row(
                 .csvToMarkdownTable,
@@ -191,7 +191,22 @@ enum TextTransformAndColorTests {
             Row(
                 .csvToMarkdownTable,
                 "A,B\n1,\"x\\\ny\"",
-                "| A | B |\n| --- | --- |\n| 1 | x\\\\<br>y |"
+                "| A | B |\n| --- | --- |\n| 1 | x\\ <br>y |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "Name\tNote\nAlice\t\"line 1\n\nline\t2, \"\"x\"\"\"\n\t\nBob\t\"ok\"",
+                "| Name | Note |\n| --- | --- |\n| Alice | line 1 <br> <br>line\t2, \"x\" |\n| Bob | ok |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "\"First\nName\"\t\"B\"\n1\t2",
+                "| First <br>Name | B |\n| --- | --- |\n| 1 | 2 |"
+            ),
+            Row(
+                .csvToMarkdownTable,
+                "A\tB\n\"open\t5\" pipe\n\"x\" y\t\"",
+                "| A | B |\n| --- | --- |\n| \"open | 5\" pipe |\n| \"x\" y | \" |"
             ),
             // wrapInCodeBlock
             Row(.wrapInCodeBlock, "let x = 1", "```\nlet x = 1\n```"),
@@ -391,6 +406,8 @@ enum TextTransformAndColorTests {
             ("<ol start=\"0\"><li>zero</li><li>one</li></ol>", "0. zero\n1. one"),
             ("<ol start=\"&#53;\"><li>five</li></ol>", "5. five"),
             ("<ol start=\"999999999\"><li>a</li><li>b</li></ol>", "999999999. a\n999999999. b"),
+            ("<ol start=\"1000000000\"><li>first</li></ol>", "1. first"),
+            ("<ol start=\" 7 \"><li>seven</li></ol>", "7. seven"),
             ("<ol start=\"-3\"><li>first</li></ol>", "1. first"),
             ("<ol start=\"abc\"><li>first</li></ol>", "1. first"),
             ("<ul><li><input type=\"checkbox\" checked> Done</li><li><input type=\"checkbox\"> Todo</li></ul>", "- [x] Done\n- [ ] Todo"),
@@ -523,6 +540,7 @@ enum TextTransformAndColorTests {
             ("# Heading\n\n---\n\n> quote 1\n> quote 2", "<h1>Heading</h1>\n<hr>\n<blockquote><p>quote 1<br>quote 2</p></blockquote>"),
             ("| A | B |\n| --- | --- |\n| 1 | 2 |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"),
             ("| A | B |\n| --- | --- |\n| 1 | x<br>**y<br>z** `<br>` |", "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>x<br><strong>y<br>z</strong> <code>&lt;br&gt;</code></td></tr></tbody></table>"),
+            ("| x <br>y |\n| --- |", "<table><thead><tr><th>x<br>y</th></tr></thead></table>"),
             ("a<br>b", "<p>a&lt;br&gt;b</p>"),
             ("- [x] Done\n- [ ] Todo", "<ul>\n<li><input type=\"checkbox\" checked disabled> Done</li>\n<li><input type=\"checkbox\" disabled> Todo</li>\n</ul>"),
             ("- one\n- two", "<ul>\n<li>one</li>\n<li>two</li>\n</ul>"),
@@ -853,10 +871,22 @@ enum TextTransformAndColorTests {
             #expect(ClipboardTextTransform.markdownToHTML(markdown).contains("<td>x\\<br>y</td>"))
         }
 
+        @Test(arguments: [",", "\t"])
+        func secretBeforeLineBreakInQuotedCellIsStillDetected(delimiter: String) {
+            let value = ["hunt", "er22"].joined()
+            let table = ClipboardTextTransform.csvToMarkdownTable("A\(delimiter)B\n1\(delimiter)\"password: \(value)\nfoo\"")
+            #expect(table == "| A | B |\n| --- | --- |\n| 1 | password: \(value) <br>foo |")
+            let secrets = SensitiveContentDetector.secrets(in: table, detectsPasswordLikeText: false)
+            #expect(secrets.map { (table as NSString).substring(with: $0.range) } == [value])
+            #expect(ClipboardTextTransform.markdownToPlainText(table) == "A\tB\n1\tpassword: \(value) foo")
+        }
+
         @Test(arguments: [
             (cell: "&lt;br&gt;", markdown: "\\<br>", html: "&lt;br&gt;"),
             (cell: "<code>&lt;br&gt;</code>", markdown: "`<br>`", html: "<code>&lt;br&gt;</code>"),
             (cell: "`&lt;br&gt;`", markdown: "`<br>`", html: "<code>&lt;br&gt;</code>"),
+            (cell: "`&lt;br&gt;", markdown: "`\\<br>", html: "`&lt;br&gt;"),
+            (cell: "\\&lt;br&gt;", markdown: "\\<br>", html: "&lt;br&gt;"),
             (
                 cell: "<a href=\"https://example.com\">&lt;br&gt;</a>",
                 markdown: "[\\<br>](https://example.com)",
@@ -1298,6 +1328,11 @@ enum TextTransformAndColorTests {
             (expr: "0 9 * * 5-7", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
             (expr: "0 9 15 * 1", expectedDescription: "At 9:00 AM, on day 15 of the month or on Monday", expectedFieldCount: 5),
             (expr: "0 9 1,15 JAN 1-5", expectedDescription: "At 9:00 AM, on days 1 and 15 of the month or Monday through Friday, only in January", expectedFieldCount: 5),
+            (expr: "0 9 L * 5L", expectedDescription: "At 9:00 AM, on the last day of the month or on the last Friday of the month", expectedFieldCount: 5),
+            (expr: "0 9 LW * FRI#3", expectedDescription: "At 9:00 AM, on the last weekday of the month or on the 3rd Friday of the month", expectedFieldCount: 5),
+            (expr: "0 9 15W * MON,WED", expectedDescription: "At 9:00 AM, on the weekday nearest day 15 of the month or on Monday and Wednesday", expectedFieldCount: 5),
+            (expr: "0 9 */10 * 1", expectedDescription: "At 9:00 AM, on days 1, 11, 21, and 31 of the month, only on Monday", expectedFieldCount: 5),
+            (expr: "0 9 15 * */3", expectedDescription: "At 9:00 AM, on day 15 of the month, only on Sunday, Wednesday, and Saturday", expectedFieldCount: 5),
             (expr: "0 9 * * FRI-SUN", expectedDescription: "At 9:00 AM, only on Sunday, Friday, and Saturday", expectedFieldCount: 5),
         ])
         func parsesStandardPosixAndVixieExpressions(
@@ -1609,6 +1644,22 @@ enum TextTransformAndColorTests {
                 Self.utcDate(year: 2026, month: 12, day: 15, hour: 9),
                 Self.utcDate(year: 2026, month: 12, day: 21, hour: 9),
             ])
+        }
+
+        @Test(arguments: [
+            // December 2026: Mondays are 7, 14, 21, 28; Fridays are 4, 11, 18, 25; the 31st is a Thursday.
+            (expr: "0 9 */2 * 1", days: [7, 21]),
+            (expr: "0 9 */1 * 1", days: [7, 14]),
+            (expr: "0 9 20-31 * */5", days: [20, 25]),
+            (expr: "0 9 L * FRI#3", days: [18, 31]),
+        ])
+        func nextRunsCombineBothDayFieldsAsCronDoes(expr: String, days: [Int]) throws {
+            let runs = try #require(CronExpression(expr)).nextRuns(
+                after: Self.utcDate(year: 2026, month: 12, day: 1),
+                count: days.count,
+                calendar: Self.utcCalendar
+            )
+            #expect(runs == days.map { Self.utcDate(year: 2026, month: 12, day: $0, hour: 9) })
         }
 
         @Test

@@ -89,27 +89,19 @@ extension ClipboardTextTransform {
   }
 
   nonisolated static func csvToMarkdownTable(_ text: String) -> String {
-    let nonEmptyLines = lines(in: text).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-    guard !nonEmptyLines.isEmpty else {
-      return ""
-    }
-
-    let parsedCSV = parseCSVRows(lines(in: text).joined(separator: "\n"))
-    let rows: [[String]]
-    if parsedCSV.hasUnquotedTab {
-      rows = nonEmptyLines.map {
-        $0.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
-      }
-    } else {
-      rows = parsedCSV.rows
-    }
-
-    return formatMarkdownTable(rows: rows)
+    let normalized = lines(in: text).joined(separator: "\n")
+    let parsedCSV = parseDelimitedRows(normalized, delimiter: ",")
+    let rows = parsedCSV.isTSV ? parseDelimitedRows(normalized, delimiter: "\t").rows : parsedCSV.rows
+    return rows.isEmpty ? "" : formatMarkdownTable(rows: rows)
   }
 
-  /// Parses CSV text with "\n" line endings, skipping blank lines and rendering line breaks in quoted cells as `<br>`.
-  /// A tab outside quoted cells on a non-blank line means the text is TSV.
-  private nonisolated static func parseCSVRows(_ text: String) -> (rows: [[String]], hasUnquotedTab: Bool) {
+  /// Parses CSV or TSV text with "\n" line endings, skipping blank lines and rendering line breaks in quoted cells as
+  /// `<br>`. With a comma delimiter, a tab outside quoted cells on a non-blank line means the text is TSV; parsing stops
+  /// after that line, and the rows are incomplete.
+  private nonisolated static func parseDelimitedRows(
+    _ text: String,
+    delimiter: Character
+  ) -> (rows: [[String]], isTSV: Bool) {
     var rows: [[String]] = []
     var hasUnquotedTab = false
     var lineHasUnquotedTab = false
@@ -118,19 +110,22 @@ extension ClipboardTextTransform {
     var inQuotes = false
     var atFieldStart = true
     var closedQuotedField = false
-    // The first line break in the open quoted cell, where parsing resumes if the quote is not properly closed.
-    var firstQuotedBreak: (index: String.Index, cell: String)?
+    var isBlankLine = true
+    // Where parsing resumes, outside quotes, if the open quoted cell is not properly closed: at the cell's first line
+    // break in CSV, and right after the opening quote, which is then literal text, in TSV.
+    var resumePoint: (index: String.Index, cell: String)?
     var index = text.startIndex
 
     func finishField() {
+      // The space keeps the tag apart from the text before it, which could be a secret the detector has to recognize
+      // or end in a backslash that would escape the tag.
       fields.append(
-        current.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\n", with: "<br>")
+        current.replacingOccurrences(of: "\n", with: " <br>").trimmingCharacters(in: .whitespaces)
       )
       current.removeAll(keepingCapacity: true)
     }
 
     func finishRow() {
-      let isBlankLine = fields.isEmpty && atFieldStart
       finishField()
       if !isBlankLine {
         rows.append(fields)
@@ -139,17 +134,18 @@ extension ClipboardTextTransform {
       fields.removeAll()
       atFieldStart = true
       closedQuotedField = false
+      isBlankLine = true
       lineHasUnquotedTab = false
     }
 
-    func resume(at lineBreak: (index: String.Index, cell: String)) {
-      index = lineBreak.index
-      current = lineBreak.cell
+    func resume(at point: (index: String.Index, cell: String)) {
+      index = point.index
+      current = point.cell
       inQuotes = false
       lineHasUnquotedTab = lineHasUnquotedTab || current.contains("\t")
     }
 
-    while index < text.endIndex {
+    while index < text.endIndex, !hasUnquotedTab {
       let character = text[index]
       if inQuotes {
         if character == "\"" {
@@ -158,11 +154,11 @@ extension ClipboardTextTransform {
             current.append("\"")
             index = nextIndex
           } else {
-            if let next = text[nextIndex...].first(where: { $0 != " " && $0 != "\t" }),
-               next != ",", next != "\n" {
-              // After a line break, a quote followed by other text opens a later cell instead of closing this one.
-              if let lineBreak = firstQuotedBreak {
-                resume(at: lineBreak)
+            if let next = text[nextIndex...].first(where: { $0 == delimiter || ($0 != " " && $0 != "\t") }),
+               next != delimiter, next != "\n" {
+              // A quote followed by other text does not close this cell. After a line break, it opens a later one.
+              if let resumePoint {
+                resume(at: resumePoint)
                 continue
               }
               // Otherwise the quotes are literal text, so a tab between them separates TSV columns.
@@ -172,12 +168,8 @@ extension ClipboardTextTransform {
             closedQuotedField = true
           }
         } else {
-          if character == "\n" {
-            if firstQuotedBreak == nil {
-              firstQuotedBreak = (index, current)
-            }
-            // Double trailing backslashes so they do not escape the `<br>` that replaces this line break.
-            current += String(repeating: "\\", count: current.reversed().prefix(while: { $0 == "\\" }).count)
+          if character == "\n", resumePoint == nil {
+            resumePoint = (index, current)
           }
           current.append(character)
         }
@@ -185,17 +177,21 @@ extension ClipboardTextTransform {
         if character == "\"", atFieldStart, !closedQuotedField {
           current.removeAll(keepingCapacity: true)
           inQuotes = true
-          firstQuotedBreak = nil
+          resumePoint = delimiter == "\t" ? (index: text.index(after: index), cell: "\"") : nil
           atFieldStart = false
-        } else if character == "," {
+          isBlankLine = false
+        } else if character == delimiter {
           finishField()
           atFieldStart = true
           closedQuotedField = false
+          // A line of tabs is blank, but a line of commas is a row of empty cells.
+          isBlankLine = isBlankLine && delimiter == "\t"
         } else if character == "\n" {
           finishRow()
         } else {
           if !character.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) {
             atFieldStart = false
+            isBlankLine = false
           }
           if character == "\t" {
             lineHasUnquotedTab = true
@@ -204,8 +200,8 @@ extension ClipboardTextTransform {
         }
       }
       index = text.index(after: index)
-      if index == text.endIndex, inQuotes, let lineBreak = firstQuotedBreak {
-        resume(at: lineBreak)
+      if index == text.endIndex, inQuotes, let resumePoint {
+        resume(at: resumePoint)
       }
     }
 
@@ -1146,8 +1142,11 @@ extension ClipboardTextTransform {
           continue
         }
 
-        // Line break in a table cell, which cannot contain a newline
+        // Line break in a table cell, which cannot contain a newline. Spaces before it are not part of the text.
         if isTableCell, ch == "<", i + 4 <= end, String(chars[i..<(i + 4)]) == "<br>" {
+          while plainBuffer.last == " " {
+            plainBuffer.removeLast()
+          }
           flushPlain()
           result.append(.lineBreak)
           i += 4
