@@ -349,125 +349,197 @@ nonisolated enum SensitiveContent {
         }
     }
 
-    /// Whether a secret found in `previous` is one the detector no longer finds
-    /// after the item changed its format to `updated`: the text shows it where no
-    /// secret is found, or a secret of the text is only left in the formatting. A
-    /// secret of the formatting that is gone altogether is not one.
-    static func losesTrackOfSecret(from previous: ClipboardItem, to updated: ClipboardItem) -> Bool {
-        let previousText = previous.text ?? ""
-        let text = updated.text ?? ""
+    /// Whether `transform` made a text of `previous` that shows more of a secret
+    /// than the item did, or that keeps one where it is no longer found.
+    static func losesTrackOfSecret(
+        from previous: ClipboardItem,
+        to updated: ClipboardItem,
+        through transform: ClipboardTextTransform
+    ) -> Bool {
+        let isStillProtected = shouldEncryptAtRest(updated)
         let rtf = previous.rtfData.map { String(decoding: $0, as: UTF8.self) }
         // Bodies this large count as secrets without being searched.
-        guard [previousText, text, previous.html ?? "", rtf ?? ""].allSatisfy({
-            $0.utf8.count <= maxEncryptionScanUTF16Length
+        guard [previous.text, updated.text, previous.html, rtf].allSatisfy({
+            ($0?.utf8.count ?? 0) <= maxEncryptionScanUTF16Length
         }) else {
-            return !shouldEncryptAtRest(updated)
+            return transform.contentUse != .replaces && !isStillProtected
         }
 
-        let previousRanges = secretRanges(in: previousText, isWholeText: true)
-        let ranges = secretRanges(in: text, isWholeText: true)
-        // One the new text holds as often as the old one is still found.
-        let previousValues = previousRanges.map { secretValue(in: previousText, at: $0) }
-        var unmatched: [String: Int] = [:]
-        for value in previousValues {
-            unmatched[spelledAlike(value), default: 0] += 1
+        let previousRanges = secretRanges(of: previous)
+        let ranges = secretRanges(of: updated)
+        let previousText = (previous.text ?? "") as NSString
+        // The secrets found in the text, and the ones that only the formatting gave away.
+        let textSecrets = Set(Set(previousRanges.map(previousText.substring)).filter { !isPlaceholder($0) }.map(SecretKey.init))
+        let formatSecrets = formatSecrets(html: previous.html, rtf: rtf).subtracting(textSecrets)
+
+        // Each is searched for in the whole text, so a great many in a long one are not told apart.
+        let length = (updated.text ?? "").utf16.count
+        guard (textSecrets.count + formatSecrets.count) * (length + ranges.count) <= 50_000_000 else {
+            return transform.contentUse != .replaces
         }
-        for range in ranges {
-            unmatched[spelledAlike(secretValue(in: text, at: range)), default: 0] -= 1
-        }
-        let textSecrets = Set(unmatched.filter { $0.value > 0 }.keys)
-            .filter { !SensitiveContentDetector.isPlaceholder($0) }
-        var formatSecrets: Set<String> = []
-        if let rtf {
-            for range in secretRanges(in: rtf, isWholeText: false) {
-                formatSecrets.insert(secretValue(in: rtf, at: range))
+
+        let before = SecretReading(text: previous.text ?? "", secretRanges: previousRanges)
+        let after = SecretReading(text: updated.text ?? "", secretRanges: ranges)
+        for secret in textSecrets.union(formatSecrets) {
+            let isFromText = textSecrets.contains(secret)
+            // A word that only the formatting takes for a secret, and that has no digit, is more likely the type of
+            // a field in some code. It counts only where the result shows it anew.
+            let isCertain = isFromText || secret.value.contains(where: \.isNumber)
+            let shownCount = after.shownCount(of: secret)
+            if shownCount > 0, (isCertain && !isStillProtected) || shownCount > before.shownCount(of: secret) {
+                return true
+            }
+            if transform.contentUse == .rewrites, isCertain, !after.finds(secret),
+               isFromText || before.shownCount(of: secret) > 0 {
+                return true
             }
         }
-        if let html = previous.html {
-            for range in secretRanges(in: html, isWholeText: false) {
-                var secret = secretValue(in: html, at: range)
+        return transform.contentUse == .extracts
+            && extractsPartOfSecret(textSecrets, before: before, after: after, through: transform)
+    }
+
+    private static func secretRanges(of item: ClipboardItem) -> [NSRange] {
+        SensitiveContentDetector.secrets(
+            in: item.text ?? "",
+            detectsPasswordLikeText: item.kind == .text || item.kind == .richText
+        ).map(\.range)
+    }
+
+    /// Whether a line of the result is there because of a secret, and is not one
+    /// where that secret is found. The same transform of the text without its
+    /// secrets tells which lines are not.
+    private static func extractsPartOfSecret(
+        _ secrets: Set<SecretKey>,
+        before: SecretReading,
+        after: SecretReading,
+        through transform: ClipboardTextTransform
+    ) -> Bool {
+        let harmlessLines = Set(transform.apply(to: before.shownText).split(separator: "\n"))
+        let lines = Set(after.text.split(separator: "\n")).subtracting(harmlessLines)
+        guard lines.count * secrets.count <= 1_000_000 else {
+            return true
+        }
+        return lines.contains { line in
+            let line = String(line)
+            guard SecretKey(line).isFolded else {
+                return false
+            }
+            let ranges = SensitiveContentDetector.secrets(in: line, detectsPasswordLikeText: false).map(\.range)
+            return !secrets.contains(where: SecretReading(text: line, secretRanges: ranges).finds)
+        }
+    }
+
+    /// The secrets in the formatting of an item, also as an address spells them.
+    private static func formatSecrets(html: String?, rtf: String?) -> Set<SecretKey> {
+        var secrets: [String] = []
+        if let rtf {
+            secrets += SensitiveContentDetector.secrets(in: rtf, detectsPasswordLikeText: false).map {
+                (rtf as NSString).substring(with: $0.range)
+            }
+        }
+        if let html {
+            let string = html as NSString
+            for range in SensitiveContentDetector.secrets(in: html, detectsPasswordLikeText: false).map(\.range) {
+                var secret = string.substring(with: range)
                 // The detector ends a secret at a semicolon, which leaves the start of an entity on it.
-                let end = NSMaxRange(range)
-                if end < html.utf16.count, (html as NSString).character(at: end) == 0x3B {
+                if NSMaxRange(range) < string.length, string.character(at: NSMaxRange(range)) == 0x3B {
                     secret = secret.replacingOccurrences(of: "&[a-zA-Z0-9#]+$", with: "", options: .regularExpression)
                 }
-                formatSecrets.insert(ClipboardTextTransform.decodeHTMLEntities(secret))
+                secrets.append(ClipboardTextTransform.decodeHTMLEntities(secret))
             }
         }
-        // The ones the text holds as well are already counted with it.
-        formatSecrets.subtract(previousValues)
-        formatSecrets = formatSecrets.filter { !SensitiveContentDetector.isPlaceholder($0) }
-        // Each is searched for in the whole text, so a great many are not told apart.
-        guard textSecrets.count + formatSecrets.count <= 50 else {
-            return true
+        let encoded = secrets.compactMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }
+        return Set((secrets + encoded).filter { !isPlaceholder($0) }.map(SecretKey.init))
+    }
+
+    /// Whether what was found is only a word that stands for a secret, with the
+    /// Markdown marks around it that the detector takes for a part of it.
+    private static func isPlaceholder(_ secret: String) -> Bool {
+        SensitiveContentDetector.isPlaceholder(secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~")))
+    }
+
+    /// A secret by its letters and digits, which stay when a transform changes the
+    /// case, the accents, the spacing or the marks between them. One with too few
+    /// to tell it from other text is known by all its characters.
+    private nonisolated struct SecretKey: Hashable {
+        let value: String
+        let isFolded: Bool
+
+        init(_ secret: String) {
+            let folded = Self.folding(secret)
+            isFolded = folded.count >= 4
+            value = isFolded ? folded : secret
         }
 
-        if textSecrets.contains(where: { !text.contains($0) }) {
-            return true
-        }
-        // One that only the formatting gave away, and that the text shows. Without a digit it is more likely the
-        // type of a field in some code.
-        if !shouldEncryptAtRest(updated),
-           formatSecrets.contains(where: {
-               $0.contains(where: \.isNumber) && unfoundOccurrences(of: $0, in: text, secretRanges: ranges) > 0
-           }) {
-            return true
-        }
-        return textSecrets.union(formatSecrets).contains { secret in
-            unfoundOccurrences(of: secret, in: text, secretRanges: ranges)
-                > unfoundOccurrences(of: secret, in: previousText, secretRanges: previousRanges)
+        /// The letters and digits of a text, and the marks that stand for its secrets.
+        static func folding(_ text: String) -> String {
+            var folded = String.UnicodeScalarView()
+            let plainText = text.replacingOccurrences(of: "<br>", with: " ")
+                .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            for scalar in plainText.unicodeScalars
+            where scalar.properties.isAlphabetic || scalar.properties.numericType != nil || scalar == SecretReading.secretMark {
+                folded.append(scalar)
+            }
+            return String(folded)
         }
     }
 
-    /// The secret without the Markdown marks around it, which the detector takes
-    /// for a part of it and a change of format removes. Too little left to tell
-    /// from other text means that the marks were a part of it.
-    private static func secretValue(in text: String, at range: NSRange) -> String {
-        let secret = (text as NSString).substring(with: range)
-        let trimmed = secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~"))
-        return trimmed.count < 4 ? secret : trimmed
-    }
+    /// A text as the interface shows it, with the secrets that are found in it hidden.
+    private nonisolated struct SecretReading {
+        static let secretMark: Unicode.Scalar = "\u{FFFC}"
 
-    /// The secret with its escapes and line breaks, which Markdown and plain
-    /// text write differently, written one way.
-    private static func spelledAlike(_ secret: String) -> String {
-        secret
-            .replacingOccurrences(of: "\\\\([!-/:-@\\[-`{-~])", with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: "(\\s|<br>)+", with: " ", options: .regularExpression)
-    }
+        let text: String
+        let shownText: String
+        private let foldedShownText: String
+        private let foundTexts: Set<String>
+        private let foldedFoundTexts: Set<String>
 
-    private static func secretRanges(in text: String, isWholeText: Bool) -> [NSRange] {
-        SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: isWholeText).map(\.range)
-    }
-
-    /// How often `text` shows `secret`, as it is or as an address spells it,
-    /// outside the ranges found to be secrets, which are in order and apart.
-    private static func unfoundOccurrences(of secret: String, in text: String, secretRanges: [NSRange]) -> Int {
-        let string = text as NSString
-        let encoded = secret.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-        var count = 0
-        for spelling in Set([secret, encoded ?? secret]) where !spelling.isEmpty {
+        /// The ranges are in order and apart.
+        init(text: String, secretRanges: [NSRange]) {
+            let string = text as NSString
+            var shown = ""
+            var found: Set<String> = []
             var location = 0
-            var rangeIndex = 0
+            for range in secretRanges {
+                shown += string.substring(with: NSRange(location: location, length: range.location - location))
+                shown.unicodeScalars.append(Self.secretMark)
+                found.insert(string.substring(with: range))
+                location = NSMaxRange(range)
+            }
+            shown += string.substring(from: location)
+            self.text = text
+            shownText = shown
+            foldedShownText = SecretKey.folding(shown)
+            foundTexts = found
+            foldedFoundTexts = Set(found.map(SecretKey.folding))
+        }
+
+        /// Whether one of the secrets that are found holds all of `secret`.
+        func finds(_ secret: SecretKey) -> Bool {
+            secret.isFolded
+                ? foldedFoundTexts.contains(secret.value) || foldedFoundTexts.contains { $0.contains(secret.value) }
+                : foundTexts.contains { $0.contains(secret.value) }
+        }
+
+        /// How often the text shows `secret` where it is not found to be one.
+        func shownCount(of secret: SecretKey) -> Int {
+            let string = (secret.isFolded ? foldedShownText : shownText) as NSString
+            var count = 0
+            var location = 0
             while location < string.length {
                 let found = string.range(
-                    of: spelling,
+                    of: secret.value,
                     options: .literal,
                     range: NSRange(location: location, length: string.length - location)
                 )
-                guard found.location != NSNotFound else {
+                guard found.location != NSNotFound, found.length > 0 else {
                     break
                 }
-                while rangeIndex < secretRanges.count, NSMaxRange(secretRanges[rangeIndex]) < NSMaxRange(found) {
-                    rangeIndex += 1
-                }
-                if rangeIndex == secretRanges.count || secretRanges[rangeIndex].location > found.location {
-                    count += 1
-                }
+                count += 1
                 location = NSMaxRange(found)
             }
+            return count
         }
-        return count
     }
 
     static func requiresEncryptedAsset(for item: ClipboardItem, role: AssetRole = .image) -> Bool {

@@ -3396,19 +3396,13 @@ final class AppCoordinator: ObservableObject {
             return
           }
 
-          let change: (inout ClipboardItem) -> Void = { item in
+          Self.keepingProtection(of: &updated, through: transform) { updated in
             Self.replaceText(
-              of: &item,
+              of: &updated,
               with: transformedText,
               tagNamesByID: tagNamesByID,
               treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
             )
-          }
-          // A table holds the same content in another format.
-          if transform == .csvToMarkdownTable {
-            Self.keepingProtection(of: &updated, whileChanging: change)
-          } else {
-            change(&updated)
           }
         }
       }
@@ -3454,7 +3448,7 @@ final class AppCoordinator: ObservableObject {
       return
     }
 
-    keepingProtection(of: &updated) { updated in
+    keepingProtection(of: &updated, through: .convertToMarkdown) { updated in
       replaceText(
         of: &updated,
         with: markdown,
@@ -3482,11 +3476,11 @@ final class AppCoordinator: ObservableObject {
     }
     guard !updated.hasFormatting
             || words(in: rich.plainText) != words(in: currentText)
-            || (html.map(holdsBlocks) == true && updated.html.map(isFormattedHTML) == false) else {
+            || (html.map(holdsBlocks) == true && !formatsItsText(updated)) else {
       return
     }
 
-    keepingProtection(of: &updated) { updated in
+    keepingProtection(of: &updated, through: .markdownToRichText) { updated in
       replaceText(
         of: &updated,
         with: rich.plainText,
@@ -3508,6 +3502,18 @@ final class AppCoordinator: ObservableObject {
     html.replacingOccurrences(of: "<p>", with: "").replacingOccurrences(of: "</p>", with: "").contains("<")
   }
 
+  /// Whether the item's formatting does more than color its text. RTF does when
+  /// its Markdown has marks the text does not have.
+  private static func formatsItsText(_ item: ClipboardItem) -> Bool {
+    if let html = item.html {
+      return isFormattedHTML(html)
+    }
+    guard let markdown = item.rtfData.flatMap({ ClipboardTextTransform.rtfToMarkdown($0) }) else {
+      return false
+    }
+    return words(in: markdown.replacingOccurrences(of: "`", with: "")) != words(in: item.text ?? "")
+  }
+
   /// Whether the HTML formats its text, rather than only coloring it or
   /// showing it as code, as the HTML of a code editor or a code block does.
   private static func isFormattedHTML(_ html: String) -> Bool {
@@ -3517,13 +3523,14 @@ final class AppCoordinator: ObservableObject {
     ) != nil
   }
 
-  /// Runs a change of the item's format and keeps the item as hidden and as
-  /// short-lived as it was. The format decides what the detectors can read: a
-  /// password in a code font becomes backticked text they skip, and a link
-  /// with a credential becomes only its label. The item becomes sensitive when
-  /// that happens to any of its secrets. One the user marked stays as marked.
+  /// Runs a transform and keeps the item as hidden and as short-lived as it
+  /// was. What the text is written like decides what the detectors can read: a
+  /// password in a code font becomes backticked text they skip, and one in
+  /// Base64 is no password to them. The item becomes sensitive when that happens
+  /// to any of its secrets. One the user marked stays as marked.
   private static func keepingProtection(
     of updated: inout ClipboardItem,
+    through transform: ClipboardTextTransform,
     whileChanging change: (inout ClipboardItem) -> Void
   ) {
     guard updated.sensitivity == nil, SensitiveContent.shouldEncryptAtRest(updated) else {
@@ -3533,7 +3540,7 @@ final class AppCoordinator: ObservableObject {
 
     let previous = updated
     change(&updated)
-    guard SensitiveContent.losesTrackOfSecret(from: previous, to: updated) else {
+    guard SensitiveContent.losesTrackOfSecret(from: previous, to: updated, through: transform) else {
       return
     }
     updated.sensitivity = .sensitive

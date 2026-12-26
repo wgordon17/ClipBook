@@ -4785,7 +4785,10 @@ extension SharedProcessStateTests {
             // Formatting with nothing to show leaves the text as it is.
             ("Only <br> text", "<p> </p>", false, "Only <br> text"),
             // A Markdown table is Markdown already, with its line breaks and its literal tags.
-            ("| A |\n| --- |\n| x <br>y |\n| \\<br> |", nil, false, "| A |\n| --- |\n| x <br>y |\n| \\<br> |")
+            ("| A |\n| --- |\n| x <br>y |\n| \\<br> |", nil, false, "| A |\n| --- |\n| x <br>y |\n| \\<br> |"),
+            // Other tags in a line that begins with a bar are HTML, beside the line breaks of a table.
+            ("| <em>x</em> |", nil, false, "| *x* |"),
+            ("| A |\n| --- |\n| x <br>y <b>z</b> |", nil, false, "| A |\n| --- |\n| x <br>y **z** |")
         ] as [(String, String?, Bool, String)])
         @MainActor
         func theMarkdownComesFromTheFirstSourceThatHasText(text: String, html: String?, hasRTF: Bool, expected: String) throws {
@@ -4843,6 +4846,36 @@ extension SharedProcessStateTests {
             harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
 
             #expect(try harness.fullItem(item.id).html?.contains("<ol>") == true)
+        }
+
+        @Test
+        @MainActor
+        func aNumberedListCopiedAsRTFBecomesAListUnlessItsTextIsFormatted() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let text = "1. Install\n2. Run"
+            func rtf(boldLength: Int) throws -> Data {
+                let list = NSMutableAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 13)])
+                list.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 13), range: NSRange(location: 3, length: boldLength))
+                return try list.data(
+                    from: NSRange(location: 0, length: list.length),
+                    documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+                )
+            }
+            let plain = ClipboardItem.fixture(
+                kind: .richText, text: text, rtfData: try rtf(boldLength: 0), copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            let bold = ClipboardItem.fixture(
+                kind: .richText, text: text, rtfData: try rtf(boldLength: 7), copiedAt: Self.baseDate.addingTimeInterval(200)
+            )
+            try harness.seedHistory([plain, bold])
+
+            for item in [plain, bold] {
+                harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+            }
+
+            #expect(try harness.fullItem(plain.id).html?.contains("<ol>") == true)
+            #expect(try harness.fullItem(bold.id).rtfData == bold.rtfData)
         }
 
         @Test
@@ -5934,6 +5967,224 @@ extension SharedProcessStateTests {
             #expect(converted.text == "Release **notes**")
             #expect(converted.sensitivity == nil)
             #expect(converted.expiresAt == nil)
+        }
+
+        @Test
+        @MainActor
+        func aSecretShapedLikeAnEmailAddressStaysProtectedWhenItsFormattingGoes() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["Build9", "sample.test"].joined(separator: "@")
+            let expiry = Self.expiry()
+            var item = ClipboardItem.fixture(kind: .richText, text: secret, html: "<p>\(secret)</p>")
+            item.expiresAt = expiry
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.kind == .email && converted.text == secret)
+            #expect(SensitiveContent.shouldEncryptAtRest(converted))
+            #expect(SensitiveContent.isMasked(converted, detectsAutomatically: true))
+            #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
+        }
+
+        /// A text, a transform of it, and the parts of its secret that the result shows if it is not hidden.
+        struct ExposureCase: Sendable, CustomTestStringConvertible {
+            let name: String
+            let text: String
+            var html: String?
+            let transform: ClipboardTextTransform
+            let exposed: [String]
+
+            var testDescription: String { name }
+
+            static let secret = ["hunt", "er22", "xq"].joined()
+
+            static let all: [ExposureCase] = {
+                let github = ["gh", "p_", String(repeating: "aB3dE6gH9", count: 4)].joined()
+                let card = ["4111", "1111", "1111", "1111"].joined(separator: " ")
+                let marks = ["BEGIN", "END"].map { ["-----\($0) PRIV", "ATE KEY-----"].joined() }
+                let keyLines = (1...4).map { "\($0)h7J3pQ5wK9mN2rT6vX8zB4" }
+                let notes = (1...6).map { "note \($0)" }.joined(separator: "\n")
+                return [
+                    // Something else that reads as a secret is not the one that was there.
+                    ExposureCase(
+                        name: "a card number in the hex", text: "4111111111111111\npassword: \(secret)", transform: .hexEncode,
+                        exposed: [Data(secret.utf8).map { String(format: "%02x", $0) }.joined()]
+                    ),
+                    ExposureCase(
+                        name: "a date that becomes a card number",
+                        text: "Card 4111.1111.1111.1111 pay\npassword: \(secret)", transform: .slugify, exposed: [secret]
+                    ),
+                    ExposureCase(
+                        name: "a key turned upside down", text: "\(notes)\n\(([marks[0]] + keyLines + [marks[1]]).joined(separator: "\n"))",
+                        transform: .reverseLines, exposed: keyLines
+                    ),
+                    // Of two copies, one is still found.
+                    ExposureCase(
+                        name: "a token found once of twice", text: "token: \(github)\nexport \(github) end", transform: .upperCase,
+                        exposed: [github.uppercased()]
+                    ),
+                    ExposureCase(
+                        name: "the found copy is the one removed", text: "\(secret)\npassword:\n\(secret)",
+                        transform: .removeDuplicateLines, exposed: [secret]
+                    ),
+                    ExposureCase(
+                        name: "a link password of letters only", text: "Docs",
+                        html: "<a href=\"https://a.example.com/r?password=\(["correct", "horse"].joined())\">Docs</a>",
+                        transform: .convertToMarkdown, exposed: [["correct", "horse"].joined()]
+                    ),
+                    // Only a part of the secret, or its parts on lines of their own.
+                    ExposureCase(name: "a card in four numbers", text: "card \(card)", transform: .extractNumbers, exposed: [
+                        "4111\n1111"
+                    ]),
+                    ExposureCase(
+                        name: "the end of a URL password", text: "https://deploy:pa$\(secret)@host.example.com/x",
+                        transform: .extractEmails, exposed: [secret]
+                    ),
+                    ExposureCase(
+                        name: "the start of a URL password", text: "https://deploy:\(secret)\"x9@host.example.com/x",
+                        transform: .extractURLs, exposed: [secret]
+                    )
+                ] + [ClipboardTextTransform.upperCase, .base64Encode, .reverseText].map { transform in
+                    // The text shows it, and only the HTML says that it is one.
+                    ExposureCase(
+                        name: "a code only its link gives away, \(transform)", text: "Code \(secret)",
+                        html: "<a href=\"https://app.example.com/reset?token=\(secret)\">Code \(secret)</a>",
+                        transform: transform, exposed: []
+                    )
+                }
+            }()
+        }
+
+        @Test(arguments: ExposureCase.all)
+        @MainActor
+        func aTransformThatShowsMoreOfASecretHidesTheItem(exposure: ExposureCase) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let expiry = Self.expiry()
+            var item = ClipboardItem.fixture(kind: exposure.html == nil ? .text : .richText, text: exposure.text, html: exposure.html)
+            item.expiresAt = expiry
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: exposure.transform)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text != exposure.text)
+            #expect(SensitiveContent.shouldEncryptAtRest(converted))
+            #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(!exposure.exposed.contains { shown.contains($0) })
+        }
+
+        /// Every line of the result holds a secret, and is compared with the secrets of the text.
+        @Test(.timeLimit(.minutes(1)))
+        @MainActor
+        func extractingTheAddressesOfALongLogTakesNoLongerThanItsLength() throws {
+            let tokens = ["a", "b"].map { "\($0)\(ExposureCase.secret)" }
+            let log = (0..<20_000).map { "https://app.example.com/\($0)?token=\(tokens[$0 / 10_000])" }.joined(separator: "\n")
+            let before = ClipboardItem.fixture(kind: .text, text: "log\n\(log)")
+            let after = ClipboardItem.fixture(kind: .text, text: ClipboardTextTransform.extractURLs.apply(to: before.text ?? ""))
+            #expect(after.text == log)
+
+            #expect(!SensitiveContent.losesTrackOfSecret(from: before, to: after, through: .extractURLs))
+        }
+
+        /// The password is still found, or gone with the rest, so there is nothing to hide the item for.
+        @Test
+        @MainActor
+        func aTransformThatShowsNoMoreOfASecretLeavesTheRestToRead() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ExposureCase.secret
+            let links = (0..<60).map { "<a href=\"https://app.example.com/reset?token=\(secret)\($0)\">link \($0)</a>" }.joined(separator: " ")
+            let cases: [(item: ClipboardItem, transform: ClipboardTextTransform)] = [
+                (.fixture(kind: .text, text: "note one\npassword: “\(secret)”"), .straightQuotes),
+                (.fixture(kind: .text, text: "note two\npassword: hunt\u{200B}\(secret)"), .removeHiddenUnicode),
+                (.fixture(kind: .text, text: "note three 2026\npassword: \(secret)"), .extractNumbers),
+                (.fixture(kind: .text, text: "note four\npassword: \(secret)"), .generateUUID),
+                (.fixture(kind: .richText, text: "note five", html: "<p>note five</p>\(links)"), .upperCase)
+            ]
+            try harness.seedHistory(cases.map(\.item))
+
+            for (item, transform) in cases {
+                #expect(SensitiveContent.shouldEncryptAtRest(item), "\(transform)")
+                harness.coordinator.transform(try Self.current(harness, item.id), using: transform)
+
+                let converted = try harness.fullItem(item.id)
+                #expect(converted.text != item.text, "\(transform)")
+                #expect(converted.sensitivity == nil, "\(transform)")
+                let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+                #expect(!shown.contains(secret), "\(transform)")
+            }
+        }
+
+        /// The transforms whose result can leave the text out.
+        private static let transformsThatLeaveContentOut: Set<ClipboardTextTransform> = [
+            .extractEmails, .extractNumbers, .extractURLs, .generateUUID, .md5Hash, .sha256Hash, .cronToHumanReadable
+        ]
+
+        /// Whatever a transform makes of a password, encoded, split or in another markup, the item stays protected.
+        @Test(arguments: [
+            "password: %@", "password: P&%@", "login https://deploy:%@@host.example.com", "Tr0ub4dor&%@"
+        ])
+        @MainActor
+        func noTransformTakesTheProtectionFromAPasswordItKeeps(format: String) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt7", "er22", "xQ"].joined()
+            let expiry = Self.expiry()
+            let isWholeText = !format.contains(" ")
+            let transforms = ClipboardTextTransform.allCases
+            let items = transforms.enumerated().map { index, _ in
+                let text = format.replacingOccurrences(of: "%@", with: secret)
+                var item = ClipboardItem.fixture(kind: .text, text: isWholeText ? "\(text)\(index)" : "note \(index)\n\(text)")
+                item.expiresAt = expiry
+                return item
+            }
+            try harness.seedHistory(items)
+
+            for (transform, item) in zip(transforms, items) {
+                #expect(SensitiveContent.shouldEncryptAtRest(item))
+                harness.coordinator.transform(try Self.current(harness, item.id), using: transform)
+
+                let converted = try harness.fullItem(item.id)
+                let text = converted.text ?? ""
+                let showsSecret = text.range(of: secret, options: .caseInsensitive) != nil
+                if Self.transformsThatLeaveContentOut.contains(transform), !showsSecret {
+                    continue
+                }
+                #expect(SensitiveContent.shouldEncryptAtRest(converted), "\(transform) leaves it unencrypted")
+                #expect(converted.expiresAt.map { abs($0.timeIntervalSince(expiry)) < 0.001 } == true, "\(transform) drops the expiry")
+                let shown = SensitiveContent.maskedText(text, for: converted, detectsAutomatically: true)
+                #expect(shown.range(of: secret, options: .caseInsensitive) == nil, "\(transform) shows it")
+            }
+        }
+
+        @Test
+        @MainActor
+        func aTransformHidesOnlyThePasswordItStillFindsAndNothingOnceThePasswordIsGone() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let secret = ["hunt7", "er22", "xq"].joined()
+            let items = ["one", "two", "three"].map {
+                ClipboardItem.fixture(kind: .text, text: "\($0) for ann@example.com\npassword: \(secret)\npassword: \(secret)")
+            }
+            try harness.seedHistory(items)
+            let transforms: [ClipboardTextTransform] = [.upperCase, .removeDuplicateLines, .extractEmails]
+
+            for (transform, item) in zip(transforms, items) {
+                harness.coordinator.transform(try Self.current(harness, item.id), using: transform)
+
+                let converted = try harness.fullItem(item.id)
+                #expect(converted.sensitivity == nil, "\(transform)")
+                let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+                #expect(shown.range(of: "ann@example.com", options: .caseInsensitive) != nil, "\(transform)")
+                #expect(shown.range(of: secret, options: .caseInsensitive) == nil, "\(transform)")
+            }
         }
 
         /// A table in which the detector no longer finds the password it found in the text.
