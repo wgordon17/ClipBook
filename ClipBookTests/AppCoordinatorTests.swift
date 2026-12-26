@@ -4731,6 +4731,356 @@ extension SharedProcessStateTests {
             #expect(harness.currentItem(item.id)?.kind == .richText)
         }
 
+        // MARK: Markdown and rich text
+
+        private static let boldRichText = "Hello bold and a link"
+        private static let boldRichHTML = "<p>Hello <b>bold</b> and <a href=\"https://example.com/page\">a link</a></p>"
+
+        /// RTF written by AppKit, with a bold run and a link, as a rich copy from another app has.
+        private static func boldRichRTF() throws -> Data {
+            let regular: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13)]
+            let text = NSMutableAttributedString(string: "Hello ", attributes: regular)
+            text.append(NSAttributedString(string: "bold", attributes: [.font: NSFont.boldSystemFont(ofSize: 13)]))
+            text.append(NSAttributedString(string: " and ", attributes: regular))
+            text.append(NSAttributedString(
+                string: "a link",
+                attributes: [.font: NSFont.systemFont(ofSize: 13), .link: URL(string: "https://example.com/page")!]
+            ))
+            return try text.data(
+                from: NSRange(location: 0, length: text.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+        }
+
+        /// The value of every `name="..."` attribute in `html`, in order.
+        private static func attributeValues(_ name: String, in html: String) -> [String] {
+            html.components(separatedBy: "\(name)=\"").dropFirst().compactMap { $0.components(separatedBy: "\"").first }
+        }
+
+        @Test
+        @MainActor
+        func aPageThatMentionsATagIsConvertedFromItsFormattingAndNotFromItsText() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "Line breaks\nWrite <br> or <b>x</b>",
+                html: "<h1>Line breaks</h1><p>Write <code>&lt;br&gt;</code> or <code>&lt;b&gt;x&lt;/b&gt;</code></p>",
+                copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .convertToMarkdown)
+
+            #expect(try harness.fullItem(item.id).text == "# Line breaks\n\nWrite `<br>` or `<b>x</b>`")
+        }
+
+        @Test
+        @MainActor
+        func richTextWithNoMarkdownInItKeepsItsFormattingAndRichTextWithMarkdownIsConverted() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let rtf = try Self.boldRichRTF()
+            let plainWords = ClipboardItem.fixture(
+                kind: .richText, text: Self.boldRichText + "\n", rtfData: rtf, html: Self.boldRichHTML,
+                copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            let markdown = ClipboardItem.fixture(
+                kind: .richText, text: "Hello **bold**", html: "<pre>Hello **bold**</pre>",
+                copiedAt: Self.baseDate.addingTimeInterval(200)
+            )
+            try harness.seedHistory([plainWords, markdown])
+
+            harness.coordinator.transform(try #require(harness.currentItem(plainWords.id)), using: .markdownToRichText)
+            let kept = try harness.fullItem(plainWords.id)
+            #expect(kept.rtfData == rtf && kept.html == Self.boldRichHTML)
+            #expect(try Self.revisions(harness, plainWords).isEmpty)
+
+            harness.coordinator.transform(try #require(harness.currentItem(markdown.id)), using: .markdownToRichText)
+            let converted = try harness.fullItem(markdown.id)
+            #expect(converted.text == "Hello bold")
+            #expect(converted.html?.contains("<strong>bold</strong>") == true)
+        }
+
+        @Test(arguments: ["htmlAndRTF", "htmlOnly", "rtfOnly"])
+        @MainActor
+        func richTextBecomesMarkdownAndRevertUndoAndRedoRestoreItsFormatsByteForByte(source: String) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let originalRTF: Data? = try source == "htmlOnly" ? nil : Self.boldRichRTF()
+            let originalHTML: String? = source == "rtfOnly" ? nil : Self.boldRichHTML
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: Self.boldRichText, rtfData: originalRTF, html: originalHTML,
+                copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            try harness.seedHistory([item])
+            // The transform works from the header the history list holds.
+            #expect(harness.currentItem(item.id)?.isContentLoaded == false)
+
+            func expectOriginal(_ step: String) throws {
+                let stored = try harness.fullItem(item.id)
+                #expect(stored.kind == .richText, "\(step)")
+                #expect(stored.text == Self.boldRichText, "\(step)")
+                #expect(stored.rtfData == originalRTF, "\(step)")
+                #expect(stored.html == originalHTML, "\(step)")
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == originalRTF, "\(step)")
+                #expect(formats.html == originalHTML, "\(step)")
+                #expect(formats.string == Self.boldRichText, "\(step)")
+            }
+            var markdown = ""
+            func expectMarkdown(_ step: String) throws {
+                let stored = try harness.fullItem(item.id)
+                #expect(stored.kind == .text, "\(step)")
+                #expect(stored.text == markdown, "\(step)")
+                #expect(!stored.hasFormatting, "\(step)")
+                #expect(stored.rtfData == nil && stored.html == nil, "\(step)")
+                #expect(stored.byteSize == markdown.utf8.count, "\(step)")
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == nil && formats.html == nil, "\(step)")
+                #expect(formats.string == markdown, "\(step)")
+            }
+
+            try expectOriginal("start")
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .convertToMarkdown)
+            markdown = try #require(try harness.fullItem(item.id).text)
+            #expect(markdown.contains("**bold**"))
+            #expect(markdown.contains("a link"))
+            #expect(!markdown.contains("<"))
+            try expectMarkdown("transform")
+            // The one revision kept is the original, which Revert goes back to.
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
+
+            harness.coordinator.revertLastChange(for: try #require(harness.currentItem(item.id)))
+            try expectOriginal("revert")
+            harness.coordinator.undoHistoryChange()
+            try expectMarkdown("undo revert")
+            harness.coordinator.redoHistoryChange()
+            try expectOriginal("redo revert")
+            harness.coordinator.undoHistoryChange()
+            harness.coordinator.undoHistoryChange()
+            try expectOriginal("undo transform")
+            harness.coordinator.redoHistoryChange()
+            try expectMarkdown("redo transform")
+        }
+
+        @Test
+        @MainActor
+        func rawHTMLInTheTextWinsOverTheHighlightingHTMLBesideItAndAngleBracketsSurvive() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            // A code editor puts the markup it was copied from in the text, and only colours it in the HTML.
+            let markup = ClipboardItem.fixture(
+                kind: .richText, text: "<p>Use <b>bold</b> text</p>",
+                html: "<span style=\"color:#d00\">&lt;p&gt;Use &lt;b&gt;bold&lt;/b&gt; text&lt;/p&gt;</span>",
+                copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            let generic = ClipboardItem.fixture(
+                kind: .richText, text: "let values: Array<Int> = []",
+                html: "<pre><code>let values: Array&lt;Int&gt; = []</code></pre>",
+                copiedAt: Self.baseDate.addingTimeInterval(200)
+            )
+            try harness.seedHistory([markup, generic])
+
+            harness.coordinator.transform(try #require(harness.currentItem(markup.id)), using: .convertToMarkdown)
+            harness.coordinator.transform(try #require(harness.currentItem(generic.id)), using: .convertToMarkdown)
+
+            let converted = try #require(try harness.fullItem(markup.id).text)
+            #expect(converted.contains("**bold**"))
+            #expect(!converted.contains("<b>") && !converted.contains("<p>") && !converted.contains("color"))
+            let angled = try #require(try harness.fullItem(generic.id).text)
+            #expect(angled.contains("Array<Int>"))
+            for item in [markup, generic] {
+                #expect(try harness.fullItem(item.id).kind == .text)
+                #expect(try harness.fullItem(item.id).hasFormatting == false)
+            }
+        }
+
+        @Test
+        @MainActor
+        func aRichItemWhoseMarkdownEqualsItsTextStillDropsItsFormattingAndAPlainOneChangesNothing() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let words = "Just some words"
+            let rtf = try TestSupport.makeRTFData(text: words)
+            let html = "<p>Just some words</p>"
+            let rich = ClipboardItem.fixture(
+                kind: .richText, text: words, rtfData: rtf, html: html, copiedAt: Self.baseDate.addingTimeInterval(100)
+            )
+            let plain = Self.textItem(words, at: 200)
+            try harness.seedHistory([rich, plain])
+
+            harness.coordinator.transform(try #require(harness.currentItem(plain.id)), using: .convertToMarkdown)
+            #expect(try Self.revisions(harness, plain).isEmpty)
+            #expect(harness.currentItem(plain.id)?.modifiedAt == nil)
+            #expect(harness.coordinator.undoGroupSlots.isEmpty)
+
+            harness.coordinator.transform(try #require(harness.currentItem(rich.id)), using: .convertToMarkdown)
+            let converted = try harness.fullItem(rich.id)
+            #expect(converted.text == words)
+            #expect(converted.kind == .text)
+            #expect(!converted.hasFormatting && converted.rtfData == nil && converted.html == nil)
+            #expect(try Self.revisions(harness, rich).count == 1)
+
+            harness.coordinator.revertLastChange(for: try #require(harness.currentItem(rich.id)))
+            let restored = try harness.fullItem(rich.id)
+            #expect(restored.kind == .richText)
+            #expect(restored.rtfData == rtf)
+            #expect(restored.html == html)
+        }
+
+        @Test
+        @MainActor
+        func markdownBecomesRichTextWithItsFormatsAndRevertUndoAndRedoRestoreThePlainItem() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let markdown = "## Heading\n\nSome **bold** words and a [link](https://example.com/page)."
+            let item = Self.textItem(markdown)
+            try harness.seedHistory([item])
+            #expect(harness.currentItem(item.id)?.isContentLoaded == false)
+
+            func expectPlain(_ step: String) throws {
+                let stored = try harness.fullItem(item.id)
+                #expect(stored.kind == .text, "\(step)")
+                #expect(stored.text == markdown, "\(step)")
+                #expect(!stored.hasFormatting && stored.rtfData == nil && stored.html == nil, "\(step)")
+                #expect(stored.byteSize == markdown.utf8.count, "\(step)")
+                #expect(harness.currentItem(item.id)?.kind == .text, "\(step)")
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == nil && formats.html == nil, "\(step)")
+                #expect(formats.string == markdown, "\(step)")
+            }
+            try expectPlain("start")
+
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+            let rich = try harness.fullItem(item.id)
+            let richRTF = try #require(rich.rtfData)
+            let richHTML = try #require(rich.html)
+            let richText = try #require(rich.text)
+            // What the converted item is, as meaning rather than as bytes.
+            #expect(rich.kind == .richText)
+            #expect(rich.hasFormatting)
+            #expect(richText.contains("Some bold words and a link."))
+            #expect(!richText.contains("**") && !richText.contains("["))
+            #expect(richHTML.contains("<h2>Heading</h2>"))
+            #expect(richHTML.contains("<strong>bold</strong>"))
+            #expect(richHTML.contains("<a href=\"https://example.com/page\">link</a>"))
+            let parsed = try #require(NSAttributedString(rtf: richRTF, documentAttributes: nil))
+            #expect(parsed.string == richText)
+            let boldRange = (parsed.string as NSString).range(of: "bold")
+            let boldFont = try #require(parsed.attribute(.font, at: boldRange.location, effectiveRange: nil) as? NSFont)
+            #expect(boldFont.fontDescriptor.symbolicTraits.contains(.bold))
+            #expect(rich.htmlDigest == ContentDigest.sha256(Data(richHTML.utf8)))
+            let expectedByteSize = richRTF.count + richHTML.utf8.count + richText.utf8.count
+            #expect(rich.byteSize == expectedByteSize)
+            #expect(harness.currentItem(item.id)?.kind == .richText)
+            #expect(harness.currentItem(item.id)?.byteSize == expectedByteSize)
+            #expect(try Self.revisions(harness, item).map(\.sequence) == [0])
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
+
+            func expectRich(_ step: String) throws {
+                let stored = try harness.fullItem(item.id)
+                #expect(stored.kind == .richText, "\(step)")
+                #expect(stored.text == richText, "\(step)")
+                #expect(stored.rtfData == richRTF, "\(step)")
+                #expect(stored.html == richHTML, "\(step)")
+                #expect(stored.htmlDigest == rich.htmlDigest, "\(step)")
+                #expect(stored.byteSize == expectedByteSize, "\(step)")
+                let formats = try Self.copiedFormats(harness, item)
+                #expect(formats.rtf == richRTF, "\(step)")
+                #expect(formats.html == richHTML, "\(step)")
+                #expect(formats.string == richText, "\(step)")
+            }
+            try expectRich("transform")
+            harness.coordinator.revertLastChange(for: try #require(harness.currentItem(item.id)))
+            try expectPlain("revert")
+            harness.coordinator.undoHistoryChange()
+            try expectRich("undo revert")
+            harness.coordinator.redoHistoryChange()
+            try expectPlain("redo revert")
+            harness.coordinator.undoHistoryChange()
+            harness.coordinator.undoHistoryChange()
+            try expectPlain("undo transform")
+            harness.coordinator.redoHistoryChange()
+            try expectRich("redo transform")
+        }
+
+        @Test
+        @MainActor
+        func markdownWithNoTextToShowChangesAndRecordsNothing() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let blanks = ["![](x.png)", "![](x.png)\n\n![](y.png)", "  \n  "]
+            let items = blanks.enumerated().map { Self.textItem($0.element, at: 100 + TimeInterval($0.offset)) }
+            // A text of nothing but whitespace is a real item, though the history never keeps one.
+            try harness.seedHistory(items)
+            // The same transform changes a Markdown that does have text, so the others are not skipped for another reason.
+            let visible = Self.textItem("**shown**", at: 300)
+            try harness.seedHistory([visible])
+
+            for (item, blank) in zip(items, blanks) {
+                harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+                #expect(try Self.revisions(harness, item).isEmpty, "\(blank.debugDescription)")
+                #expect(harness.currentItem(item.id)?.modifiedAt == nil, "\(blank.debugDescription)")
+                #expect(try harness.fullItem(item.id).text == blank, "\(blank.debugDescription)")
+                #expect(try harness.fullItem(item.id).kind == .text, "\(blank.debugDescription)")
+            }
+            #expect(harness.coordinator.undoGroupSlots.isEmpty)
+
+            harness.coordinator.transform(try #require(harness.currentItem(visible.id)), using: .markdownToRichText)
+            #expect(try harness.fullItem(visible.id).kind == .richText)
+            #expect(try Self.revisions(harness, visible).count == 1)
+        }
+
+        @Test
+        @MainActor
+        func theHTMLMadeFromMarkdownEscapesRawTextAndRejectsScriptLinksAndImages() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let unsafe = [
+                "javascript:alert1", "JaVaScRiPt:alert1", "&#106;avascript:alert1", "javascript&colon;alert1",
+                "vbscript:msgbox1", "data:text/html;base64,PHNjcmlwdD4"
+            ]
+            var paragraphs: [String] = []
+            for (index, destination) in unsafe.enumerated() {
+                paragraphs.append("[linklabel\(index)](\(destination))")
+                paragraphs.append("![imagealt\(index)](\(destination))")
+            }
+            paragraphs += ["[safelink](https://example.com/ok)", "![safeimage](https://example.com/p.png)", "<script>rawscript</script>"]
+            let item = Self.textItem(paragraphs.joined(separator: "\n\n"))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try #require(harness.currentItem(item.id)), using: .markdownToRichText)
+
+            let stored = try harness.fullItem(item.id)
+            let html = try #require(stored.html)
+            let text = try #require(stored.text)
+            // The safe link and image are there, so the others are missing for being unsafe.
+            #expect(Self.attributeValues("href", in: html) == ["https://example.com/ok"])
+            #expect(Self.attributeValues("src", in: html) == ["https://example.com/p.png"])
+            let lowercased = html.lowercased()
+            for scheme in ["avascript", "vbscript", "data:text/html"] {
+                #expect(!lowercased.contains(scheme), "\(scheme)")
+            }
+            #expect(!html.contains("<script"))
+            #expect(html.contains("&lt;script&gt;rawscript&lt;/script&gt;"))
+            // Their labels and descriptions stay as text.
+            for index in unsafe.indices {
+                #expect(text.contains("linklabel\(index)") && text.contains("imagealt\(index)"), "\(unsafe[index])")
+            }
+            let storedRTF = try #require(stored.rtfData)
+            let parsed = try #require(NSAttributedString(rtf: storedRTF, documentAttributes: nil))
+            var links: [String] = []
+            parsed.enumerateAttribute(.link, in: NSRange(location: 0, length: parsed.length)) { value, _, _ in
+                if let url = value as? URL {
+                    links.append(url.absoluteString)
+                } else if let string = value as? String {
+                    links.append(string)
+                }
+            }
+            #expect(links == ["https://example.com/ok"])
+        }
+
         // MARK: Images
 
         @Test
@@ -5396,6 +5746,192 @@ extension SharedProcessStateTests {
             harness.coordinator.revertToOriginal(try Self.current(harness, item.id))
             #expect(try Self.text(harness, item.id) == "version A")
             #expect(try Self.current(harness, item.id).revisionCount == nil)
+        }
+
+        // MARK: Format conversions
+
+        /// Built at runtime, as the pre-commit hook blocks secrets written out in full.
+        private static let password = ["Xk9", "#mP2", "$vL5", "@qR7"].joined()
+        private static let urlPassword = ["Tq4", "xM7", "rLw", "9Zc"].joined()
+
+        /// A secret that a change of format takes out of what the detectors read.
+        enum ConversionScenario: String, CaseIterable, CustomTestStringConvertible {
+            /// A password in a code font becomes backticked text, which the detector skips.
+            case codeFontHTML
+            case codeFontRTF
+            /// A Markdown link with a credential in its address becomes its label, and a link the HTML and RTF keep.
+            case markdownHTTPSCredentialLink
+            /// The same with a scheme the converters drop, so nothing of the address is left in the HTML and RTF.
+            case markdownFTPCredentialLink
+
+            var testDescription: String { rawValue }
+
+            var transform: ClipboardTextTransform {
+                switch self {
+                case .codeFontHTML, .codeFontRTF: .convertToMarkdown
+                case .markdownHTTPSCredentialLink, .markdownFTPCredentialLink: .markdownToRichText
+                }
+            }
+
+            /// Whether what the converted item holds is no longer found to be a secret at rest. The HTML that
+            /// keeps an https address still is.
+            var losesEncryption: Bool { self != .markdownHTTPSCredentialLink }
+        }
+
+        private static func canary(for scenario: ConversionScenario) -> String {
+            switch scenario {
+            case .codeFontHTML, .codeFontRTF: password
+            case .markdownHTTPSCredentialLink, .markdownFTPCredentialLink: urlPassword
+            }
+        }
+
+        private static func conversionItem(
+            _ scenario: ConversionScenario,
+            sensitivity: ItemSensitivity? = nil,
+            expiresAt: Date?
+        ) throws -> ClipboardItem {
+            var item: ClipboardItem
+            switch scenario {
+            case .codeFontHTML:
+                item = .fixture(kind: .richText, text: password, html: "<p><code>\(password)</code></p>", sensitivity: sensitivity)
+            case .codeFontRTF:
+                let code = NSAttributedString(
+                    string: password,
+                    attributes: [.font: NSFont(name: "Menlo", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)]
+                )
+                let rtf = try code.data(
+                    from: NSRange(location: 0, length: code.length),
+                    documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+                )
+                item = .fixture(kind: .richText, text: password, rtfData: rtf, sensitivity: sensitivity)
+            case .markdownHTTPSCredentialLink:
+                item = .fixture(kind: .text, text: "[open the portal](https://deploy:\(urlPassword)@host.example.com/login)", sensitivity: sensitivity)
+            case .markdownFTPCredentialLink:
+                item = .fixture(kind: .text, text: "[open the portal](ftp://deploy:\(urlPassword)@host.example.com/login)", sensitivity: sensitivity)
+            }
+            item.expiresAt = expiresAt
+            return item
+        }
+
+        @Test
+        @MainActor
+        func aSecretTheConversionHidesFromTheDetectorProtectsTheItemEvenWhenAnotherIsStillFound() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let word = ["hunt", "er22", "xq"].joined()
+            let key = ["sk", "-proj-", "abc-", String(repeating: "h7J3pQ5w", count: 4)].joined()
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "password: \(word)\nkey \(key)",
+                html: "<p><b>password:</b> \(word)</p><p>key \(key)</p>"
+            )
+            #expect(SensitiveContentDetector.secrets(in: item.text ?? "", detectsPasswordLikeText: true).count == 2)
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(item.id)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(converted.text?.contains(word) == true)
+            #expect(!shown.contains(word))
+            #expect(!shown.contains(key))
+        }
+
+        @Test
+        @MainActor
+        func aSecretTheConversionRemovesWithItsMarkupDoesNotHideTheText() throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let url = "https://deploy:\(Self.urlPassword)@host.example.com/a.css"
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "Release notes", html: "<style>@import '\(url)';</style><p>Release <b>notes</b></p>"
+            )
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            #expect(!SensitiveContent.isMasked(item, detectsAutomatically: true))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: .convertToMarkdown)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text == "Release **notes**")
+            #expect(converted.sensitivity == nil)
+        }
+
+        @Test(arguments: ConversionScenario.allCases)
+        @MainActor
+        func aFormatConversionKeepsASecretHiddenEncryptedAndExpiringThroughUndoRedoAndRevert(scenario: ConversionScenario) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let expiry = Self.expiry()
+            let canary = Self.canary(for: scenario)
+            let seed = try Self.conversionItem(scenario, expiresAt: expiry)
+            try harness.seedHistory([seed])
+
+            func expectProtected(_ step: String, _ sensitivity: ItemSensitivity?) throws {
+                let item = try harness.fullItem(seed.id)
+                #expect(item.sensitivity == sensitivity, "\(step)")
+                #expect(SensitiveContent.shouldEncryptAtRest(item), "\(step)")
+                #expect(SensitiveContent.isMasked(item, detectsAutomatically: true), "\(step)")
+                #expect(abs((item.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001, "\(step)")
+                harness.historyStore.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([canary], inDatabaseAt: harness.supportDirectory)
+            }
+            // The item is found to be a secret by its content alone, and is stored encrypted.
+            try expectProtected("seeded", nil)
+
+            harness.coordinator.transform(try Self.current(harness, seed.id), using: scenario.transform)
+
+            try expectProtected("converted", .sensitive)
+            // Without the protection the item was given, its new content would not hold it.
+            var unprotected = try harness.fullItem(seed.id)
+            unprotected.sensitivity = nil
+            #expect(!SensitiveContent.isMasked(unprotected, detectsAutomatically: true))
+            #expect(SensitiveContent.shouldEncryptAtRest(unprotected) == !scenario.losesEncryption)
+
+            harness.coordinator.undoHistoryChange()
+            try expectProtected("undo", nil)
+            harness.coordinator.redoHistoryChange()
+            try expectProtected("redo", .sensitive)
+            harness.coordinator.revertToOriginal(try Self.current(harness, seed.id))
+            try expectProtected("revert", nil)
+            harness.coordinator.undoHistoryChange()
+            try expectProtected("undo revert", .sensitive)
+        }
+
+        @Test(arguments: [ItemSensitivity.sensitive, .notSensitive])
+        @MainActor
+        func aFormatConversionKeepsWhatTheUserSaidAboutTheItem(sensitivity: ItemSensitivity) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let isHidden = sensitivity == .sensitive
+            let expiry: Date? = isHidden ? Self.expiry() : nil
+            let seed = try Self.conversionItem(.codeFontHTML, sensitivity: sensitivity, expiresAt: expiry)
+            try harness.seedHistory([seed])
+
+            func expectUnchanged(_ step: String) throws {
+                let item = try harness.fullItem(seed.id)
+                #expect(item.sensitivity == sensitivity, "\(step)")
+                #expect(SensitiveContent.shouldEncryptAtRest(item) == isHidden, "\(step)")
+                #expect(SensitiveContent.isMasked(item, detectsAutomatically: true) == isHidden, "\(step)")
+                #expect((item.expiresAt != nil) == isHidden, "\(step)")
+                if let expiry, let stored = item.expiresAt {
+                    #expect(abs(stored.timeIntervalSince(expiry)) < 0.001, "\(step)")
+                }
+                if isHidden {
+                    harness.historyStore.flushPendingFreePageRelease()
+                    try TestSupport.expectNoPlaintext([Self.password], inDatabaseAt: harness.supportDirectory)
+                }
+            }
+            try expectUnchanged("seeded")
+            harness.coordinator.transform(try Self.current(harness, seed.id), using: .convertToMarkdown)
+            #expect(try Self.current(harness, seed.id).kind == .text)
+            try expectUnchanged("converted")
+            harness.coordinator.undoHistoryChange()
+            #expect(try Self.current(harness, seed.id).kind == .richText)
+            try expectUnchanged("undo")
+            harness.coordinator.redoHistoryChange()
+            try expectUnchanged("redo")
+            harness.coordinator.revertToOriginal(try Self.current(harness, seed.id))
+            try expectUnchanged("revert")
         }
 
         // MARK: Deleting

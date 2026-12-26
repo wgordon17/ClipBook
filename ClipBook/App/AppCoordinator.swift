@@ -3375,23 +3375,150 @@ final class AppCoordinator: ObservableObject {
     let treatsDigitNumbersAsColor = model.preferences.treatDigitNumbersAsColor
     do {
       try performTrackedMutation(of: item, action: .transform, transformRawValue: transform.rawValue) { updated in
-        let currentText = updated.text ?? ""
-        let transformedText = transform.apply(to: currentText)
-        // A transform that changes nothing keeps the formatting and the kind.
-        guard transformedText != currentText else {
-          return
-        }
+        switch transform {
+        case .convertToMarkdown:
+          Self.convertToMarkdown(
+            &updated,
+            using: transform,
+            tagNamesByID: tagNamesByID,
+            treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+          )
+        case .markdownToRichText:
+          Self.convertToRichText(
+            &updated,
+            tagNamesByID: tagNamesByID,
+            treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+          )
+        default:
+          let currentText = updated.text ?? ""
+          let transformedText = transform.apply(to: currentText)
+          // A transform that changes nothing keeps the formatting and the kind.
+          guard transformedText != currentText else {
+            return
+          }
 
-        Self.replaceText(
-          of: &updated,
-          with: transformedText,
-          tagNamesByID: tagNamesByID,
-          treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
-        )
+          Self.replaceText(
+            of: &updated,
+            with: transformedText,
+            tagNamesByID: tagNamesByID,
+            treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+          )
+        }
       }
     } catch {
       model.lastError = PersistenceErrorLocalization.message(for: error)
     }
+  }
+
+  /// Writes the item as Markdown. Raw HTML in the text is converted first,
+  /// since the HTML a code editor puts beside it only colours the code. Text
+  /// that has formatting counts as raw HTML only when it begins with a tag, as
+  /// a page can mention one. Then the item's own formatting is read, and the
+  /// text is the last resort. An item that has formatting always changes, as
+  /// the Markdown replaces it.
+  private static func convertToMarkdown(
+    _ updated: inout ClipboardItem,
+    using transform: ClipboardTextTransform,
+    tagNamesByID: [Int: String],
+    treatsDigitNumbersAsColor: Bool
+  ) {
+    let currentText = updated.text ?? ""
+    let isRich = updated.kind == .richText || updated.hasFormatting
+    let html = updated.html
+    let rtfData = updated.rtfData
+    let holdsRawHTML = (!isRich || currentText.first { !$0.isWhitespace } == "<")
+      && ClipboardTextTransform.looksLikeHTML(currentText)
+    // Each source is only converted when the ones before it gave nothing.
+    let sources: [() -> String?] = [
+      { holdsRawHTML ? ClipboardTextTransform.htmlToMarkdown(currentText) : nil },
+      { isRich ? html.map { ClipboardTextTransform.htmlToMarkdown($0) } : nil },
+      { isRich ? rtfData.flatMap { ClipboardTextTransform.rtfToMarkdown($0) } : nil },
+      // The transform reads any tag as HTML, which formatted text only mentions.
+      { isRich ? nil : transform.apply(to: currentText) }
+    ]
+    let markdown = sources.lazy
+      .compactMap { $0() }
+      .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+      ?? currentText
+
+    guard markdown != currentText || isRich else {
+      return
+    }
+
+    keepingProtection(of: &updated) { updated in
+      replaceText(
+        of: &updated,
+        with: markdown,
+        tagNamesByID: tagNamesByID,
+        treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+      )
+    }
+  }
+
+  /// Writes the item as rich text, with the HTML and RTF of its Markdown. A
+  /// Markdown with no text to show leaves the item as it is, and so does text
+  /// with no Markdown in it that already has formatting, which would be lost.
+  private static func convertToRichText(
+    _ updated: inout ClipboardItem,
+    tagNamesByID: [Int: String],
+    treatsDigitNumbersAsColor: Bool
+  ) {
+    let currentText = updated.text ?? ""
+    let rich = ClipboardTextTransform.markdownToRTFData(currentText)
+    let html = ClipboardTextTransform.markdownToHTML(currentText).nilIfEmpty
+    guard !rich.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          html != nil || rich.rtfData != nil else {
+      return
+    }
+    if updated.hasFormatting,
+       rich.plainText.split(whereSeparator: \.isWhitespace) == currentText.split(whereSeparator: \.isWhitespace) {
+      return
+    }
+
+    keepingProtection(of: &updated) { updated in
+      replaceText(
+        of: &updated,
+        with: rich.plainText,
+        formatting: (html: html, rtfData: rich.rtfData),
+        tagNamesByID: tagNamesByID,
+        treatsDigitNumbersAsColor: treatsDigitNumbersAsColor
+      )
+    }
+  }
+
+  /// Runs a change of the item's format and keeps the item as hidden and as
+  /// short-lived as it was. The format decides what the detectors can read: a
+  /// password in a code font becomes backticked text they skip, and a link
+  /// with a credential becomes only its label. When a secret that was found in
+  /// the text is not found in the new one, the item becomes sensitive, whether
+  /// or not another secret still is. One the user marked stays as marked.
+  private static func keepingProtection(
+    of updated: inout ClipboardItem,
+    whileChanging change: (inout ClipboardItem) -> Void
+  ) {
+    guard updated.sensitivity == nil, SensitiveContent.shouldEncryptAtRest(updated) else {
+      change(&updated)
+      return
+    }
+
+    let previousSecrets = secretsInText(of: updated)
+    let expiresAt = updated.expiresAt
+    change(&updated)
+
+    let secrets = secretsInText(of: updated)
+    guard previousSecrets.contains(where: { previous in !secrets.contains { $0.contains(previous) } }) else {
+      return
+    }
+    updated.sensitivity = .sensitive
+    updated.expiresAt = expiresAt
+  }
+
+  private static func secretsInText(of item: ClipboardItem) -> [String] {
+    let text = item.text ?? ""
+    return SensitiveContentDetector.secrets(
+      in: text,
+      detectsPasswordLikeText: item.kind == .text || item.kind == .richText
+    ).map { (text as NSString).substring(with: $0.range) }
   }
 
   private func tagNamesByIDForMutation() -> [Int: String] {
@@ -3400,18 +3527,27 @@ final class AppCoordinator: ObservableObject {
 
   /// The change an edit or a transform makes to the item's text. It reads
   /// nothing outside the item, as the store runs it inside a transaction.
+  /// Given formatting, the item becomes rich text with it, and takes the size
+  /// the pasteboard monitor gives a rich capture. Otherwise the formatting goes.
   private static func replaceText(
     of updated: inout ClipboardItem,
     with newText: String,
+    formatting: (html: String?, rtfData: Data?)? = nil,
     tagNamesByID: [Int: String],
     treatsDigitNumbersAsColor: Bool
   ) {
     let previousContentKey = updated.contentKey
     updated.text = newText
-    updated.byteSize = newText.utf8.count
-    updated.kind = ClipboardKind.classifyText(newText, treatDigitNumbersAsColor: treatsDigitNumbersAsColor)
-    if updated.hasFormatting {
-      updated.removeFormatting()
+    if let formatting {
+      updated.byteSize = (formatting.rtfData?.count ?? 0) + (formatting.html?.utf8.count ?? 0) + newText.utf8.count
+      updated.kind = .richText
+      updated.setFormatting(html: formatting.html, rtfData: formatting.rtfData)
+    } else {
+      updated.byteSize = newText.utf8.count
+      updated.kind = ClipboardKind.classifyText(newText, treatDigitNumbersAsColor: treatsDigitNumbersAsColor)
+      if updated.hasFormatting {
+        updated.removeFormatting()
+      }
     }
     // Text that no longer looks like a secret no longer expires as one.
     if updated.sensitivity != .sensitive && !SensitiveContent.shouldEncryptAtRest(updated) {
