@@ -40,6 +40,31 @@ final class ItemPreviewDialogController: NSViewController {
   // The picture is drawn from its markup, so it is scaled to fill the room.
   private static let svgDialogSize = NSSize(width: 560, height: 460)
   private static let svgContentPadding: CGFloat = 24
+  // A schedule is read at a glance, so its card is kept compact. Like the
+  // others, the height covers the card and the details bar together.
+  private static let cronDialogSize = NSSize(width: 560, height: 380)
+  private static let cronContentMargin: CGFloat = 12
+  private static let cronNextRunCount = 3
+  private static let cronDescriptionMaximumWidth: CGFloat = 480
+  private static let cronBreakdownColumnMaximumWidth: CGFloat = 96
+  // All below the priority at which a window holds its size, so nothing in the
+  // card can make the sheet or the pane grow. Short of height, the lowest goes
+  // first: the next runs, the breakdown, and only then is what is left clipped.
+  private static let cronNextRunsVisibility = NSStackView.VisibilityPriority(
+    rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 100
+  )
+  private static let cronBreakdownVisibility = NSStackView.VisibilityPriority(
+    rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 80
+  )
+  private static let cronLabelVerticalResistance = NSLayoutConstraint.Priority(
+    rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 20
+  )
+  private static let cronDescriptionWidthPriority = NSLayoutConstraint.Priority(
+    rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10
+  )
+  private static let cronStackClippingResistance = NSLayoutConstraint.Priority(
+    rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 50
+  )
   private static let colorSwatchDiameter: CGFloat = 180
   private static let colorContentHorizontalMargin: CGFloat = 16
   private static let colorContentVerticalMargin: CGFloat = 16
@@ -66,6 +91,7 @@ final class ItemPreviewDialogController: NSViewController {
     case fileList([String])
     case color(NSColor, String)
     case svg(SVGImageRenderer.Rendering)
+    case cron(CronExpression)
     case webPage(URL)
     case linkCard(LinkPreview)
     case text(NSAttributedString)
@@ -131,6 +157,7 @@ final class ItemPreviewDialogController: NSViewController {
   // tall the details bar is before the view hierarchy exists.
   private lazy var detailsView = ItemPreviewDetailsView(
     item: item,
+    loadedItem: resolvedItem,
     style: presentation == .sheet ? .floating : .docked,
     hidesSensitiveContent: sensitiveContent.hidesContent
   )
@@ -245,11 +272,31 @@ final class ItemPreviewDialogController: NSViewController {
       let oldValue = detailsView.arrangement
       detailsView.arrangement = newValue
       updateDetailsFade()
-      // The link card is laid out for where the pane is, which the arrangement follows.
-      if newValue != oldValue, item.kind == .link {
+      // The link card and the schedule card are laid out for where the pane
+      // is, which the arrangement follows.
+      if newValue != oldValue, item.kind == .link || showsScheduleCard {
         reinstallContentView()
       }
     }
+  }
+
+  // The next runs a schedule card lists, and the timer that moves them on when
+  // the first of them has passed. It only runs while the card is on screen.
+  private struct CronNextRuns {
+    let cron: CronExpression
+    let view: NSStackView
+    let fields: [NSTextField]
+  }
+  private var cronNextRuns: CronNextRuns?
+  private var cronNextRunsTimer: Timer?
+  private var isOnScreen = false
+
+  // Whether the item is previewed as the card of its schedule.
+  private var showsScheduleCard: Bool {
+    ItemPreviewDetailsView.cronExpression(
+      for: resolvedItem,
+      hidesSensitiveContent: sensitiveContent.hidesContent
+    ) != nil
   }
 
   // Listed details mean the pane is beside the list, tall and narrow, so the
@@ -440,6 +487,17 @@ final class ItemPreviewDialogController: NSViewController {
     )
   }
 
+  // Whether the update held back while editing hides the item.
+  private var hidesPendingItem: Bool {
+    guard let pendingItem else {
+      return false
+    }
+    return SensitiveContentPresentation(
+      isMasked: SensitiveContent.isMasked(pendingItem, detectsAutomatically: detectsSensitiveContent),
+      isRevealed: pendingRevealsSensitiveContent
+    ).hidesContent
+  }
+
   override func loadView() {
     // Nothing is built for a preview the pane hides.
     let content = presentation == .sheet || showsPreview ? makeContent(for: resolvedItem) : nil
@@ -533,6 +591,12 @@ final class ItemPreviewDialogController: NSViewController {
     if isEditing {
       pendingItem = item
       pendingRevealsSensitiveContent = revealsSensitiveContent
+      // The rest of the update waits for the edit to end, but an item that is
+      // hidden now no longer shows its schedule.
+      if hidesPendingItem {
+        detailsView.hideSensitiveContent()
+        editingTextChanged()
+      }
       return
     }
 
@@ -540,11 +604,9 @@ final class ItemPreviewDialogController: NSViewController {
     let previousSensitiveContent = sensitiveContent
     self.item = item
     self.revealsSensitiveContent = revealsSensitiveContent
-    // The details are rebuilt unconditionally, because values such as the copy
-    // count and the last copy date change without the preview content changing.
-    detailsView.update(item: item, hidesSensitiveContent: sensitiveContent.hidesContent)
 
     if presentation == .pane && !showsPreview {
+      detailsView.update(item: item, hidesSensitiveContent: sensitiveContent.hidesContent)
       clearHiddenPanePreview()
       return
     }
@@ -552,6 +614,13 @@ final class ItemPreviewDialogController: NSViewController {
     let previousResolvedItem = self.resolvedItem
     let nextResolvedItem = resolveHydratedItem(for: item)
     self.resolvedItem = nextResolvedItem
+    // The details are rebuilt unconditionally, because values such as the copy
+    // count and the last copy date change without the preview content changing.
+    detailsView.update(
+      item: item,
+      loadedItem: nextResolvedItem,
+      hidesSensitiveContent: sensitiveContent.hidesContent
+    )
     toolbar.update(item: nextResolvedItem, sensitiveContent: sensitiveContent)
     if presentation == .sheet {
       view.window?.title = dialogTitle
@@ -632,11 +701,55 @@ final class ItemPreviewDialogController: NSViewController {
     if presentation == .sheet, isViewLoaded {
       view.window?.title = dialogTitle
     }
-    detailsView.update(item: resolvedItem, hidesSensitiveContent: sensitiveContent.hidesContent)
+    detailsView.update(
+      item: resolvedItem,
+      hidesSensitiveContent: sensitiveContent.hidesContent || hidesPendingItem
+    )
     if isEditing {
       editingTextChanged()
     }
     reinstallContentView()
+  }
+
+  override func viewWillAppear() {
+    super.viewWillAppear()
+    isOnScreen = true
+    refreshCronNextRuns()
+  }
+
+  override func viewDidDisappear() {
+    super.viewDidDisappear()
+    isOnScreen = false
+    cronNextRunsTimer?.invalidate()
+    cronNextRunsTimer = nil
+  }
+
+  // Lists the runs from now on, and again once the first of them has passed.
+  func refreshCronNextRuns(after date: Date = .now) {
+    cronNextRunsTimer?.invalidate()
+    cronNextRunsTimer = nil
+    guard let cronNextRuns else {
+      return
+    }
+
+    let runs = cronNextRuns.cron.nextRuns(after: date, count: cronNextRuns.fields.count)
+    let formatter = Self.cronRunFormatter(for: cronNextRuns.cron)
+    for (index, field) in cronNextRuns.fields.enumerated() {
+      field.stringValue = index < runs.count ? formatter.string(from: runs[index]) : ""
+      field.isHidden = index >= runs.count
+    }
+    cronNextRuns.view.isHidden = runs.isEmpty
+
+    guard isOnScreen, let nextRun = runs.first else {
+      return
+    }
+    let timer = Timer(fire: nextRun.addingTimeInterval(0.1), interval: 0, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.refreshCronNextRuns()
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    cronNextRunsTimer = timer
   }
 
   // A resize changes how much of the name fits next to the toolbar items, and
@@ -959,6 +1072,9 @@ final class ItemPreviewDialogController: NSViewController {
   }
 
   private func tearDownContentView() {
+    cronNextRunsTimer?.invalidate()
+    cronNextRunsTimer = nil
+    cronNextRuns = nil
     hiddenUnicodeTokenizingTask?.cancel()
     hiddenUnicodeTokenizingTask = nil
     hiddenUnicodeLinkCheckTask?.cancel()
@@ -1141,6 +1257,11 @@ final class ItemPreviewDialogController: NSViewController {
       }
       return .text(plainTextContent(item.previewText))
     case .text, .email:
+      // The caller has made content that hides the item before this, so what
+      // is left is shown, and a text with a mark in it stays a text.
+      if let cron = ItemPreviewDetailsView.cronExpression(for: item, hidesSensitiveContent: false) {
+        return .cron(cron)
+      }
       return .text(plainTextContent(item.previewText))
     }
   }
@@ -1317,6 +1438,13 @@ final class ItemPreviewDialogController: NSViewController {
           height: Self.svgDialogSize.height - reservedDetailsHeight
         )
       )
+    case .cron:
+      return clampedContentSize(
+        NSSize(
+          width: Self.cronDialogSize.width,
+          height: Self.cronDialogSize.height - reservedDetailsHeight
+        )
+      )
     case .webPage:
       return clampedContentSize(
         NSSize(
@@ -1398,6 +1526,8 @@ final class ItemPreviewDialogController: NSViewController {
       return makeColorContentView(color: color, colorText: colorText, frame: frame)
     case .svg(let rendering):
       return makeSVGContentView(rendering: rendering, frame: frame)
+    case .cron(let cron):
+      return makeCronContentView(cron: cron, frame: frame)
     case .webPage(let url):
       return makeWebPageContentView(url: url, frame: frame)
     case .linkCard(let linkPreview):
@@ -1584,6 +1714,233 @@ final class ItemPreviewDialogController: NSViewController {
       imageView.trailingAnchor.constraint(equalTo: containerView.previewArea.trailingAnchor, constant: -padding)
     ])
     return containerView
+  }
+
+  // The schedule as a card: the expression, what it means, what each of its
+  // fields means and when it runs next. The pane can be small, so the card never
+  // asks the sheet or the pane for room. Its labels are cut short before it does,
+  // and when it is too short its next runs go first, then its breakdown, which
+  // leave the expression and its description.
+  private func makeCronContentView(cron: CronExpression, frame: NSRect) -> NSView {
+    let containerView = ItemPreviewCanvasView(
+      frame: frame,
+      detailsView: detailsView,
+      backgroundColor: .textBackgroundColor
+    )
+    let margin = Self.cronContentMargin
+
+    let expressionField = Self.makeCronLabel(
+      cron.rawExpression,
+      font: .monospacedSystemFont(ofSize: 20, weight: .semibold),
+      color: .labelColor
+    )
+
+    let descriptionField = ItemPreviewWrappingLabel(wrappingLabelWithString: cron.humanDescription)
+    Self.configureCronLabel(
+      descriptionField,
+      font: .systemFont(ofSize: 15, weight: .medium),
+      color: .labelColor,
+      alignment: .center
+    )
+
+    let breakdownView = makeCronBreakdownView(for: cron.fields)
+    let contentStack = Self.makeCronStack(
+      [expressionField, descriptionField, breakdownView],
+      orientation: .vertical,
+      alignment: .centerX,
+      spacing: 14
+    )
+    // Short of height, the next runs are dropped before the breakdown, and the
+    // expression and its description stay.
+    contentStack.setVisibilityPriority(.mustHold, for: expressionField)
+    contentStack.setVisibilityPriority(.mustHold, for: descriptionField)
+    contentStack.setVisibilityPriority(Self.cronBreakdownVisibility, for: breakdownView)
+
+    if let nextRunsView = makeCronNextRunsView(for: cron) {
+      contentStack.addArrangedSubview(nextRunsView)
+      contentStack.setVisibilityPriority(Self.cronNextRunsVisibility, for: nextRunsView)
+    }
+
+    containerView.addSubview(contentStack)
+    // The description is as wide as the card allows, so it wraps to that width.
+    let descriptionWidth = descriptionField.widthAnchor.constraint(
+      equalTo: containerView.previewArea.widthAnchor,
+      constant: -margin * 2
+    )
+    descriptionWidth.priority = Self.cronDescriptionWidthPriority
+    // The margins give way like the rest, as the details can leave no room at all.
+    let marginConstraints = [
+      contentStack.leadingAnchor.constraint(
+        greaterThanOrEqualTo: containerView.previewArea.leadingAnchor,
+        constant: margin
+      ),
+      contentStack.trailingAnchor.constraint(
+        lessThanOrEqualTo: containerView.previewArea.trailingAnchor,
+        constant: -margin
+      ),
+      contentStack.topAnchor.constraint(
+        greaterThanOrEqualTo: containerView.previewArea.topAnchor,
+        constant: margin
+      ),
+      contentStack.bottomAnchor.constraint(
+        lessThanOrEqualTo: containerView.previewArea.bottomAnchor,
+        constant: -margin
+      )
+    ]
+    marginConstraints.forEach { $0.priority = Self.cronDescriptionWidthPriority }
+    containerView.clipsToBounds = true
+    NSLayoutConstraint.activate([
+      descriptionWidth,
+      descriptionField.widthAnchor.constraint(lessThanOrEqualToConstant: Self.cronDescriptionMaximumWidth),
+      contentStack.centerXAnchor.constraint(equalTo: containerView.previewArea.centerXAnchor),
+      contentStack.centerYAnchor.constraint(equalTo: containerView.previewArea.centerYAnchor)
+    ] + marginConstraints)
+    return containerView
+  }
+
+  // One row per field while the pane lists its details, which is when it is
+  // narrow, and one column per field otherwise.
+  private func makeCronBreakdownView(for fields: [CronExpression.FieldSummary]) -> NSStackView {
+    let isListed = detailsArrangement == .list
+    let tokenFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+    let kindFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+    let meaningFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+    let alignment: NSTextAlignment = isListed ? .left : .center
+
+    let fieldViews = fields.map { field -> NSStackView in
+      let tokenField = Self.makeCronLabel(field.rawToken, font: tokenFont, color: .labelColor, alignment: alignment)
+      let kindField = Self.makeCronLabel(
+        field.kind.localizedName,
+        font: kindFont,
+        color: .secondaryLabelColor,
+        alignment: alignment
+      )
+      let meaningField: NSTextField
+      if isListed {
+        meaningField = Self.makeCronLabel(
+          field.localizedMeaning,
+          font: meaningFont,
+          color: .tertiaryLabelColor,
+          alignment: alignment
+        )
+      } else {
+        // A column is narrow, so the meaning wraps rather than being cut at a word.
+        let wrappingField = ItemPreviewWrappingLabel(wrappingLabelWithString: field.localizedMeaning)
+        Self.configureCronLabel(wrappingField, font: meaningFont, color: .tertiaryLabelColor, alignment: alignment)
+        wrappingField.maximumNumberOfLines = 3
+        wrappingField.cell?.truncatesLastVisibleLine = true
+        meaningField = wrappingField
+      }
+
+      let labels = [tokenField, kindField, meaningField]
+      let fieldStack = Self.makeCronStack(
+        labels,
+        orientation: isListed ? .horizontal : .vertical,
+        alignment: isListed ? .firstBaseline : .centerX,
+        spacing: isListed ? 8 : 2
+      )
+      if !isListed {
+        for label in labels {
+          label.widthAnchor.constraint(lessThanOrEqualToConstant: Self.cronBreakdownColumnMaximumWidth).isActive = true
+        }
+      }
+      return fieldStack
+    }
+
+    let breakdownView = Self.makeCronStack(
+      fieldViews,
+      orientation: isListed ? .vertical : .horizontal,
+      alignment: isListed ? .leading : .top,
+      spacing: isListed ? 4 : 16
+    )
+    if !isListed {
+      breakdownView.distribution = .fillEqually
+    }
+    return breakdownView
+  }
+
+  private static func cronRunFormatter(for cron: CronExpression) -> DateFormatter {
+    let formatter = DateFormatter()
+    formatter.locale = L10n.currentLocale
+    formatter.dateStyle = .medium
+    formatter.timeStyle = cron.includesSecondsField ? .medium : .short
+    return formatter
+  }
+
+  private func makeCronNextRunsView(for cron: CronExpression) -> NSStackView? {
+    let runCount = cron.nextRuns(count: Self.cronNextRunCount).count
+    guard runCount > 0 else {
+      return nil
+    }
+
+    let captionField = Self.makeCronLabel(
+      L10n.string("Next Runs"),
+      font: .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
+      color: .secondaryLabelColor
+    )
+    let runFields = (0..<runCount).map { _ in
+      Self.makeCronLabel(
+        "",
+        font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+        color: .labelColor
+      )
+    }
+    let view = Self.makeCronStack([captionField] + runFields, orientation: .vertical, alignment: .centerX, spacing: 4)
+    cronNextRuns = CronNextRuns(cron: cron, view: view, fields: runFields)
+    refreshCronNextRuns()
+    return view
+  }
+
+  private static func makeCronLabel(
+    _ text: String,
+    font: NSFont,
+    color: NSColor,
+    alignment: NSTextAlignment = .center
+  ) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    configureCronLabel(field, font: font, color: color, alignment: alignment)
+    field.lineBreakMode = .byTruncatingTail
+    return field
+  }
+
+  // Not selectable, as in the colour preview. The label is cut short in width
+  // before the card asks for more room, and keeps its height until its stack
+  // has dropped what it can.
+  private static func configureCronLabel(
+    _ field: NSTextField,
+    font: NSFont,
+    color: NSColor,
+    alignment: NSTextAlignment
+  ) {
+    field.font = font
+    field.textColor = color
+    field.alignment = alignment
+    field.isSelectable = false
+    // A label that was cut short shows its full text under the pointer.
+    field.allowsExpansionToolTips = true
+    field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setContentCompressionResistancePriority(cronLabelVerticalResistance, for: .vertical)
+  }
+
+  // A stack that neither holds on to its size nor resists being clipped at the
+  // priority a window holds its own, so it never grows the sheet or the pane.
+  private static func makeCronStack(
+    _ views: [NSView],
+    orientation: NSUserInterfaceLayoutOrientation,
+    alignment: NSLayoutConstraint.Attribute,
+    spacing: CGFloat
+  ) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = orientation
+    stack.alignment = alignment
+    stack.spacing = spacing
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+      stack.setContentCompressionResistancePriority(.defaultLow, for: axis)
+      stack.setClippingResistancePriority(cronStackClippingResistance, for: axis)
+    }
+    return stack
   }
 
   private func makeWebPageContentView(url: URL, frame: NSRect) -> NSView {
@@ -2283,6 +2640,22 @@ private final class ColorSwatchView: NSView {
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     needsDisplay = true
+  }
+}
+
+// A wrapping label that measures its height for the width the layout gives it,
+// which the label does not do by itself while it is held by constraints.
+private final class ItemPreviewWrappingLabel: NSTextField {
+  override func layout() {
+    super.layout()
+    // A label's frame is wider than the room it has for its text.
+    let textWidth = alignmentRect(forFrame: frame).width
+    guard textWidth > 0, abs(preferredMaxLayoutWidth - textWidth) > 0.5 else {
+      return
+    }
+
+    preferredMaxLayoutWidth = textWidth
+    invalidateIntrinsicContentSize()
   }
 }
 

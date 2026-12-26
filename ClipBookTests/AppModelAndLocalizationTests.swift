@@ -1147,7 +1147,10 @@ enum AppModelAndLocalizationTests {
             "Month",
             "Day (Week)",
             "Year",
-            "At startup"
+            "At startup",
+            // 2 schedule preview keys
+            "Schedule",
+            "Next Runs"
         ]
 
         @Test
@@ -1161,7 +1164,7 @@ enum AppModelAndLocalizationTests {
             #expect(root["sourceLanguage"] as? String == "en")
 
             let stringsDict = try #require(root["strings"] as? [String: Any])
-            #expect(Self.markdownAndCronCatalogKeys.count == 31)
+            #expect(Self.markdownAndCronCatalogKeys.count == 33)
 
             for key in Self.markdownAndCronCatalogKeys {
                 let entry = try #require(stringsDict[key] as? [String: Any], Comment(rawValue: "Missing xcstrings key: \(key)"))
