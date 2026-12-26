@@ -847,10 +847,9 @@ final class AppModel: ObservableObject {
         // Its items never hold their body or formatting; the store reads them when needed.
         let item = item.unloadingContent()
         var updatedItems = items
-        updatedItems.removeAll {
-            $0.id == item.id
-                || (!$0.isKeptByUser && $0.title == nil && $0.linkPreviewDetails == nil && $0.hasSameContent(as: item))
-        }
+        // The store decides which items hold the same content and deletes the
+        // duplicates it finds, so the list drops only the item it is given again.
+        updatedItems.removeAll { $0.id == item.id }
         updatedItems.insert(item, at: 0)
         items = updatedItems
         clearUnavailableHistorySourceApplicationFilter()

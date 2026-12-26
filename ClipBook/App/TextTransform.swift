@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-enum ClipboardTextTransform: CaseIterable {
+enum ClipboardTextTransform: String, CaseIterable {
   case apTitleCase
   case addBullets
   case addLineNumbers

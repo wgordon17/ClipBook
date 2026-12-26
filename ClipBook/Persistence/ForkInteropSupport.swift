@@ -25,11 +25,14 @@ enum HistorySelectionPreference: String, Codable, CaseIterable, Identifiable {
 
 struct ForkPreferences: Equatable {
     static let userDefaultsKey = "ClipBookForkPreferencesV1"
+    static let defaultRevisionHistoryLimit = 10
 
     var schemaVersion: Int = 1
     var warnsAboutSuspiciousUnicode: Bool = false
     var suspiciousUnicodeAlertSound: String = "Basso"
     var historySelection = HistorySelectionPreference.firstItem.rawValue
+    var revisionHistoryLimit = ForkPreferences.defaultRevisionHistoryLimit
+    var includeRevisionsInExport = false
 
     var historySelectionPreference: HistorySelectionPreference {
         HistorySelectionPreference(preferenceValue: historySelection)
@@ -72,6 +75,9 @@ extension ForkPreferences: Codable {
         suspiciousUnicodeAlertSound = try container.decodeIfPresent(String.self, forKey: .suspiciousUnicodeAlertSound) ?? defaults.suspiciousUnicodeAlertSound
         let storedSelection = try? container.decodeIfPresent(String.self, forKey: .historySelection)
         historySelection = HistorySelectionPreference(preferenceValue: storedSelection ?? defaults.historySelection).rawValue
+        let storedRevisionHistoryLimit = try? container.decodeIfPresent(Int.self, forKey: .revisionHistoryLimit)
+        revisionHistoryLimit = RevisionHistoryLimit.sanitized(storedRevisionHistoryLimit ?? defaults.revisionHistoryLimit)
+        includeRevisionsInExport = try container.decodeIfPresent(Bool.self, forKey: .includeRevisionsInExport) ?? defaults.includeRevisionsInExport
     }
 }
 

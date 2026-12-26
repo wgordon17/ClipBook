@@ -5,6 +5,15 @@ nonisolated extension GRDBHistoryStore {
     nonisolated enum AEADTable {
         static let clips = "clips"
         static let clipContents = "clip_contents"
+        static let clipRevisions = "clip_revisions"
+    }
+
+    /// The columns of `clip_revisions` that are sealed for a sensitive revision.
+    /// `clip_revision_blobs` is sealed on its own, by `HistoryCrypto.sealRevisionBlob`.
+    nonisolated enum ClipRevisionAEADColumn: String, Sendable {
+        case title
+        case preview
+        case integrity
     }
 
     nonisolated enum ClipAEADColumn: String, Sendable {
@@ -27,6 +36,7 @@ nonisolated extension GRDBHistoryStore {
     nonisolated enum SealedColumn: Sendable {
         case clip(ClipAEADColumn)
         case clipContent(ClipContentAEADColumn)
+        case clipRevision(ClipRevisionAEADColumn)
 
         var aadTable: String {
             switch self {
@@ -34,6 +44,8 @@ nonisolated extension GRDBHistoryStore {
                 return AEADTable.clips
             case .clipContent:
                 return AEADTable.clipContents
+            case .clipRevision:
+                return AEADTable.clipRevisions
             }
         }
 
@@ -43,12 +55,27 @@ nonisolated extension GRDBHistoryStore {
                 return column.rawValue
             case .clipContent(let column):
                 return column.rawValue
+            case .clipRevision(let column):
+                return column.rawValue
             }
         }
     }
 
-    // MARK: - Normalized v5 DDL
+    /// The columns the revision sidecar adds to `clips`, with the definition
+    /// each takes when added to an existing table.
+    static let revisionClipColumnDefinitions: [(name: String, definition: String)] = [
+        ("modifiedAt", "REAL"),
+        ("revisionCount", "INTEGER NOT NULL DEFAULT 0"),
+        ("hasSensitiveRevisions", "INTEGER NOT NULL DEFAULT 0"),
+        ("lastAction", "TEXT"),
+        ("lastTransformRawValue", "TEXT"),
+        ("confidentialContentKey", "BLOB"),
+    ]
 
+    // MARK: - Normalized DDL
+
+    /// Creates the current schema: the v5 tables, the revision columns on
+    /// `clips`, and the revision sidecar tables.
     static func createV5Schema(in db: Database) throws {
         try db.execute(sql: """
             CREATE TABLE IF NOT EXISTS tags (
@@ -90,7 +117,13 @@ nonisolated extension GRDBHistoryStore {
                 assetPath BLOB,
                 filePathsData BLOB NOT NULL,
                 linkPreviewData BLOB,
-                contentKey BLOB NOT NULL
+                contentKey BLOB NOT NULL,
+                modifiedAt REAL,
+                revisionCount INTEGER NOT NULL DEFAULT 0,
+                hasSensitiveRevisions INTEGER NOT NULL DEFAULT 0,
+                lastAction TEXT,
+                lastTransformRawValue TEXT,
+                confidentialContentKey BLOB
             );
 
             CREATE INDEX IF NOT EXISTS idx_clips_active_copiedAt
@@ -130,5 +163,62 @@ nonisolated extension GRDBHistoryStore {
                 value BLOB NOT NULL
             );
             """)
+        try createRevisionSidecarTables(in: db)
+    }
+
+    /// Creates the revision tables and their indexes. Safe to run on a store
+    /// that has them already.
+    static func createRevisionSidecarTables(in db: Database) throws {
+        try db.execute(sql: """
+            CREATE TABLE IF NOT EXISTS clip_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clipId TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL,
+                action TEXT,
+                transformRawValue TEXT,
+                createdAt REAL NOT NULL,
+                kind TEXT NOT NULL,
+                title BLOB,
+                byteSize INTEGER NOT NULL,
+                preview BLOB,
+                isSensitive INTEGER NOT NULL DEFAULT 0,
+                sensitivity TEXT,
+                isEncrypted INTEGER NOT NULL DEFAULT 0,
+                integrity BLOB,
+                expiresAt REAL,
+                confidentialContentKey BLOB,
+                textHash TEXT,
+                htmlHash TEXT,
+                rtfHash TEXT,
+                UNIQUE(clipId, sequence)
+            );
+
+            CREATE TABLE IF NOT EXISTS clip_revision_blobs (
+                hash TEXT PRIMARY KEY NOT NULL,
+                compression INTEGER NOT NULL,
+                isEncrypted INTEGER NOT NULL DEFAULT 0,
+                rawByteLength INTEGER NOT NULL,
+                bytes BLOB NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_clip_revisions_expiresAt
+                ON clip_revisions(expiresAt) WHERE expiresAt IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_clip_revisions_sensitive
+                ON clip_revisions(isSensitive) WHERE isSensitive = 1;
+            CREATE INDEX IF NOT EXISTS idx_clip_revisions_textHash
+                ON clip_revisions(textHash) WHERE textHash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_clip_revisions_htmlHash
+                ON clip_revisions(htmlHash) WHERE htmlHash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_clip_revisions_rtfHash
+                ON clip_revisions(rtfHash) WHERE rtfHash IS NOT NULL;
+            """)
+    }
+
+    /// Adds the revision columns that a `clips` table of an earlier version lacks.
+    static func addMissingRevisionClipColumns(in db: Database) throws {
+        let existing = Set(try db.columns(in: AEADTable.clips).map(\.name))
+        for column in revisionClipColumnDefinitions where !existing.contains(column.name) {
+            try db.execute(sql: "ALTER TABLE clips ADD COLUMN \(column.name) \(column.definition)")
+        }
     }
 }

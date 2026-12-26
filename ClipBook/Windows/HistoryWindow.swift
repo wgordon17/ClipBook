@@ -48,11 +48,13 @@ final class HistoryContentWindow: NSPanel {
   // in a screen share while the panel is hidden from it.
   override func beginSheet(_ sheetWindow: NSWindow, completionHandler handler: ((NSApplication.ModalResponse) -> Void)? = nil) {
     sheetWindow.setSharingTypeIncludingAttachedWindows(screenCaptureSharingType)
+    sheetWindow.allowsToolTipsWhenApplicationIsInactive = true
     super.beginSheet(sheetWindow, completionHandler: handler)
   }
 
   override func beginCriticalSheet(_ sheetWindow: NSWindow, completionHandler handler: ((NSApplication.ModalResponse) -> Void)? = nil) {
     sheetWindow.setSharingTypeIncludingAttachedWindows(screenCaptureSharingType)
+    sheetWindow.allowsToolTipsWhenApplicationIsInactive = true
     super.beginCriticalSheet(sheetWindow, completionHandler: handler)
   }
 

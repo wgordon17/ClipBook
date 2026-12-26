@@ -121,18 +121,22 @@ final class ImportExportArchiveFlowState: ObservableObject {
                 guard let self else { return }
                 switch result {
                 case .success(let exportResult):
+                    var message = L10n.string(
+                        "Exported %d items and %d tags to %@.",
+                        exportResult.itemCount,
+                        exportResult.tagCount,
+                        exportResult.url.lastPathComponent
+                    )
+                    if exportResult.leftOutRevisionHistory {
+                        message += " " + L10n.string(
+                            "The archive was saved without modification history because it was too large."
+                        )
+                    }
                     operationProgress = ArchiveOperationProgress(
                         kind: .exportArchive,
                         completedItemCount: exportResult.itemCount,
                         totalItemCount: exportResult.itemCount,
-                        result: .success(
-                            L10n.string(
-                                "Exported %d items and %d tags to %@.",
-                                exportResult.itemCount,
-                                exportResult.tagCount,
-                                exportResult.url.lastPathComponent
-                            )
-                        )
+                        result: .success(message)
                     )
                 case .failure(let error):
                     let message = PersistenceErrorLocalization.message(for: error)
@@ -269,13 +273,20 @@ struct ImportExportSettingsView: View {
 
                 SettingsRow(
                     title: L10n.string("Export history and tags"),
-                    description: L10n.string("Create a ClipBook archive containing history items, tags, and copied image assets.")
+                    description: L10n.string("Create a compressed ClipBook archive containing history items, tags, and copied image assets.")
                 ) {
                     Button(L10n.string("Export...")) {
                         flowState.exportArchive(coordinator: coordinator, itemCount: model.items.count)
                     }
                     .disabled(areArchiveControlsDisabled)
                 }
+
+                SettingsToggle(
+                    title: L10n.string("Include item modification history"),
+                    description: L10n.string("Export each modified item's original version and saved non-sensitive revisions so they can still be reverted after importing."),
+                    isOn: $model.forkPreferences.includeRevisionsInExport
+                )
+                .disabled(areArchiveControlsDisabled)
             }
 
             SettingsSectionGroup(L10n.string("Import")) {

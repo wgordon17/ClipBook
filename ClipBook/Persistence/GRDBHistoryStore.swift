@@ -4,7 +4,9 @@ import GRDB
 import os
 
 nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
-    static let currentSchemaVersion = 5
+    static let currentSchemaVersion = 6
+    /// The first version whose layout carries `store_metadata`.
+    static let minimumStoreSchemaVersion = 5
     static let keyVerifierMetadataKey = "key_verifier_v1"
     /// The last `user_version` of the legacy `clips.payload` layout whose row format this store knows.
     static let highestKnownLegacySchemaVersion = 4
@@ -215,8 +217,10 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
             if (isTrashed && shouldEncrypt)
                 || (hasDetectedOCRSecret && !existing.isKeptByUser && sensitiveContentLifetime == Self.dontSaveContentLifetime) {
+                let candidateBlobHashes = try self.collectRevisionBlobHashes(in: db, clipIDStrings: [id.uuidString])
                 let deleteStmt = try db.cachedStatement(sql: "DELETE FROM clips WHERE id = ?")
                 try deleteStmt.execute(arguments: [id.uuidString])
+                try self.garbageCollectRevisionBlobs(in: db, candidateHashes: candidateBlobHashes)
                 self.markNeedsFreePageRelease()
                 if let assetPath = existing.assetPath {
                     let assetURL = URL(fileURLWithPath: assetPath, isDirectory: false)
@@ -252,7 +256,8 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     // MARK: - HistoryStore Queries & Mutations
 
-    private static let clipBatchSelectClause = "SELECT c.* FROM clips c"
+    static let clipBatchSelectClause = "SELECT c.* FROM clips c"
+    static let activeItemsWhereAndOrderSQL = "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC"
     private static let clipBatchWithBodySelectClause =
         "SELECT c.*, cc.text AS bodyText, cc.qrCodeText AS bodyQRCodeText FROM clips c LEFT JOIN clip_contents cc ON cc.clipId = c.id"
 
@@ -344,7 +349,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             let tagAttachments = try self.fetchTagAttachments(in: db, trashedFilter: false)
             return try self.fetchBatchedCursorItems(
                 in: db,
-                whereAndOrderSQL: "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC",
+                whereAndOrderSQL: Self.activeItemsWhereAndOrderSQL,
                 tagAttachments: tagAttachments,
                 keys: keys
             )
@@ -489,7 +494,8 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                     existingItem.copySequenceID = item.copySequenceID
                     existingItem.copySequenceOrder = item.copySequenceOrder
                 }
-                if existingItem.sensitivity == nil && item.sensitivity == .sensitive {
+                let raisedToSensitive = existingItem.sensitivity == nil && item.sensitivity == .sensitive
+                if raisedToSensitive {
                     existingItem.sensitivity = .sensitive
                 }
                 existingItem.copyCount += 1
@@ -528,6 +534,13 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                     qrCodeText: existingItem.qrCodeText
                 )
 
+                // An item that becomes sensitive through a copy seals the
+                // revisions it holds in the clear, as marking it does. A clip
+                // brought back from the Trash keeps its revisions, as Put Back
+                // does.
+                if raisedToSensitive {
+                    try self.markRevisionsSensitiveInTransaction(in: db, clipID: existingItem.id, keys: keys)
+                }
                 let saved = try self.persistUpsert(
                     in: db,
                     item: existingItem,
@@ -563,6 +576,11 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                 keys: keys,
                 assetMode: .nonDestructiveEncryptedStaging
             )
+            // A sensitive item holds no revision in the clear, whatever the row
+            // it replaced held.
+            if item.sensitivity == .sensitive {
+                try self.markRevisionsSensitiveInTransaction(in: db, clipID: item.id, keys: keys)
+            }
         }
     }
 
@@ -588,17 +606,50 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                 return nil
             }
 
-            if sensitivity == .notSensitive && existing.sensitivity == nil {
-                existing.expiresAt = nil
-            }
-            existing.sensitivity = sensitivity
+            let previousSensitivity = existing.sensitivity
+            let storedConfidentialContentKey = try Self.storedRevisionHeaderValues(
+                in: db,
+                idString: id.uuidString
+            ).confidentialContentKey
 
-            return try self.persistUpsert(
+            // Marking the item sensitive seals the revisions it holds in the
+            // clear first, so none is left readable under the new setting.
+            if sensitivity == .sensitive {
+                try self.markRevisionsSensitiveInTransaction(in: db, clipID: id, keys: keys)
+            }
+
+            existing.sensitivity = sensitivity
+            var confidentialContentKey: Data?
+            if sensitivity == .sensitive {
+                confidentialContentKey = previousSensitivity == .sensitive
+                    ? (storedConfidentialContentKey ?? Self.confidentialContentKey(for: existing, keys: keys))
+                    : Self.confidentialContentKey(for: existing, keys: keys)
+            }
+            if sensitivity == .notSensitive {
+                if previousSensitivity == nil {
+                    existing.expiresAt = nil
+                } else if previousSensitivity == .sensitive,
+                          try self.hasReplacedConfidentialPayload(
+                              in: db,
+                              item: existing,
+                              storedKey: storedConfidentialContentKey,
+                              keys: keys
+                          ) {
+                    existing.expiresAt = nil
+                }
+            }
+
+            let saved = try self.persistUpsert(
                 in: db,
                 item: existing,
                 keys: keys,
                 assetMode: .reconcileManagedAssets
             )
+            try db.execute(
+                sql: "UPDATE clips SET confidentialContentKey = ? WHERE id = ?",
+                arguments: [confidentialContentKey, id.uuidString]
+            )
+            return saved
         }
     }
 
@@ -755,8 +806,10 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     func delete(_ id: UUID) throws {
         try withWrite { db, _ in
+            let candidateBlobHashes = try self.collectRevisionBlobHashes(in: db, clipIDStrings: [id.uuidString])
             let stmt = try db.cachedStatement(sql: "DELETE FROM clips WHERE id = ?")
             try stmt.execute(arguments: [id.uuidString])
+            try self.garbageCollectRevisionBlobs(in: db, candidateHashes: candidateBlobHashes)
             self.recordSVGMembershipRemoval(id)
             self.markNeedsFreePageRelease()
         }
@@ -767,10 +820,12 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             return
         }
         try withWrite { db, _ in
+            let candidateBlobHashes = try self.collectRevisionBlobHashes(in: db, clipIDStrings: ids.map(\.uuidString))
             let stmt = try db.cachedStatement(sql: "DELETE FROM clips WHERE id = ?")
             for id in ids {
                 try stmt.execute(arguments: [id.uuidString])
             }
+            try self.garbageCollectRevisionBlobs(in: db, candidateHashes: candidateBlobHashes)
             self.recordSVGMembershipRemovals(ids)
             self.markNeedsFreePageRelease()
         }
@@ -782,6 +837,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                 .compactMap(UUID.init(uuidString:))
             let allRemovedSVGIDs = Array(Set(svgIDs).union(self.knownSVGClipIDs.withLock { $0 }))
             try db.execute(sql: "DELETE FROM clips")
+            try self.deleteAllRevisionBlobs(in: db)
             self.recordSVGMembershipRemovals(allRemovedSVGIDs)
             self.writeAssetContext.withLock {
                 $0.purgeOwnerSVGRenderingsOnCommit = true
@@ -813,6 +869,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
                    ))
                 """)
             if db.changesCount > 0 {
+                try self.garbageCollectRevisionBlobs(in: db, candidateHashes: nil)
                 self.recordSVGMembershipRemovals(svgIDs)
                 self.markNeedsFreePageRelease()
             }
@@ -921,10 +978,13 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     func nextExpiryDate() throws -> Date? {
         try withRead { db, _ in
-            guard let minTimestamp = try Double.fetchOne(
-                db,
-                sql: "SELECT MIN(expiresAt) FROM clips WHERE expiresAt IS NOT NULL"
-            ) else {
+            guard let minTimestamp = try Double.fetchOne(db, sql: """
+                SELECT MIN(expiresAt) FROM (
+                    SELECT MIN(expiresAt) AS expiresAt FROM clips WHERE expiresAt IS NOT NULL
+                    UNION ALL
+                    SELECT MIN(expiresAt) AS expiresAt FROM clip_revisions WHERE expiresAt IS NOT NULL
+                )
+                """) else {
                 return nil
             }
             return Date(timeIntervalSince1970: minTimestamp)
@@ -1207,7 +1267,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             let tagAttachments = try self.fetchTagAttachments(in: db, trashedFilter: false)
             return try self.fetchBatchedCursorItems(
                 in: db,
-                whereAndOrderSQL: "WHERE c.deletedAt IS NULL ORDER BY c.copiedAt DESC",
+                whereAndOrderSQL: Self.activeItemsWhereAndOrderSQL,
                 tagAttachments: tagAttachments,
                 hydratesBody: true,
                 keys: keys,
@@ -1238,7 +1298,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
 
     // MARK: - Write & Reconcile Helpers
 
-    private enum AssetPersistenceMode {
+    enum AssetPersistenceMode {
         case nonDestructiveEncryptedStaging
         case reconcileManagedAssets
     }
@@ -1414,6 +1474,10 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
     private static let selectExistingBodyAndFormattingSQL =
         "SELECT text, qrCodeText, rtf, html FROM clip_contents WHERE clipId = ? LIMIT 1"
 
+    // The revision columns (modifiedAt, revisionCount, hasSensitiveRevisions,
+    // lastAction, lastTransformRawValue, confidentialContentKey) are set when a
+    // row is inserted and left out of the update, so a write of the item that
+    // is not a revision change never overwrites them.
     private static let upsertClipSQL = """
         INSERT INTO clips (
             id, kind, copiedAt, firstCopiedAt, deletedAt, expiresAt,
@@ -1423,7 +1487,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             containsPreviewSecret, containsRestSecret, hasRecognizedText,
             hasQRCodeText, isSVGText, hasFormatting, htmlDigest, imageDigest,
             imageWidth, imageHeight, assetPath, filePathsData, linkPreviewData,
-            contentKey
+            contentKey, confidentialContentKey
         ) VALUES (
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
@@ -1432,7 +1496,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
-            ?
+            ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind,
@@ -1508,7 +1572,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
         var linkPreview: LinkPreviewDetails? = nil
     }
 
-    private func persistUpsert(
+    func persistUpsert(
         in db: Database,
         item: ClipboardItem,
         keys: ClipBookDerivedKeys,
@@ -1581,12 +1645,19 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
         )
 
         try Self.replaceClipTagAssociations(in: db, clipIDString: idString, item: workingItem)
+        try Self.ensureConfidentialContentKey(in: db, item: workingItem, keys: keys)
         recordUpsertPostWriteSideEffects(
             for: workingItem,
             existing: existingSnapshot,
             shouldEncrypt: shouldEncrypt
         )
 
+        let storedRevisions = try Self.storedRevisionMetadata(in: db, idString: idString)
+        workingItem.setRevisionMetadata(
+            modifiedAt: storedRevisions.modifiedAt,
+            revisionCount: storedRevisions.revisionCount,
+            hasSensitiveRevisions: storedRevisions.hasSensitiveRevisions
+        )
         workingItem.storedContentKey = hmacKey
         workingItem.isStoredEncrypted = shouldEncrypt
         return workingItem
@@ -1952,6 +2023,7 @@ nonisolated final class GRDBHistoryStore: HistoryStore, Sendable {
             filePathsBlob,
             linkPreviewBlob,
             contentKeyBlob,
+            confidentialContentKeyForInsert(of: item, keys: keys),
         ]
 
         let stmt = try db.cachedStatement(sql: upsertClipSQL)

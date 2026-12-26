@@ -33,6 +33,18 @@ struct StorageSettingsView: View {
     }
 
     SettingsSectionGroup() {
+      PickerRow(title: L10n.string("Modification history"), description: L10n.string("Keep the original copied content and recent edits, transforms, renames, and merges so items can be reverted.")) {
+        Picker(L10n.string("Modification history"), selection: revisionHistoryLimit) {
+          ForEach(RevisionHistoryLimit.presetOptions, id: \.self) { option in
+            Text(RevisionHistoryLimit(rawValue: option).title).tag(option)
+          }
+        }
+        .labelsHidden()
+        .disabled(model.storeLockState != .unlocked)
+      }
+    }
+
+    SettingsSectionGroup() {
       PickerRow(title: L10n.string("Keep deleted items in Trash"), description: L10n.string("Deleted items can be put back until this period ends. Type Trash in the search field to see them.")) {
         Picker(L10n.string("Keep deleted items in Trash"), selection: trashRetentionDays) {
           ForEach(AppPreferences.trashRetentionDayOptions, id: \.self) { days in
@@ -58,6 +70,20 @@ struct StorageSettingsView: View {
       SettingsToggle(title: L10n.string("Clear history on quit"), description: L10n.string("Delete unprotected items when ClipBook quits."), isOn: $model.preferences.clearHistoryOnQuit)
       SettingsToggle(title: L10n.string("Clear history after Mac reboot"), description: L10n.string("Delete unprotected items after a system restart."), isOn: $model.preferences.clearHistoryOnReboot)
     }
+  }
+
+  private var revisionHistoryLimit: Binding<Int> {
+    Self.revisionHistoryLimitBinding(model: model, coordinator: coordinator)
+  }
+
+  // The coordinator applies the limit, asking before it deletes saved versions.
+  // The stored preference is not assigned here, so cancelling the question
+  // leaves the previous limit in place.
+  static func revisionHistoryLimitBinding(model: AppModel, coordinator: AppCoordinator) -> Binding<Int> {
+    Binding(
+      get: { model.forkPreferences.revisionHistoryLimit },
+      set: { coordinator.setRevisionHistoryLimit($0) }
+    )
   }
 
   // A shorter period deletes the items that have been in the Trash longer,

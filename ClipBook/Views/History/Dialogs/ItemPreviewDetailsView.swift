@@ -659,6 +659,9 @@ final class ItemPreviewDetailsView: NSView {
       fields.append(Field(title: L10n.string("First Copied"), value: firstCopyDate))
       fields.append(Field(title: L10n.string("Last Copied"), value: lastCopyDate))
     }
+    if let modifiedAt = item.modifiedAt {
+      fields.append(Field(title: L10n.string("Modified"), value: dateString(modifiedAt)))
+    }
     fields.append(
       Field(title: L10n.string("Copies"), value: numberString(item.copyCount + 1))
     )

@@ -9,6 +9,16 @@ enum PersistenceErrorLocalization {
         if let archiveError = error as? ClipBookArchiveError {
             return archiveMessage(for: archiveError)
         }
+        if let codecError = error as? RevisionBlobCodecError {
+            switch codecError {
+            case .outputLimitExceeded:
+                return L10n.string("This item is too large to keep a saved version of it.")
+            case .corruptedData, .lengthMismatch, .checksumMismatch:
+                // A saved version whose body cannot be read back is protected
+                // history data that does not verify.
+                return historyStoreMessage(for: .authenticationFailed)
+            }
+        }
         return error.localizedDescription
     }
 
@@ -53,6 +63,8 @@ enum PersistenceErrorLocalization {
             return L10n.string("The archive encryption passphrase or key derivation parameters are invalid.")
         case .migrationFailed(let message):
             return L10n.string("Unable to migrate the history database: %@", message)
+        case .requiresSensitiveConfirmation:
+            return L10n.string("This change needs confirmation because the item holds sensitive content.")
         }
     }
 
@@ -91,6 +103,10 @@ enum PersistenceErrorLocalization {
             return L10n.string("The encrypted ClipBook archive is damaged or was modified (%@).", detail)
         case .invalidKeyParameters:
             return L10n.string("The archive encryption parameters are invalid or unsupported.")
+        case .corruptedArchive:
+            return L10n.string("The archive is damaged or cannot be read.")
+        case .archiveLimitExceeded:
+            return L10n.string("The archive exceeds the maximum supported size.")
         }
     }
 }

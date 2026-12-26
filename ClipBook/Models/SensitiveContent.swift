@@ -265,7 +265,7 @@ nonisolated enum SensitiveContent {
         }
     }
 
-    private static func containsSecretAtRest(in text: String?, detectsPasswordLikeText: Bool) -> Bool {
+    static func containsSecretAtRest(in text: String?, detectsPasswordLikeText: Bool) -> Bool {
         guard let text, !text.isEmpty else {
             return false
         }

@@ -108,6 +108,102 @@ nonisolated protocol HistoryStore: Sendable {
     /// Rolls back and rethrows if `body` throws. Nested calls join the
     /// enclosing transaction.
     func performInTransaction(_ body: () throws -> Void) throws
+
+    /// The revisions kept for the item, the latest first, read without opening
+    /// any revision body. A sensitive revision comes back masked, with no title
+    /// or preview.
+    func fetchRevisions(for clipID: UUID) throws -> [ClipboardRevisionSummary]
+    /// The header of the item as it is stored, or nil when it is not in the
+    /// history, which includes the Trash.
+    func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem?
+
+    /// Changes the item with `mutate` and, under `limit`, records the state it
+    /// had before as a revision, all in one transaction. `mutate` runs inside
+    /// that transaction, so it must not touch anything outside the item.
+    /// Returns nil when the item is not in the history, and `.unchanged` when
+    /// `mutate` left the title, kind, text and formatting as they were.
+    /// `marksConfidentialContent` makes the result count as new confidential
+    /// content of a sensitive item, so its expiry is kept.
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        convertingExternalAssets: Bool,
+        marksConfidentialContent: Bool,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome?
+    /// Whether the item's text, HTML or RTF is larger than a revision can hold,
+    /// so that a change to it, or a revert of it, could not be recorded. Read
+    /// from the sizes stored, without opening any body. It is false when there
+    /// is no such item.
+    func holdsBodyTooLargeToRecord(for clipID: UUID) throws -> Bool
+    /// Puts the item back in the state of the revision at `targetSequence`, and
+    /// removes that revision and every later one. Returns the state the item
+    /// had and the revisions removed, so the revert can be undone, or nil when
+    /// the item is not in the history or has no such revision. A later revision
+    /// that cannot be read is removed too and is not among those returned. The
+    /// state the item had is nil when its body is too large to keep, and then
+    /// the revert cannot be undone.
+    func revert(
+        clipID: UUID,
+        toSequence targetSequence: Int,
+        convertingExternalAssets: Bool
+    ) throws -> RevisionRevertResult?
+    /// Puts an item back in the state a session's undo or redo holds. Returns
+    /// nil when the item is not in the history, or when it is no longer in the
+    /// state the request expects, which leaves it unchanged.
+    func restoreMutationState(
+        _ request: ClipboardRevisionRestoreRequest,
+        convertingExternalAssets: Bool
+    ) throws -> ClipboardItem?
+    /// The item, and its revisions when asked, as one consistent read, for
+    /// exporting. Returns nil when the item is in the Trash or expires.
+    func fetchExportableItemBundle(
+        id clipID: UUID,
+        includesRevisions: Bool
+    ) throws -> ExportableItemBundle?
+
+    /// Deletes the revisions of the item, and returns the state it had and the
+    /// revisions deleted, so the clearing can be undone. With
+    /// `hydratingSnapshots` the revisions are read first, which is refused with
+    /// `HistoryStoreError.requiresSensitiveConfirmation`, deleting nothing,
+    /// when any of them is sensitive. Without it nothing is read, so a
+    /// sensitive revision is never opened, and no revision is returned.
+    /// Returns nil when there is no such item.
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> RevisionClearResult?
+    /// Makes the revisions of the items keep until they are deleted, and
+    /// returns the headers of the items that had revisions that expired.
+    func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem]
+    /// Whether any item keeps a revision that holds sensitive content.
+    func hasAnySensitiveRevisions() throws -> Bool
+    /// The items among `clipIDs` that keep a revision holding sensitive content,
+    /// read from the store rather than from an item's cached header.
+    func clipIDsHoldingSensitiveRevisions(among clipIDs: Set<UUID>) throws -> Set<UUID>
+    /// Whether any item keeps more revisions after its original than `limit` allows.
+    func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool
+    /// The most revisions after the original any item keeps.
+    func maxStoredIntermediateRevisions() throws -> Int
+    /// Deletes the revisions `limit` does not keep, from the items in the
+    /// history and in the Trash alike, and returns the headers of the items
+    /// that lost any. No limit but `.off` deletes an original.
+    func pruneRevisions(to limit: RevisionHistoryLimit) throws -> [ClipboardItem]
+    /// Deletes the sensitive revisions of the items, or of every item when
+    /// `clipIDs` is nil, and returns the headers of the items that lost any.
+    func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem]
+    /// Deletes the revisions that expired by `date`, never the item, and
+    /// returns the headers of the items that lost any.
+    func purgeExpiredRevisions(by date: Date) throws -> [ClipboardItem]
+    /// Replaces all revisions of the item, in the history or in the Trash,
+    /// with the given ones, the first of which becomes the original.
+    func replaceRevisions(
+        _ revisions: [ClipboardRevisionSnapshot],
+        for clipID: UUID,
+        modifiedAt: Date?,
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    ) throws -> ClipboardItem?
 }
 
 nonisolated extension HistoryStore {
@@ -147,5 +243,26 @@ nonisolated extension HistoryStore {
     @discardableResult
     func saveAndReconcileItem(_ item: ClipboardItem) throws -> ClipboardItem {
         try saveAndReconcileItem(item, convertingExternalAssets: true)
+    }
+
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        marksConfidentialContent: Bool = false,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome? {
+        try applyTrackedMutation(
+            to: clipID,
+            action: action,
+            transformRawValue: transformRawValue,
+            limit: limit,
+            modifiedAt: modifiedAt,
+            convertingExternalAssets: true,
+            marksConfidentialContent: marksConfidentialContent,
+            mutating: mutate
+        )
     }
 }
