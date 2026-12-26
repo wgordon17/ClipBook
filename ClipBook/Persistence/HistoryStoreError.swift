@@ -17,6 +17,9 @@ nonisolated enum HistoryStoreError: LocalizedError, Equatable, Sendable {
     case authenticationFailed
     case invalidArchiveKeyParameters
     case migrationFailed(String)
+    /// The change needs the user's confirmation because it would read content
+    /// the item holds as sensitive.
+    case requiresSensitiveConfirmation
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +48,8 @@ nonisolated enum HistoryStoreError: LocalizedError, Equatable, Sendable {
             "The archive encryption passphrase or key derivation parameters are invalid."
         case .migrationFailed(let message):
             "Unable to migrate the history database: \(message)"
+        case .requiresSensitiveConfirmation:
+            "This change needs confirmation because the item holds sensitive content."
         }
     }
 }

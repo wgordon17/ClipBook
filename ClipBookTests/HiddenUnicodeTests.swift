@@ -652,7 +652,7 @@ enum HiddenUnicodeTests {
     }
 
     @Suite(.serialized)
-    struct PerformanceTests {
+    nonisolated struct PerformanceTests {
         private static func seconds(_ duration: Duration) -> Double {
             Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
         }
@@ -677,7 +677,8 @@ enum HiddenUnicodeTests {
         }
 
         @Test
-        func cjkScanScalesLinearly() {
+        @concurrent
+        func cjkScanScalesLinearly() async {
             // 100k vs 400k units keeps the small side well above the 1 ms ratio floor.
             let small = Self.cjkInput(chunks: 100)
             let large = Self.cjkInput(chunks: 400)
@@ -708,12 +709,9 @@ enum HiddenUnicodeTests {
             #expect(elapsed < .milliseconds(500))
         }
 
-        @MainActor
         @Test
-        func nineMegabyteCapScalesLinearlyAndCacheHitDoesNotRescan() {
-            HiddenUnicodeCache.removeAll()
-            defer { HiddenUnicodeCache.removeAll() }
-
+        @concurrent
+        func nineMegabyteCapScalesLinearly() async {
             let prefix = String(repeating: "a", count: 8_388_000)
             let middle = "\u{2067}" + String(repeating: "a", count: 111_999)
             let suffix = "\u{200B}" + String(repeating: "a", count: 499_999)
@@ -742,7 +740,16 @@ enum HiddenUnicodeTests {
             // The cap (8,388,608 units) bounds the large scan to about 3.7x the quarter scan when linear.
             let ratio = Self.seconds(scanElapsed) / max(Self.seconds(quarterElapsed), 0.001)
             #expect(ratio < Self.maxLinearityRatio, "4x input took \(ratio)x longer")
+        }
 
+        @MainActor
+        @Test
+        func largeItemCacheHitDoesNotRescan() {
+            HiddenUnicodeCache.removeAll()
+            defer { HiddenUnicodeCache.removeAll() }
+
+            // Past the 262,144 units above which a report is kept in the cache for large items.
+            let input = String(repeating: "a", count: 300_000) + "\u{200B}"
             let item = ClipboardItem.fixture(kind: .text, text: input)
             #if DEBUG
             let beforeFirst = HiddenUnicodeCache.scannedUTF16UnitsForTesting
@@ -1925,16 +1932,17 @@ extension SharedProcessStateTests {
             HiddenUnicodeCache.removeAll()
             let row = HistoryItemRowTextView(frame: NSRect(x: 0, y: 0, width: 480, height: HistoryRow.height))
 
-            let threeMillionText = String(repeating: "a", count: 2_500_000) + "\u{200B}" + String(repeating: "b", count: 499_999)
-            let threeMillionItem = ClipboardItem.fixture(kind: .text, text: threeMillionText)
+            // Both texts are past the 262,144 units above which a report is kept in the cache for large items.
+            let largeText = String(repeating: "a", count: 250_000) + "\u{200B}" + String(repeating: "b", count: 49_999)
+            let largeItem = ClipboardItem.fixture(kind: .text, text: largeText)
             #expect(TestSupport.expectsCacheHit(
-                prime: { row.configureForTest(item: threeMillionItem) },
-                probe: { row.configureForTest(item: threeMillionItem) }
+                prime: { row.configureForTest(item: largeItem) },
+                probe: { row.configureForTest(item: largeItem) }
             ))
 
             let vsItem = ClipboardItem.fixture(
                 kind: .text,
-                text: "a" + String(repeating: "\u{E0100}", count: 4_000_000)
+                text: "a" + String(repeating: "\u{E0100}", count: 150_000)
             )
             #expect(TestSupport.expectsCacheHit(
                 prime: { row.configureForTest(item: vsItem) },
@@ -2032,7 +2040,8 @@ extension SharedProcessStateTests {
         }
 
         @Test
-        func leadingWhitespacePaddingDoesNotBypassHomoglyphOrLinkURLCap() {
+        @concurrent
+        func leadingWhitespacePaddingDoesNotBypassHomoglyphOrLinkURLCap() async {
             let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
             let paddedHomoglyph = String(repeating: " ", count: 8_388_608) + "https://p\u{0430}ypal.com"
             let report = HiddenUnicode.scan(paddedHomoglyph, context: enContext)
@@ -2049,7 +2058,8 @@ extension SharedProcessStateTests {
         }
 
         @Test
-        func schemeFormHostsBeyondHomoglyphWindowAreScannedUpToCap() {
+        @concurrent
+        func schemeFormHostsBeyondHomoglyphWindowAreScannedUpToCap() async {
             let enContext = HiddenUnicodeContext.make(languageIdentifiers: ["en"])
             let filler = String(repeating: "a", count: 250_000)
 

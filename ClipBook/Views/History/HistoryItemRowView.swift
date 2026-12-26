@@ -1257,6 +1257,7 @@ class HistoryItemRowView: NSTableCellView {
   private let accessoryControlsView = NSStackView()
   private var sensitiveContentButton: NSButton?
   private var expiryIndicatorView: ExpiryIndicatorView?
+  private(set) var modifiedIndicatorView: ModifiedIndicatorView?
   private var tagIconsView: NSStackView?
   private var tagIconViews: [NSImageView] = []
   private var favoriteView: NSImageView?
@@ -1309,6 +1310,15 @@ class HistoryItemRowView: NSTableCellView {
       rowStackTrailingConstraint?.constant = -max(0, inset - trailingOffset)
     }
     super.layout()
+  }
+
+  // A reused cell never shows the previous item's modified pencil, even before it is
+  // configured again.
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    modifiedIndicatorView?.state = nil
+    measuredAccessoryControlsWidth = nil
+    accessoryControlsView.isHidden = !hasVisibleNonQuickPasteAccessoryControls && quickPasteField.isHidden
   }
 
   func configure(
@@ -1948,6 +1958,7 @@ class HistoryItemRowView: NSTableCellView {
     guard isMasked || hasVisibleAccessoryControls(item: item, quickPasteIndex: quickPasteIndex) else {
       sensitiveContentButton?.isHidden = true
       expiryIndicatorView?.expiresAt = nil
+      modifiedIndicatorView?.state = nil
       tagIconsView?.isHidden = true
       favoriteView?.isHidden = true
       if !quickPasteField.isHidden {
@@ -1975,6 +1986,11 @@ class HistoryItemRowView: NSTableCellView {
       ensureExpiryIndicatorView().expiresAt = expiresAt
     } else if let expiryIndicatorView, expiryIndicatorView.expiresAt != nil {
       expiryIndicatorView.expiresAt = nil
+    }
+    if let modifiedAt = item.modifiedAt {
+      ensureModifiedIndicatorView().state = (modifiedAt, item.revisionCount ?? 0)
+    } else if let modifiedIndicatorView, modifiedIndicatorView.state != nil {
+      modifiedIndicatorView.state = nil
     }
     configureTagIcons()
     if item.isFavorite {
@@ -2086,9 +2102,20 @@ class HistoryItemRowView: NSTableCellView {
     stack.setContentHuggingPriority(.required, for: .horizontal)
     stack.setContentCompressionResistancePriority(.required, for: .horizontal)
     tagIconsView = stack
-    let index = [sensitiveContentButton as NSView?, expiryIndicatorView].compactMap { $0 }.count
+    let index = [sensitiveContentButton as NSView?, expiryIndicatorView, modifiedIndicatorView].compactMap { $0 }.count
     accessoryControlsView.insertArrangedSubview(stack, at: index)
     return stack
+  }
+
+  private func ensureModifiedIndicatorView() -> ModifiedIndicatorView {
+    if let modifiedIndicatorView {
+      return modifiedIndicatorView
+    }
+    let indicator = ModifiedIndicatorView()
+    modifiedIndicatorView = indicator
+    let index = [sensitiveContentButton as NSView?, expiryIndicatorView].compactMap { $0 }.count
+    accessoryControlsView.insertArrangedSubview(indicator, at: index)
+    return indicator
   }
 
   private func ensureExpiryIndicatorView() -> ExpiryIndicatorView {
@@ -2171,12 +2198,13 @@ class HistoryItemRowView: NSTableCellView {
   }
 
   private func hasVisibleAccessoryControls(item: ClipboardItem, quickPasteIndex: Int?) -> Bool {
-    item.isFavorite || item.expiresAt != nil || quickPasteIndex != nil || !itemTags.isEmpty || item.hasSourceApp
+    item.isFavorite || item.expiresAt != nil || item.isModified || quickPasteIndex != nil || !itemTags.isEmpty || item.hasSourceApp
   }
 
   private var hasVisibleNonQuickPasteAccessoryControls: Bool {
     (sensitiveContentButton?.isHidden == false)
       || (expiryIndicatorView?.isHidden == false)
+      || (modifiedIndicatorView?.isHidden == false)
       || (tagIconsView?.isHidden == false)
       || (favoriteView?.isHidden == false)
       || !sourceAppIconView.isHidden

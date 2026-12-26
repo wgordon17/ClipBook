@@ -62,6 +62,8 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
         var suppressBrowserURLOnLoadingContent = false
         var resolvedBrowserURLsOnLoadingContent: [URL] = []
         var fetchItemOverride: (@Sendable (ClipboardKind, String, String?) -> ClipboardItem?)?
+        var pruneRevisionsError: (any Error)?
+        var nextExpiryDateError: (any Error)?
     }
 
     let base: GRDBHistoryStore
@@ -99,6 +101,18 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     var suppressBrowserURLOnLoadingContent: Bool {
         get { state.withLock { $0.suppressBrowserURLOnLoadingContent } }
         set { state.withLock { $0.suppressBrowserURLOnLoadingContent = newValue } }
+    }
+
+    /// An error `pruneRevisions(to:)` throws instead of pruning, until it is set to nil.
+    var pruneRevisionsError: (any Error)? {
+        get { state.withLock { $0.pruneRevisionsError } }
+        set { state.withLock { $0.pruneRevisionsError = newValue } }
+    }
+
+    /// An error `nextExpiryDate()` throws instead of answering, until it is set to nil.
+    var nextExpiryDateError: (any Error)? {
+        get { state.withLock { $0.nextExpiryDateError } }
+        set { state.withLock { $0.nextExpiryDateError = newValue } }
     }
 
     func resetRecordedCalls() {
@@ -204,7 +218,12 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     }
     func fetchItems(expiredBy policy: HistoryRetentionPolicy) throws -> [ClipboardItem] { try base.fetchItems(expiredBy: policy) }
     func fetchItems(expiringBy date: Date) throws -> [ClipboardItem] { try base.fetchItems(expiringBy: date) }
-    func nextExpiryDate() throws -> Date? { try base.nextExpiryDate() }
+    func nextExpiryDate() throws -> Date? {
+        if let error = state.withLock({ $0.nextExpiryDateError }) {
+            throw error
+        }
+        return try base.nextExpiryDate()
+    }
     var fetchItemOverride: (@Sendable (ClipboardKind, String, String?) -> ClipboardItem?)? {
         get { state.withLock { $0.fetchItemOverride } }
         set { state.withLock { $0.fetchItemOverride = newValue } }
@@ -255,6 +274,121 @@ nonisolated final class SpyHistoryStore: HistoryStore, @unchecked Sendable {
     func performInTransaction(_ body: () throws -> Void) throws {
         try base.performInTransaction(body)
     }
+
+    func fetchRevisions(for clipID: UUID) throws -> [ClipboardRevisionSummary] {
+        try base.fetchRevisions(for: clipID)
+    }
+
+    func fetchActiveItemHeader(id clipID: UUID) throws -> ClipboardItem? {
+        try base.fetchActiveItemHeader(id: clipID)
+    }
+
+    func applyTrackedMutation(
+        to clipID: UUID,
+        action: ClipboardModificationAction,
+        transformRawValue: String?,
+        limit: RevisionHistoryLimit,
+        modifiedAt: Date,
+        convertingExternalAssets: Bool,
+        marksConfidentialContent: Bool,
+        mutating mutate: (inout ClipboardItem) throws -> Void
+    ) throws -> ClipMutationOutcome? {
+        try base.applyTrackedMutation(
+            to: clipID,
+            action: action,
+            transformRawValue: transformRawValue,
+            limit: limit,
+            modifiedAt: modifiedAt,
+            convertingExternalAssets: convertingExternalAssets,
+            marksConfidentialContent: marksConfidentialContent,
+            mutating: mutate
+        )
+    }
+
+    func holdsBodyTooLargeToRecord(for clipID: UUID) throws -> Bool {
+        try base.holdsBodyTooLargeToRecord(for: clipID)
+    }
+
+    func revert(
+        clipID: UUID,
+        toSequence targetSequence: Int,
+        convertingExternalAssets: Bool
+    ) throws -> RevisionRevertResult? {
+        try base.revert(
+            clipID: clipID,
+            toSequence: targetSequence,
+            convertingExternalAssets: convertingExternalAssets
+        )
+    }
+
+    func restoreMutationState(
+        _ request: ClipboardRevisionRestoreRequest,
+        convertingExternalAssets: Bool
+    ) throws -> ClipboardItem? {
+        try base.restoreMutationState(request, convertingExternalAssets: convertingExternalAssets)
+    }
+
+    func fetchExportableItemBundle(
+        id clipID: UUID,
+        includesRevisions: Bool
+    ) throws -> ExportableItemBundle? {
+        try base.fetchExportableItemBundle(id: clipID, includesRevisions: includesRevisions)
+    }
+
+    func clearRevisions(for clipID: UUID, hydratingSnapshots: Bool) throws -> RevisionClearResult? {
+        try base.clearRevisions(for: clipID, hydratingSnapshots: hydratingSnapshots)
+    }
+
+    func clearRevisionExpiries(for clipIDs: [UUID]) throws -> [ClipboardItem] {
+        try base.clearRevisionExpiries(for: clipIDs)
+    }
+
+    func hasAnySensitiveRevisions() throws -> Bool {
+        try base.hasAnySensitiveRevisions()
+    }
+
+    func clipIDsHoldingSensitiveRevisions(among clipIDs: Set<UUID>) throws -> Set<UUID> {
+        try base.clipIDsHoldingSensitiveRevisions(among: clipIDs)
+    }
+
+    func hasRevisionsExceeding(limit: RevisionHistoryLimit) throws -> Bool {
+        try base.hasRevisionsExceeding(limit: limit)
+    }
+
+    func maxStoredIntermediateRevisions() throws -> Int {
+        try base.maxStoredIntermediateRevisions()
+    }
+
+    func pruneRevisions(to limit: RevisionHistoryLimit) throws -> [ClipboardItem] {
+        if let error = state.withLock({ $0.pruneRevisionsError }) {
+            throw error
+        }
+        return try base.pruneRevisions(to: limit)
+    }
+
+    func purgeSensitiveRevisions(for clipIDs: Set<UUID>?) throws -> [ClipboardItem] {
+        try base.purgeSensitiveRevisions(for: clipIDs)
+    }
+
+    func purgeExpiredRevisions(by date: Date) throws -> [ClipboardItem] {
+        try base.purgeExpiredRevisions(by: date)
+    }
+
+    func replaceRevisions(
+        _ revisions: [ClipboardRevisionSnapshot],
+        for clipID: UUID,
+        modifiedAt: Date?,
+        lastAction: ClipboardModificationAction?,
+        lastTransformRawValue: String?
+    ) throws -> ClipboardItem? {
+        try base.replaceRevisions(
+            revisions,
+            for: clipID,
+            modifiedAt: modifiedAt,
+            lastAction: lastAction,
+            lastTransformRawValue: lastTransformRawValue
+        )
+    }
 }
 
 struct RenderedViewSnapshot {
@@ -275,6 +409,7 @@ final class TestCoordinatorHarness {
     let clipboardMonitor: PasteboardMonitor
     let globalShortcuts: GlobalShortcutService
     let updateService: TestNoOpUpdateService
+    let licensingService: LicensingService
     let pasteboard: NSPasteboard
     let userDefaultsSuiteName: String
     let supportDirectory: URL
@@ -289,10 +424,12 @@ final class TestCoordinatorHarness {
         clipboardMonitor: PasteboardMonitor,
         globalShortcuts: GlobalShortcutService,
         updateService: TestNoOpUpdateService,
+        licensingService: LicensingService,
         pasteboard: NSPasteboard,
         userDefaultsSuiteName: String,
         supportDirectory: URL
     ) {
+        self.licensingService = licensingService
         self.coordinator = coordinator
         self.model = model
         self.historyStore = historyStore
@@ -316,6 +453,11 @@ final class TestCoordinatorHarness {
     /// The item with `id` as the model currently shows it.
     func currentItem(_ id: ClipboardItem.ID) -> ClipboardItem? {
         model.items.first { $0.id == id }
+    }
+
+    /// The item with `id` as the model currently shows it, with its whole body loaded.
+    func fullItem(_ id: ClipboardItem.ID) throws -> ClipboardItem {
+        try historyStore.loadingContent(of: try #require(currentItem(id)), scope: .full)
     }
 
     func trashedIDs() throws -> [ClipboardItem.ID] {
@@ -346,6 +488,74 @@ final class TestCoordinatorHarness {
 }
 
 enum TestSupport {
+    /// A fixed moment that fixtures offset their copy times from.
+    static let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// The formatted body of the rich text items the revision suites use.
+    static let formattedRTF = Data("{\\rtf1\\ansi Formatted body}".utf8)
+    static let formattedHTML = "<p>Formatted <b>body</b></p>"
+
+    /// Where the history database of the store in `directory` lives.
+    static func historyDatabaseURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("History.sqlite", isDirectory: false)
+    }
+
+    /// The ways `canary` could be spelled in a database file: UTF-8, UTF-16,
+    /// and the three alignments of base64.
+    static func plaintextPatterns(for canary: String) -> [(String, Data)] {
+        let utf8 = Data(canary.utf8)
+        var patterns: [(String, Data)] = [("utf8", utf8)]
+        if let le = canary.data(using: .utf16LittleEndian) { patterns.append(("utf16LE", le)) }
+        if let be = canary.data(using: .utf16BigEndian) { patterns.append(("utf16BE", be)) }
+        for pad in 0..<3 {
+            let encoded = (Data(repeating: 0x41, count: pad) + utf8).base64EncodedString()
+            let drop = pad == 0 ? 0 : 4
+            let usable = ((utf8.count + pad) / 3) * 4 - drop
+            if usable >= 8 {
+                let start = encoded.index(encoded.startIndex, offsetBy: drop)
+                patterns.append(("base64-\(pad)", Data(encoded[start..<encoded.index(start, offsetBy: usable)].utf8)))
+            }
+        }
+        return patterns
+    }
+
+    /// Where the canaries are found in the history database of the store in
+    /// `directory` and in its write-ahead log. The database has to be
+    /// readable, so a scan cannot pass by having nothing to look at; only the
+    /// log may be missing.
+    static func plaintextHits(of canaries: [String], inDatabaseAt directory: URL) throws -> [String] {
+        var files = [("History.sqlite", try Data(contentsOf: historyDatabaseURL(in: directory)))]
+        let walURL = directory.appendingPathComponent("History.sqlite-wal", isDirectory: false)
+        if FileManager.default.fileExists(atPath: walURL.path) {
+            files.append(("History.sqlite-wal", try Data(contentsOf: walURL)))
+        }
+        var hits: [String] = []
+        for (name, bytes) in files {
+            for canary in canaries {
+                for (label, needle) in plaintextPatterns(for: canary) where bytes.range(of: needle) != nil {
+                    hits.append("\(label) \(canary.prefix(12)) in \(name)")
+                }
+            }
+        }
+        return hits
+    }
+
+    static func expectNoPlaintext(
+        _ canaries: [String],
+        inDatabaseAt directory: URL,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        let hits = try plaintextHits(of: canaries, inDatabaseAt: directory)
+        #expect(hits.isEmpty, "\(hits)", sourceLocation: sourceLocation)
+    }
+
+    /// Text of exactly `count` UTF-8 bytes. It holds a third as many UTF-16 units and none of the word
+    /// characters the secret patterns start at, so an item with megabytes of it is made about ten
+    /// times faster than one of as many ASCII letters.
+    nonisolated static func quicklyScannedText(utf8Count count: Int) -> String {
+        String(repeating: "あ", count: count / 3) + String(repeating: "a", count: count % 3)
+    }
+
     static let snapshotScale = 2
     /// Layer backing scale pinned for offscreen snapshots so layer-backed icons and SwiftUI views
     /// rasterize identically across 1x headless/external displays and 2x Retina displays.
@@ -516,14 +726,14 @@ enum TestSupport {
     // The helpers that tests with `await` in them use have a synchronous and an `async` form,
     // because a closure cannot be both. The setup and the cleanup are shared.
 
-    private static func makeTemporaryDirectory() throws -> URL {
+    nonisolated private static func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClipBookTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
+    nonisolated static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         return try body(directory)
@@ -585,7 +795,8 @@ enum TestSupport {
         recognizeImageData: @escaping @Sendable (Data) -> RecognizedImageContent,
         recognizeImageFile: @escaping @Sendable (URL) -> RecognizedImageContent,
         bindsMonitorDelegate: Bool,
-        configureInitialPreferences: ((inout AppPreferences) -> Void)?
+        configureInitialPreferences: ((inout AppPreferences) -> Void)?,
+        licensingBackend: (any LicensingService.Backend)? = nil
     ) throws -> (harness: TestCoordinatorHarness, pasteService: PasteService) {
         ensureAppKitInitialized()
         let fileManager = FileManager.default
@@ -627,7 +838,7 @@ enum TestSupport {
 
         let globalShortcuts = GlobalShortcutService(isEnabled: false)
         let updateService = TestNoOpUpdateService()
-        let licensingService = LicensingService()
+        let licensingService = LicensingService(backend: licensingBackend)
         let clipboardMonitor = PasteboardMonitor(
             historyStore: wiredStore,
             fileManager: fileManager,
@@ -667,6 +878,7 @@ enum TestSupport {
             clipboardMonitor: clipboardMonitor,
             globalShortcuts: globalShortcuts,
             updateService: updateService,
+            licensingService: licensingService,
             pasteboard: pasteboard,
             userDefaultsSuiteName: suiteName,
             supportDirectory: resolvedSupportDir
@@ -683,7 +895,8 @@ enum TestSupport {
         recognizeImageData: @escaping @Sendable (Data) -> RecognizedImageContent = ImageTextRecognizer.recognizeContent(ofPNGData:),
         recognizeImageFile: @escaping @Sendable (URL) -> RecognizedImageContent = ImageTextRecognizer.recognizeContent(ofImageAt:),
         bindsMonitorDelegate: Bool = false,
-        configureInitialPreferences: ((inout AppPreferences) -> Void)? = nil
+        configureInitialPreferences: ((inout AppPreferences) -> Void)? = nil,
+        licensingBackend: (any LicensingService.Backend)? = nil
     ) throws -> TestCoordinatorHarness {
         try buildCoordinatorHarness(
             supportDirectory: supportDirectory,
@@ -695,7 +908,8 @@ enum TestSupport {
             recognizeImageData: recognizeImageData,
             recognizeImageFile: recognizeImageFile,
             bindsMonitorDelegate: bindsMonitorDelegate,
-            configureInitialPreferences: configureInitialPreferences
+            configureInitialPreferences: configureInitialPreferences,
+            licensingBackend: licensingBackend
         ).harness
     }
 

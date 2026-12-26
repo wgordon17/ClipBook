@@ -203,6 +203,55 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
     var isStoredEncrypted: Bool = false
     var storedContentKey: Data? = nil
     private(set) var searchRevision: UInt64
+    /// When the item was last changed by an edit, a transform, a merge or a
+    /// rename, or nil while it is as it was first copied. Like the other
+    /// header values the store keeps in columns of their own, it is not among
+    /// the coding keys.
+    private(set) var modifiedAt: Date? = nil
+    /// How many earlier states of the item the store keeps, or nil for none.
+    private(set) var revisionCount: Int? = nil
+    /// Whether any of the kept states holds sensitive content, whatever the
+    /// item's own sensitivity says now, or nil when none does.
+    private(set) var hasSensitiveRevisions: Bool? = nil
+
+    var isModified: Bool { modifiedAt != nil }
+
+    var hasRevisions: Bool { (revisionCount ?? 0) > 0 }
+
+    /// Whether the item keeps a sensitive earlier state, so that marking the
+    /// item as not sensitive after a secret was taken out of it does not expose
+    /// that state or keep it in the Trash.
+    var holdsSensitiveRevisionContent: Bool { hasSensitiveRevisions == true }
+
+    private static func normalizedModifiedAt(_ date: Date?) -> Date? {
+        date.map { Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.down)) }
+    }
+
+    private static func normalizedRevisionCount(_ count: Int) -> Int? {
+        count > 0 ? count : nil
+    }
+
+    private static func normalizedHasSensitiveRevisions(_ value: Bool) -> Bool? {
+        value ? true : nil
+    }
+
+    /// Sets the revision header values, advancing `searchRevision` only when
+    /// one of them changes.
+    mutating func setRevisionMetadata(modifiedAt: Date?, revisionCount: Int, hasSensitiveRevisions: Bool) {
+        let normalizedModifiedAt = Self.normalizedModifiedAt(modifiedAt)
+        let normalizedRevisionCount = Self.normalizedRevisionCount(revisionCount)
+        let normalizedHasSensitiveRevisions = Self.normalizedHasSensitiveRevisions(hasSensitiveRevisions)
+        guard self.modifiedAt != normalizedModifiedAt
+            || self.revisionCount != normalizedRevisionCount
+            || self.hasSensitiveRevisions != normalizedHasSensitiveRevisions
+        else {
+            return
+        }
+        self.modifiedAt = normalizedModifiedAt
+        self.revisionCount = normalizedRevisionCount
+        self.hasSensitiveRevisions = normalizedHasSensitiveRevisions
+        searchRevision = Self.nextSearchRevision()
+    }
 
     init(
         id: UUID = UUID(),
@@ -232,7 +281,10 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         favoriteOrder: Int? = nil,
         tagOrders: [Int: Int] = [:],
         sensitivity: ItemSensitivity? = nil,
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        modifiedAt: Date? = nil,
+        revisionCount: Int = 0,
+        hasSensitiveRevisions: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -277,6 +329,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         self.isContentLoaded = true
         self.storedContentKey = nil
         self.searchRevision = Self.nextSearchRevision()
+        self.modifiedAt = Self.normalizedModifiedAt(modifiedAt)
+        self.revisionCount = Self.normalizedRevisionCount(revisionCount)
+        self.hasSensitiveRevisions = Self.normalizedHasSensitiveRevisions(hasSensitiveRevisions)
         self.hasQRCodeText = Self.computeHasNonWhitespaceText(qrCodeText)
         syncDerivedMetadata(textModified: true, formattingModified: true)
     }
@@ -325,6 +380,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         isCorruptPlaceholder: Bool = false,
         isStoredEncrypted: Bool = false,
         storedContentKey: Data?,
+        modifiedAt: Date?,
+        revisionCount: Int?,
+        hasSensitiveRevisions: Bool?,
         searchRevision: UInt64
     ) {
         self.id = id
@@ -370,6 +428,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         self.isCorruptPlaceholder = isCorruptPlaceholder
         self.isStoredEncrypted = isStoredEncrypted
         self.storedContentKey = storedContentKey
+        self.modifiedAt = modifiedAt
+        self.revisionCount = revisionCount
+        self.hasSensitiveRevisions = hasSensitiveRevisions
         self.searchRevision = searchRevision
     }
 
@@ -498,6 +559,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             && lhs.isSVGText == rhs.isSVGText
             && lhs.isCorruptPlaceholder == rhs.isCorruptPlaceholder
             && lhs.storedContentKey == rhs.storedContentKey
+            && lhs.modifiedAt == rhs.modifiedAt
+            && lhs.revisionCount == rhs.revisionCount
+            && lhs.hasSensitiveRevisions == rhs.hasSensitiveRevisions
     }
 
     func hash(into hasher: inout Hasher) {
@@ -543,6 +607,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         hasher.combine(isSVGText)
         hasher.combine(isCorruptPlaceholder)
         hasher.combine(storedContentKey)
+        hasher.combine(modifiedAt)
+        hasher.combine(revisionCount)
+        hasher.combine(hasSensitiveRevisions)
     }
 
     // MARK: - Preview & Header Lifecycle
@@ -701,7 +768,10 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
         deletedAt: Date?,
         storedContentKey: Data?,
         isCorruptPlaceholder: Bool = false,
-        isStoredEncrypted: Bool = false
+        isStoredEncrypted: Bool = false,
+        modifiedAt: Date? = nil,
+        revisionCount: Int = 0,
+        hasSensitiveRevisions: Bool = false
     ) -> ClipboardItem {
         ClipboardItem(
             rawID: id,
@@ -747,6 +817,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             isCorruptPlaceholder: isCorruptPlaceholder,
             isStoredEncrypted: isStoredEncrypted,
             storedContentKey: storedContentKey,
+            modifiedAt: Self.normalizedModifiedAt(modifiedAt),
+            revisionCount: Self.normalizedRevisionCount(revisionCount),
+            hasSensitiveRevisions: Self.normalizedHasSensitiveRevisions(hasSensitiveRevisions),
             searchRevision: Self.nextSearchRevision()
         )
     }
@@ -796,6 +869,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             isCorruptPlaceholder: isCorruptPlaceholder,
             isStoredEncrypted: isStoredEncrypted,
             storedContentKey: storedContentKey,
+            modifiedAt: modifiedAt,
+            revisionCount: revisionCount,
+            hasSensitiveRevisions: hasSensitiveRevisions,
             searchRevision: searchRevision
         )
     }
@@ -899,6 +975,9 @@ nonisolated struct ClipboardItem: Identifiable, Codable, Hashable, Sendable {
             isCorruptPlaceholder: isCorruptPlaceholder,
             isStoredEncrypted: isStoredEncrypted,
             storedContentKey: storedContentKey,
+            modifiedAt: modifiedAt,
+            revisionCount: revisionCount,
+            hasSensitiveRevisions: hasSensitiveRevisions,
             searchRevision: searchRevision
         )
         if recomputesDerivedMetadata {

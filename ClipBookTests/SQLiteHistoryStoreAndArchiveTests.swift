@@ -1,11 +1,13 @@
 @testable import ClipBook
 import AppKit
+import AppleArchive
 import CryptoKit
 import Darwin
 import Foundation
 import os
 import Security
 import SQLite3
+import System
 import Testing
 
 @Suite
@@ -330,7 +332,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
 
                         let rawBytes = try Data(contentsOf: fileURL)
                         for canary in allCanaries {
-                            for (encodingLabel, needle) in Self.canaryBytePatterns(for: canary) {
+                            for (encodingLabel, needle) in TestSupport.plaintextPatterns(for: canary) {
                                 #expect(
                                     rawBytes.range(of: needle) == nil,
                                     "Found \(canary) (\(encodingLabel)) in \(fileURL.path)"
@@ -355,7 +357,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(try Data(contentsOf: plainImageURL) == plainImagePNG)
 
                     let (schemaVersion, hasFTSTable, hasPayloadCol) = try Self.inspectDatabaseState(at: dbURL)
-                    #expect(schemaVersion == 5)
+                    #expect(schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                     #expect(!hasFTSTable)
                     #expect(!hasPayloadCol)
 
@@ -1277,7 +1279,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 for checkURL in [dbURL, walURL] where fileManager.fileExists(atPath: checkURL.path) {
                     let rawBytes = try Data(contentsOf: checkURL)
                     for canary in [canaryDeleteMain, canaryDeleteWAL, canaryUpgradePlain] {
-                        for (label, needle) in Self.canaryBytePatterns(for: canary) {
+                        for (label, needle) in TestSupport.plaintextPatterns(for: canary) {
                             #expect(
                                 rawBytes.range(of: needle) == nil,
                                 "Found \(canary) (\(label)) in \(checkURL.lastPathComponent)"
@@ -1960,7 +1962,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(Set(itemsA.map(\.id)) == [mainIDA, walIDA])
                     let hydratedTextsA = Set(try itemsA.compactMap { try storeA.loadingContent(of: $0, scope: .body).text })
                     #expect(hydratedTextsA == ["RecoveredLegacyMainRowA", "RecoveredLegacyWALRowA"])
-                    #expect(try Self.inspectDatabaseState(at: dbURLA).schemaVersion == 5)
+                    #expect(try Self.inspectDatabaseState(at: dbURLA).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                     for fileURL in try Self.allRegularFilesRecursively(in: dirA) {
                         let name = fileURL.lastPathComponent
@@ -2001,6 +2003,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     at: seedDBURLB,
                     to: migratingURLB
                 )
+                try RevisionStoreTests.downgradeToV5(at: migratingURLB)
                 #expect(!fileManager.fileExists(atPath: dbURLB.path))
                 #expect(try Self.queryInt(at: migratingURLB, "PRAGMA user_version;") == 5)
 
@@ -2024,6 +2027,13 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     let itemsB = try storeB.fetchAll()
                     #expect(itemsB.map(\.id) == [promotedClipID])
                     #expect(try storeB.loadingContent(of: try #require(itemsB.first), scope: .body).text == "PromotedCompletedV5Clip")
+                    #expect(try Self.inspectDatabaseState(at: dbURLB).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
+                    #expect(
+                        try Self.queryInt(
+                            at: dbURLB,
+                            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs');"
+                        ) == 2
+                    )
 
                     var zeroedBytesB = [UInt8](repeating: 0xFF, count: scrubbingPayloadB.count)
                     let readScrubbedB = Darwin.pread(scrubbingFDB, &zeroedBytesB, zeroedBytesB.count, 0)
@@ -2035,7 +2045,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                         #expect(!name.contains(".migrating"))
                         #expect(!name.hasSuffix(".scrubbing"))
                         let rawBytes = try Data(contentsOf: fileURL)
-                        for (encodingLabel, needle) in Self.canaryBytePatterns(for: secretCanaryB) {
+                        for (encodingLabel, needle) in TestSupport.plaintextPatterns(for: secretCanaryB) {
                             #expect(
                                 rawBytes.range(of: needle) == nil,
                                 "Found canary (\(encodingLabel)) in \(fileURL.path)"
@@ -2079,7 +2089,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(Set(itemsC.map(\.id)) == [mainIDC, walIDC])
                     let hydratedTextsC = Set(try itemsC.compactMap { try storeC.loadingContent(of: $0, scope: .body).text })
                     #expect(hydratedTextsC == ["HardlinkedMainRowC", "HardlinkedWALRowC"])
-                    #expect(try Self.inspectDatabaseState(at: dbURLC).schemaVersion == 5)
+                    #expect(try Self.inspectDatabaseState(at: dbURLC).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                     #expect(!fileManager.fileExists(atPath: scrubbingDBC.path))
                     #expect(!fileManager.fileExists(atPath: scrubbingWALC.path))
                 }
@@ -3171,7 +3181,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     #expect(try store.fetchTags().map(\.name) == ["LegacyTag"])
                 }
                 let migratedState = try Self.inspectDatabaseState(at: sameVersion.dbURL)
-                #expect(migratedState.schemaVersion == 5)
+                #expect(migratedState.schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
                 #expect(!migratedState.hasPayloadColumn)
                 #expect(
                     try Self.queryInt(
@@ -3194,7 +3204,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     defer { store.close() }
                     #expect(try store.fetchAll().map(\.id) == [higherID])
                 }
-                #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == 5)
+                #expect(try Self.inspectDatabaseState(at: higherVersion.dbURL).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                 // An unknown version with no rows migrates to an empty store.
                 let emptyClips = try makeLegacyStore(named: "EmptyClips", userVersion: 5, clips: [])
@@ -3203,7 +3213,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     defer { store.close() }
                     #expect(try store.fetchAll().isEmpty)
                 }
-                #expect(try Self.inspectDatabaseState(at: emptyClips.dbURL).schemaVersion == 5)
+                #expect(try Self.inspectDatabaseState(at: emptyClips.dbURL).schemaVersion == Int32(GRDBHistoryStore.currentSchemaVersion))
 
                 // An unknown version with a row that does not decode fails and leaves the source as it was.
                 try expectRejectedAndUntouched(
@@ -3708,32 +3718,6 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 }
             }
             return urls
-        }
-
-        private static func canaryBytePatterns(for canary: String) -> [(label: String, bytes: Data)] {
-            var patterns: [(String, Data)] = [
-                ("utf8", Data(canary.utf8)),
-            ]
-            if let utf16LE = canary.data(using: .utf16LittleEndian) {
-                patterns.append(("utf16LE", utf16LE))
-            }
-            if let utf16BE = canary.data(using: .utf16BigEndian) {
-                patterns.append(("utf16BE", utf16BE))
-            }
-            // Check all 3 Base64 byte-triplet alignments so Base64-encoded JSON/RTF blobs cannot hide canaries.
-            let rawUTF8 = Data(canary.utf8)
-            for padLen in 0..<3 {
-                let padded = Data(repeating: 0x41, count: padLen) + rawUTF8
-                let b64 = padded.base64EncodedString()
-                let dropLeadingChars = padLen == 0 ? 0 : 4
-                let usableChars = ((padded.count) / 3) * 4 - dropLeadingChars
-                if usableChars >= 8 {
-                    let start = b64.index(b64.startIndex, offsetBy: dropLeadingChars)
-                    let end = b64.index(start, offsetBy: usableChars)
-                    patterns.append(("base64-align\(padLen)", Data(b64[start..<end].utf8)))
-                }
-            }
-            return patterns
         }
 
         nonisolated private static func hexString(_ data: Data) -> String {
@@ -4338,13 +4322,14 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     tags: try sourceStore.fetchTags(),
                     to: archiveURL,
                     passphrase: nfdPassphrase,
+                    containerFormat: .directoryBundle,
                     loadItem: { item in
                         try sourceStore.loadingContent(of: item, scope: .full)
                     }
                 )
 
                 let inspection = try sourceArchiveService.inspect(at: archiveURL)
-                #expect(inspection == ClipBookArchiveInspection(formatVersion: 2, isEncrypted: true))
+                #expect(inspection == ClipBookArchiveInspection(formatVersion: 3, isEncrypted: true))
 
                 // Enumerate every file in Backup.clipbookarchive normalizing symlinked /var -> /private/var paths.
                 let canonicalArchiveRoot = archiveURL.resolvingSymlinksInPath().standardizedFileURL
@@ -4384,7 +4369,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
                 let manifest = try decoder.decode(ClipBookArchiveManifest.self, from: manifestBytes)
-                #expect(manifest.formatVersion == 2)
+                #expect(manifest.formatVersion == 3)
                 #expect(manifest.encryption?.kdf == "PBKDF2-HMAC-SHA256")
                 #expect(manifest.encryption?.algorithm == "AES-256-GCM")
                 #expect(manifest.encryption?.iterations == 600_000)
@@ -4429,7 +4414,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     }
                     if relPath != "manifest.json" {
                         #expect(relPath.hasSuffix(".enc"))
-                        #expect(rawData.prefix(HistoryCrypto.archiveEntryMagic.count) == HistoryCrypto.archiveEntryMagic)
+                        #expect(rawData.prefix(HistoryCrypto.archiveEntryMagicV3.count) == HistoryCrypto.archiveEntryMagicV3)
                         #expect(rawData.range(of: pngMagic) == nil, "PNG magic leaked into \(relPath)")
                         #expect(rawData.range(of: icoMagic) == nil, "ICO magic leaked into \(relPath)")
                     }
@@ -4582,6 +4567,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     tags: try sourceStore.fetchTags(),
                     to: baseArchiveURL,
                     passphrase: passphrase,
+                    containerFormat: .directoryBundle,
                     loadItem: { try sourceStore.loadingContent(of: $0, scope: .full) }
                 )
 
@@ -4597,7 +4583,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [],
                             tags: [],
                             to: rootDir.appendingPathComponent("StrictLow.clipbookarchive", isDirectory: true),
-                            passphrase: passphrase
+                            passphrase: passphrase,
+                            containerFormat: .directoryBundle
                         )
                     }
 
@@ -4649,7 +4636,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [],
                             tags: [],
                             to: rootDir.appendingPathComponent("EmptyPass.clipbookarchive", isDirectory: true),
-                            passphrase: ""
+                            passphrase: "",
+                            containerFormat: .directoryBundle
                         )
                     }
                     #expect(throws: ClipBookArchiveError.emptyPassphrase) {
@@ -4849,7 +4837,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                         items: [overwriteItem1, secondItem2],
                         tags: [],
                         to: midFailV2URL,
-                        passphrase: passphrase
+                        passphrase: passphrase,
+                        containerFormat: .directoryBundle
                     )
 
                     // Corrupt item 2's CBARC02\0 GCM tag and plant its new SHA-256 in history.json.enc expectedAssets
@@ -5080,7 +5069,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     for (idx, badCase) in badExportItems.enumerated() {
                         let outURL = rootDir.appendingPathComponent("BlockedExport-\(idx).clipbookarchive", isDirectory: true)
                         let err = #expect(throws: ClipBookArchiveError.self, Comment(rawValue: badCase.label)) {
-                            try exportGuardService.export(items: [badCase.item], tags: [], to: outURL)
+                            try exportGuardService.export(items: [badCase.item], tags: [], to: outURL, containerFormat: .directoryBundle)
                         }
                         if case .invalidAssetPath? = err {} else {
                             Issue.record("Expected .invalidAssetPath for \(badCase.label), got \(String(describing: err))")
@@ -5102,7 +5091,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [attackerItem],
                             tags: [],
                             to: rootDir.appendingPathComponent("TransplantPlain.clipbookarchive", isDirectory: true),
-                            passphrase: nil
+                            passphrase: nil,
+                            containerFormat: .directoryBundle
                         )
                     }
                     #expect(throws: HistoryStoreError.authenticationFailed) {
@@ -5110,7 +5100,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             items: [attackerItem],
                             tags: [],
                             to: rootDir.appendingPathComponent("TransplantV2.clipbookarchive", isDirectory: true),
-                            passphrase: passphrase
+                            passphrase: passphrase,
+                            containerFormat: .directoryBundle
                         )
                     }
 
@@ -5131,6 +5122,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                             tags: [],
                             to: existingDestURL,
                             passphrase: passphrase,
+                            containerFormat: .directoryBundle,
                             loadItem: { _ in
                                 throw HistoryStoreError.authenticationFailed
                             }
@@ -5175,7 +5167,7 @@ enum SQLiteHistoryStoreAndArchiveTests {
                     allowTestIterations: true
                 )
                 let craftedV1 = rootDir.appendingPathComponent("crafted-v1.clipbookarchive", isDirectory: true)
-                try exportService.export(items: [seededItem], tags: [], to: craftedV1)
+                try exportService.export(items: [seededItem], tags: [], to: craftedV1, containerFormat: .directoryBundle)
 
                 let originalAssetURL = craftedV1.appendingPathComponent("assets/images/\(itemID.uuidString).png")
                 let craftedAssetURL = craftedV1.appendingPathComponent("assets/images/\(itemID.uuidString).terminal")
@@ -5219,8 +5211,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 // Empty v1 and v2 archives
                 let emptyV1 = rootDir.appendingPathComponent("empty-v1.clipbookarchive", isDirectory: true)
                 let emptyV2 = rootDir.appendingPathComponent("empty-v2.clipbookarchive", isDirectory: true)
-                try service.export(items: [], tags: [], to: emptyV1)
-                try service.export(items: [], tags: [], to: emptyV2, passphrase: "roundtrip-passphrase")
+                try service.export(items: [], tags: [], to: emptyV1, containerFormat: .directoryBundle)
+                try service.export(items: [], tags: [], to: emptyV2, passphrase: "roundtrip-passphrase", containerFormat: .directoryBundle)
 
                 let emptyV1Bytes = try Data(contentsOf: emptyV1.appendingPathComponent("history.json"))
                 #expect(String(decoding: emptyV1Bytes, as: UTF8.self) == "[]")
@@ -5239,8 +5231,8 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 let second = ClipboardItem.fixture(kind: .text, text: "Second streamed item", copiedAt: baseTime.addingTimeInterval(5))
                 let multiV1 = rootDir.appendingPathComponent("multi-v1.clipbookarchive", isDirectory: true)
                 let multiV2 = rootDir.appendingPathComponent("multi-v2.clipbookarchive", isDirectory: true)
-                try service.export(items: [first, second], tags: [], to: multiV1)
-                try service.export(items: [first, second], tags: [], to: multiV2, passphrase: "roundtrip-passphrase")
+                try service.export(items: [first, second], tags: [], to: multiV1, containerFormat: .directoryBundle)
+                try service.export(items: [first, second], tags: [], to: multiV2, passphrase: "roundtrip-passphrase", containerFormat: .directoryBundle)
 
                 let target2 = GRDBHistoryStore(
                     directory: rootDir.appendingPathComponent("TargetMulti1", isDirectory: true),
@@ -5475,6 +5467,4086 @@ enum SQLiteHistoryStoreAndArchiveTests {
                 .write(to: archiveURL.appendingPathComponent("history.json"))
 
             try setupFiles(archiveURL)
+        }
+    }
+}
+
+extension SQLiteHistoryStoreAndArchiveTests {
+    @Suite
+    struct RevisionStoreTests {
+        nonisolated private final class CountingKeyProvider: DatabaseKeyProvider, Sendable {
+            let key: SymmetricKey
+            private let calls = OSAllocatedUnfairLock(initialState: 0)
+
+            init(key: SymmetricKey = SymmetricKey(size: .bits256)) {
+                self.key = key
+            }
+
+            var callCount: Int { calls.withLock { $0 } }
+
+            func loadOrCreateMasterKey(canCreateNewKey: Bool) throws -> SymmetricKey {
+                calls.withLock { $0 += 1 }
+                return key
+            }
+        }
+
+        static let revisionClipColumns = [
+            "modifiedAt", "revisionCount", "hasSensitiveRevisions",
+            "lastAction", "lastTransformRawValue", "confidentialContentKey",
+        ]
+
+        static func withDatabase<T>(at dbURL: URL, _ body: (OpaquePointer) throws -> T) throws -> T {
+            var db: OpaquePointer?
+            guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                throw HistoryStoreError.openFailed
+            }
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 5_000)
+            return try body(db)
+        }
+
+        static func exec(at dbURL: URL, _ sql: String) throws {
+            try withDatabase(at: dbURL) { db in
+                guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                    throw TestSQLiteFixtureError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                }
+            }
+        }
+
+        static func queryText(at dbURL: URL, _ sql: String) throws -> String? {
+            try withDatabase(at: dbURL) { db in
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                    throw TestSQLiteFixtureError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(statement) }
+                guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else {
+                    return nil
+                }
+                return String(cString: text)
+            }
+        }
+
+        static func queryInt(at dbURL: URL, _ sql: String) throws -> Int? {
+            try queryText(at: dbURL, sql).flatMap { Int($0) }
+        }
+
+        /// Turns a store of the current layout into one of version 5.
+        static func downgradeToV5(at dbURL: URL) throws {
+            var sql = """
+                PRAGMA journal_mode = DELETE;
+                DROP TABLE IF EXISTS clip_revisions;
+                DROP TABLE IF EXISTS clip_revision_blobs;
+                """
+            for column in revisionClipColumns {
+                sql += "\nALTER TABLE clips DROP COLUMN \(column);"
+            }
+            sql += "\nPRAGMA user_version = 5;"
+            try exec(at: dbURL, sql)
+        }
+
+        static func blobHash(_ number: Int) -> String {
+            let digits = String(number, radix: 16)
+            return "p:" + String(repeating: "0", count: 64 - digits.count) + digits
+        }
+
+        static func seedBlob(at dbURL: URL, hash: String) throws {
+            try exec(at: dbURL, """
+                INSERT INTO clip_revision_blobs (hash, compression, isEncrypted, rawByteLength, bytes)
+                VALUES ('\(hash)', 0, 0, 3, X'010203');
+                """)
+        }
+
+        static func seedRevision(
+            at dbURL: URL,
+            clipID: UUID,
+            sequence: Int,
+            textHash: String? = nil,
+            htmlHash: String? = nil,
+            rtfHash: String? = nil,
+            isSensitive: Bool = false,
+            isEncrypted: Bool = false,
+            title: String? = nil,
+            preview: String? = nil
+        ) throws {
+            func literal(_ value: String?) -> String {
+                value.map { "'\($0)'" } ?? "NULL"
+            }
+            try exec(at: dbURL, """
+                INSERT INTO clip_revisions (
+                    clipId, sequence, action, createdAt, kind, title, byteSize, preview,
+                    isSensitive, isEncrypted, textHash, htmlHash, rtfHash
+                ) VALUES (
+                    '\(clipID.uuidString)', \(sequence), 'edit', 1700000000, 'text', \(literal(title)), 10,
+                    \(literal(preview)), \(isSensitive ? 1 : 0), \(isEncrypted ? 1 : 0),
+                    \(literal(textHash)), \(literal(htmlHash)), \(literal(rtfHash))
+                );
+                """)
+        }
+
+        static func count(at dbURL: URL, _ table: String, where clause: String = "1") throws -> Int {
+            try #require(try queryInt(at: dbURL, "SELECT count(*) FROM \(table) WHERE \(clause);"))
+        }
+
+        static func fileListing(in directory: URL) throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        }
+
+        // MARK: Schema
+
+        @Test
+        func freshStoreIsCurrentVersionWithRevisionTablesAndIndexes() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                try store.upsert(ClipboardItem.fixture(text: "fresh"))
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+
+                #expect(GRDBHistoryStore.currentSchemaVersion == 6)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                for index in [
+                    "idx_clip_revisions_expiresAt", "idx_clip_revisions_sensitive",
+                    "idx_clip_revisions_textHash", "idx_clip_revisions_htmlHash", "idx_clip_revisions_rtfHash",
+                ] {
+                    #expect(try Self.count(at: dbURL, "sqlite_master", where: "type = 'index' AND name = '\(index)'") == 1, "\(index)")
+                }
+                for column in Self.revisionClipColumns {
+                    #expect(try Self.count(at: dbURL, "pragma_table_info('clips')", where: "name = '\(column)'") == 1, "\(column)")
+                }
+                #expect(try store.fetchAll().first?.modifiedAt == nil)
+                #expect(try store.fetchAll().first?.revisionCount == nil)
+            }
+        }
+
+        /// The columns of the table, in order, with their types, null constraints and defaults.
+        static func columnDefinitions(at dbURL: URL, table: String) throws -> String? {
+            try queryText(at: dbURL, """
+                SELECT group_concat(definition, '|') FROM (
+                    SELECT cid || ':' || name || ':' || type || ':' || "notnull" || ':' || ifnull(dflt_value, '~') || ':' || pk
+                        AS definition
+                    FROM pragma_table_info('\(table)') ORDER BY cid
+                );
+                """)
+        }
+
+        /// The statements that created the revision tables and every index, by name.
+        static func revisionObjectStatements(at dbURL: URL) throws -> String? {
+            try queryText(at: dbURL, """
+                SELECT group_concat(statement, '|') FROM (
+                    SELECT name || '=' || ifnull(sql, '') AS statement FROM sqlite_master
+                    WHERE (type = 'table' AND name IN ('clip_revisions', 'clip_revision_blobs')) OR type = 'index'
+                    ORDER BY name
+                );
+                """)
+        }
+
+        @Test
+        func aFreshStoreAndAnInPlaceUpgradeFromV5DefineTheRevisionSchemaAlike() throws {
+            try TestSupport.withTemporaryDirectory { root in
+                let masterKey = SymmetricKey(size: .bits256)
+                var definitions: [(clips: String?, revisions: String?, blobs: String?, statements: String?)] = []
+                for name in ["Fresh", "Upgraded"] {
+                    let directory = root.appendingPathComponent(name, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(text: "schema parity"))
+                    seed.close()
+                    if name == "Upgraded" {
+                        try Self.downgradeToV5(at: dbURL)
+                        let upgraded = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                        #expect(upgraded.lockState == .unlocked)
+                        upgraded.close()
+                    }
+                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                    definitions.append((
+                        try Self.columnDefinitions(at: dbURL, table: "clips"),
+                        try Self.columnDefinitions(at: dbURL, table: "clip_revisions"),
+                        try Self.columnDefinitions(at: dbURL, table: "clip_revision_blobs"),
+                        try Self.revisionObjectStatements(at: dbURL)
+                    ))
+                }
+                let fresh = definitions[0]
+                let upgraded = definitions[1]
+                #expect(fresh.clips != nil)
+                #expect(fresh.clips == upgraded.clips)
+                #expect(fresh.revisions != nil)
+                #expect(fresh.revisions == upgraded.revisions)
+                #expect(fresh.blobs != nil)
+                #expect(fresh.blobs == upgraded.blobs)
+                #expect(fresh.statements != nil)
+                #expect(fresh.statements == upgraded.statements)
+            }
+        }
+
+        @Test
+        func inPlaceUpgradeFromV5KeepsDataAndGivesSensitiveRowsAConfidentialKey() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let plainID = UUID()
+                let secretID = UUID()
+                let secretText = ["sk", "-proj-", "UPGRADE_CANARY_", "1234567890abcdef"].joined()
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(id: plainID, text: "plain upgrade body", copiedAt: Date(timeIntervalSince1970: 1_700_000_100)))
+                    try seed.upsert(ClipboardItem.fixture(
+                        id: secretID, text: secretText, copiedAt: Date(timeIntervalSince1970: 1_700_000_200), sensitivity: .sensitive
+                    ))
+                    seed.close()
+                }
+                let seededKeyHex = try #require(try Self.queryText(
+                    at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(secretID.uuidString)';"
+                ))
+                #expect(seededKeyHex.count == 64)
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(plainID.uuidString)';") == 1)
+
+                try Self.downgradeToV5(at: dbURL)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 5)
+                #expect(try Self.count(at: dbURL, "pragma_table_info('clips')", where: "name = 'confidentialContentKey'") == 0)
+                #expect(try Self.count(at: dbURL, "sqlite_master", where: "name LIKE 'clip_revision%'") == 0)
+
+                for _ in 0..<2 {
+                    let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    defer { store.close() }
+                    #expect(store.lockState == .unlocked)
+                    let items = try store.fetchAll()
+                    #expect(items.map(\.id) == [secretID, plainID])
+                    let texts = try items.map { try store.loadingContent(of: $0, scope: .body).text }
+                    #expect(texts == [secretText, "plain upgrade body"])
+                    #expect(items.allSatisfy { $0.revisionCount == nil && $0.modifiedAt == nil })
+
+                    #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 6)
+                    #expect(try Self.count(at: dbURL, "sqlite_master", where: "name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                    #expect(
+                        try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(secretID.uuidString)';")
+                            == seededKeyHex
+                    )
+                    #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(plainID.uuidString)';") == 1)
+                }
+                _ = keys
+            }
+        }
+
+        @Test
+        func upgradeFromV5BacksFillSensitiveRowWithHTMLAndRTFFromItsFullBody() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let clipID = UUID()
+                let text = ["sk", "-proj-", "FORMATTED_CANARY_", "abcdef1234567890"].joined()
+                let html = "<p><b>\(text)</b></p>"
+                let rtf = Data("{\\rtf1\\ansi \(text)}".utf8)
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(
+                        id: clipID, kind: .richText, text: text, rtfData: rtf, html: html, sensitivity: .sensitive
+                    ))
+                    seed.close()
+                }
+                let expected = HistoryCrypto.confidentialContentKey(
+                    kind: .richText, text: text, html: html, rtfData: rtf, keys: keys
+                )
+                let expectedHex = expected.map { String(format: "%02X", $0) }.joined()
+                #expect(try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(clipID.uuidString)';") == expectedHex)
+
+                try Self.downgradeToV5(at: dbURL)
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+                let storedHex = try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(clipID.uuidString)';")
+                #expect(storedHex != nil, "The backfill left the key NULL for a sensitive row with HTML and RTF")
+                #expect(storedHex == expectedHex)
+            }
+        }
+
+        // MARK: Crash promotion and fail-closed probe
+
+        @Test
+        func migratingFilePromotionHandlesCompletedV5AndV6Databases() throws {
+            for startsAtV5 in [true, false] {
+                try TestSupport.withTemporaryDirectory { root in
+                    let seedDirectory = root.appendingPathComponent("Seed", isDirectory: true)
+                    let directory = root.appendingPathComponent("Live", isDirectory: true)
+                    try FileManager.default.createDirectory(at: seedDirectory, withIntermediateDirectories: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let masterKey = SymmetricKey(size: .bits256)
+                    let clipID = UUID()
+                    let secretID = UUID()
+                    let seed = GRDBHistoryStore(directory: seedDirectory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(ClipboardItem.fixture(id: clipID, text: "promoted body"))
+                    try seed.upsert(ClipboardItem.fixture(id: secretID, text: "promoted secret", sensitivity: .sensitive))
+                    seed.close()
+
+                    let seedURL = TestSupport.historyDatabaseURL(in: seedDirectory)
+                    try Self.exec(at: seedURL, "PRAGMA journal_mode = DELETE;")
+                    if startsAtV5 {
+                        try Self.downgradeToV5(at: seedURL)
+                    }
+                    let migratingURL = directory.appendingPathComponent("History.v5.migrating.sqlite")
+                    let liveURL = TestSupport.historyDatabaseURL(in: directory)
+                    try FileManager.default.copyItem(at: seedURL, to: migratingURL)
+                    #expect(try Self.queryInt(at: migratingURL, "PRAGMA user_version;") == (startsAtV5 ? 5 : 6))
+
+                    let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    defer { store.close() }
+                    #expect(store.lockState == .unlocked)
+                    #expect(FileManager.default.fileExists(atPath: liveURL.path))
+                    #expect(!FileManager.default.fileExists(atPath: migratingURL.path))
+                    #expect(Set(try store.fetchAll().map(\.id)) == [clipID, secretID])
+                    #expect(try Self.queryInt(at: liveURL, "PRAGMA user_version;") == 6)
+                    #expect(try Self.count(at: liveURL, "sqlite_master", where: "name IN ('clip_revisions', 'clip_revision_blobs')") == 2)
+                    #expect(try Self.count(at: liveURL, "clips", where: "confidentialContentKey IS NOT NULL") == 1)
+                }
+            }
+        }
+
+        @Test
+        func versionSevenStoreFailsClosedWithoutTouchingFilesOrKeys() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                try seed.upsert(ClipboardItem.fixture(text: "future store"))
+                seed.close()
+
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                try Self.exec(at: dbURL, "PRAGMA journal_mode = DELETE; PRAGMA user_version = 7;")
+                let bytesBefore = try Data(contentsOf: dbURL)
+                let listingBefore = try Self.fileListing(in: directory)
+
+                let provider = CountingKeyProvider(key: masterKey)
+                let store = GRDBHistoryStore(directory: directory, keyProvider: provider)
+                defer { store.close() }
+                #expect(!store.isOpen)
+                do {
+                    _ = try store.fetchAll()
+                    Issue.record("A version 7 store must not open")
+                } catch HistoryStoreError.migrationFailed(let message) {
+                    #expect(message.contains("7"))
+                }
+                #expect(provider.callCount == 0)
+                #expect(try Data(contentsOf: dbURL) == bytesBefore)
+                #expect(try Self.fileListing(in: directory) == listingBefore)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA user_version;") == 7)
+            }
+        }
+
+        // MARK: Query plans
+
+        @Test
+        func listAndSearchQueriesNeverTouchRevisionTablesWhileRevisionReadsUseTheSequenceIndex() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                try store.upsert(ClipboardItem.fixture(text: "plan"))
+
+                let fetchAllPlan = try store.explainQueryPlanForTesting(
+                    "\(GRDBHistoryStore.clipBatchSelectClause) \(GRDBHistoryStore.activeItemsWhereAndOrderSQL)"
+                ).joined(separator: "\n")
+                #expect(fetchAllPlan.contains("idx_clips_active_copiedAt"), "\(fetchAllPlan)")
+                #expect(!fetchAllPlan.contains("TEMP B-TREE"), "\(fetchAllPlan)")
+                let searchPlan = try store.explainQueryPlanForTesting("""
+                    SELECT c.id, c.kind, c.isEncrypted, c.sourceAppName, c.title, c.filePathsData, c.linkPreviewData,
+                           cc.text, cc.qrCodeText
+                    FROM clips c
+                    LEFT JOIN clip_contents cc ON cc.clipId = c.id
+                    WHERE c.id IN ('\(UUID().uuidString)', '\(UUID().uuidString)') AND c.deletedAt IS NULL
+                    """).joined(separator: "\n")
+                for plan in [fetchAllPlan, searchPlan] {
+                    #expect(!plan.contains("clip_revisions"))
+                    #expect(!plan.contains("clip_revision_blobs"))
+                    #expect(plan.contains("clips"))
+                }
+
+                let revisionPlan = try store.explainQueryPlanForTesting("""
+                    SELECT sequence, action, transformRawValue, createdAt, kind, title, byteSize, preview,
+                           isSensitive, sensitivity, isEncrypted, expiresAt, confidentialContentKey
+                    FROM clip_revisions
+                    WHERE clipId = '\(UUID().uuidString)'
+                    ORDER BY sequence DESC
+                    """).joined(separator: "\n")
+                #expect(revisionPlan.contains("sqlite_autoindex_clip_revisions_1"))
+                #expect(!revisionPlan.contains("TEMP B-TREE"))
+            }
+        }
+
+        // MARK: Column preservation
+
+        @Test
+        func revisionColumnsSurviveUpsertSaveAndReconcileAndSetSensitivity() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let keys = ClipBookDerivedKeys(masterKey: masterKey)
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "keep my columns")
+                let untouched = ClipboardItem.fixture(text: "no key yet")
+                try store.upsert(item)
+                try store.upsert(untouched)
+
+                let seededKey = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET modifiedAt = 1700000500, revisionCount = 2, hasSensitiveRevisions = 1,
+                        lastAction = 'transform', lastTransformRawValue = 'upperCase',
+                        confidentialContentKey = X'\(seededKey)'
+                    WHERE id = '\(item.id.uuidString)';
+                    """)
+
+                func assertSeeded(_ step: String) throws {
+                    let id = item.id.uuidString
+                    #expect(try Self.queryInt(at: dbURL, "SELECT CAST(modifiedAt AS INTEGER) FROM clips WHERE id = '\(id)';") == 1_700_000_500, "\(step)")
+                    #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(id)';") == 2, "\(step)")
+                    #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(id)';") == 1, "\(step)")
+                    #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(id)';") == "transform", "\(step)")
+                    #expect(try Self.queryText(at: dbURL, "SELECT lastTransformRawValue FROM clips WHERE id = '\(id)';") == "upperCase", "\(step)")
+                }
+                func keyHex(_ id: UUID) throws -> String? {
+                    try Self.queryText(at: dbURL, "SELECT hex(confidentialContentKey) FROM clips WHERE id = '\(id.uuidString)';")
+                }
+
+                var retitled = item
+                retitled.title = "Retitled once"
+                try store.upsert(retitled)
+                try assertSeeded("upsert")
+
+                #expect(try keyHex(item.id) == seededKey)
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(header.revisionCount == 2)
+                #expect(header.hasSensitiveRevisions == true)
+                #expect(header.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                retitled.title = "Retitled twice"
+                let reconciled = try store.saveAndReconcileItem(retitled, convertingExternalAssets: false)
+                try assertSeeded("saveAndReconcileItem")
+
+                #expect(try keyHex(item.id) == seededKey)
+                #expect(reconciled.revisionCount == 2)
+                #expect(reconciled.hasSensitiveRevisions == true)
+                #expect(reconciled.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                let marked = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try assertSeeded("setSensitivity(.sensitive)")
+                #expect(marked.revisionCount == 2)
+                let expectedKey = HistoryCrypto.confidentialContentKey(kind: .text, text: "keep my columns", html: nil, rtfData: nil, keys: keys)
+                #expect(expectedKey.count == 32)
+                #expect(try keyHex(item.id) == expectedKey.map { String(format: "%02X", $0) }.joined())
+                _ = try store.setSensitivity(.notSensitive, for: item.id)
+                try assertSeeded("setSensitivity(.notSensitive)")
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+
+                // A row with no key gets one when it becomes sensitive.
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(untouched.id.uuidString)';") == 1)
+                _ = try store.setSensitivity(.sensitive, for: untouched.id)
+                #expect(try Self.queryInt(at: dbURL, "SELECT length(confidentialContentKey) FROM clips WHERE id = '\(untouched.id.uuidString)';") == 32)
+            }
+        }
+
+        @Test
+        func capturingTrashedContentKeepsItsRevisionsBlobsAndHeaderColumns() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let trashed = ClipboardItem.fixture(text: "revive me")
+                let other = ClipboardItem.fixture(text: "another clip")
+                try store.upsert(trashed)
+                try store.upsert(other)
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+
+                let revivedHash = Self.blobHash(1)
+                let sharedHash = Self.blobHash(2)
+                try Self.seedBlob(at: dbURL, hash: revivedHash)
+                try Self.seedBlob(at: dbURL, hash: sharedHash)
+                try Self.seedRevision(at: dbURL, clipID: trashed.id, sequence: 0, textHash: revivedHash)
+                try Self.seedRevision(at: dbURL, clipID: trashed.id, sequence: 1, textHash: sharedHash)
+                try Self.seedRevision(at: dbURL, clipID: other.id, sequence: 0, textHash: sharedHash)
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET modifiedAt = 1700000500, revisionCount = 2, hasSensitiveRevisions = 1,
+                        lastAction = 'edit', lastTransformRawValue = 'x', confidentialContentKey = X'AA'
+                    WHERE id = '\(trashed.id.uuidString)';
+                    """)
+
+                let revived = try store.capture(ClipboardItem.fixture(text: "revive me"), updatesCopySequence: false)
+                #expect(revived.id == trashed.id)
+                #expect(revived.deletedAt == nil)
+                #expect(revived.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+                #expect(revived.revisionCount == 2)
+                #expect(revived.hasSensitiveRevisions == true)
+
+                let id = trashed.id.uuidString
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)'") == 2)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(other.id.uuidString)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(revivedHash)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(sharedHash)'") == 1)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND modifiedAt = 1700000500 AND revisionCount = 2 AND hasSensitiveRevisions = 1 AND lastAction = 'edit' AND lastTransformRawValue = 'x' AND confidentialContentKey = X'AA'") == 1)
+            }
+        }
+
+        @Test
+        func capturingTrashedContentThatBecomesSensitiveSealsTheRevisionsItKeeps() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let trashed = ClipboardItem.fixture(text: "revive me original")
+                try store.upsert(trashed)
+                try Self.mutate(store, trashed.id) { $0.text = "revive me sealed" }
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(trashed.id.uuidString)' AND isEncrypted = 0") == 1)
+
+                var sensitiveCopy = ClipboardItem.fixture(text: "revive me sealed")
+                sensitiveCopy.sensitivity = .sensitive
+                let revived = try store.capture(sensitiveCopy, updatesCopySequence: false)
+
+                #expect(revived.id == trashed.id)
+                #expect(revived.deletedAt == nil)
+                #expect(revived.revisionCount == 1)
+                #expect(revived.hasSensitiveRevisions == true)
+                let id = trashed.id.uuidString
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id)' AND isEncrypted = 1 AND isSensitive = 1") == 1)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(id)' AND length(confidentialContentKey) = 32") == 1)
+            }
+        }
+
+        // MARK: Blob garbage collection
+
+        @Test
+        func deletingClipsCollectsOnlyBlobsNoRevisionStillReferences() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let first = ClipboardItem.fixture(text: "gc first")
+                let second = ClipboardItem.fixture(text: "gc second")
+                try store.upsert(first)
+                try store.upsert(second)
+                let (onlyFirst, shared, onlySecond, orphan) = (Self.blobHash(10), Self.blobHash(11), Self.blobHash(12), Self.blobHash(13))
+                for hash in [onlyFirst, shared, onlySecond, orphan] {
+                    try Self.seedBlob(at: dbURL, hash: hash)
+                }
+                try Self.seedRevision(at: dbURL, clipID: first.id, sequence: 0, textHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: first.id, sequence: 1, htmlHash: onlyFirst, rtfHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: second.id, sequence: 0, textHash: shared)
+                try Self.seedRevision(at: dbURL, clipID: second.id, sequence: 1, textHash: onlySecond)
+
+                func blobs() throws -> Set<String> {
+                    var result: Set<String> = []
+                    for number in 10...13 {
+                        let hash = Self.blobHash(number)
+                        if try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(hash)'") == 1 {
+                            result.insert(hash)
+                        }
+                    }
+                    return result
+                }
+
+                try store.delete(first.id)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(first.id.uuidString)'") == 0)
+                // Only the deleted clip's own blobs are candidates, so the orphan stays for the open-time sweep.
+                #expect(try blobs() == [shared, onlySecond, orphan])
+
+                try store.delete(ids: [second.id])
+                #expect(try blobs() == [orphan])
+
+                try store.clear()
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+            }
+        }
+
+        @Test
+        func clearKeepingFavoritesCollectsEveryUnreferencedBlobAndKeepsKeptRevisions() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let favorite = ClipboardItem.fixture(text: "kept favorite", isFavorite: true)
+                let plain = ClipboardItem.fixture(text: "plain loser")
+                try store.upsert(favorite)
+                try store.upsert(plain)
+                let (kept, lost, orphan) = (Self.blobHash(20), Self.blobHash(21), Self.blobHash(22))
+                for hash in [kept, lost, orphan] {
+                    try Self.seedBlob(at: dbURL, hash: hash)
+                }
+                try Self.seedRevision(at: dbURL, clipID: favorite.id, sequence: 0, textHash: kept)
+                try Self.seedRevision(at: dbURL, clipID: plain.id, sequence: 0, textHash: lost)
+
+                try store.clear(keepingFavoritesAndTaggedItems: true)
+                #expect(try store.fetchAll().map(\.id) == [favorite.id])
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(kept)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash IN ('\(lost)', '\(orphan)')") == 0)
+            }
+        }
+
+        @Test
+        func openingTheStoreSweepsOrphanBlobsAndRecomputesRevisionHeaders() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let mixed = ClipboardItem.fixture(text: "mixed revisions")
+                let sealedOnly = ClipboardItem.fixture(text: "sealed revision")
+                let clean = ClipboardItem.fixture(text: "clean revisions")
+                let none = ClipboardItem.fixture(text: "no revisions")
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    for item in [mixed, sealedOnly, clean, none] {
+                        try seed.upsert(item)
+                    }
+                    seed.close()
+                }
+                let referenced = Self.blobHash(30)
+                let orphan = Self.blobHash(31)
+                try Self.seedBlob(at: dbURL, hash: referenced)
+                try Self.seedBlob(at: dbURL, hash: orphan)
+                try Self.seedRevision(at: dbURL, clipID: mixed.id, sequence: 0, textHash: referenced)
+                try Self.seedRevision(at: dbURL, clipID: mixed.id, sequence: 1, isSensitive: true)
+                try Self.seedRevision(at: dbURL, clipID: sealedOnly.id, sequence: 0, isEncrypted: true)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 0)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 1)
+                try Self.seedRevision(at: dbURL, clipID: clean.id, sequence: 2)
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET revisionCount = 9, hasSensitiveRevisions = 0 WHERE id = '\(mixed.id.uuidString)';
+                    UPDATE clips SET revisionCount = 1, hasSensitiveRevisions = 0 WHERE id = '\(sealedOnly.id.uuidString)';
+                    UPDATE clips SET revisionCount = 3, hasSensitiveRevisions = 1 WHERE id = '\(clean.id.uuidString)';
+                    UPDATE clips SET revisionCount = 4, hasSensitiveRevisions = 1 WHERE id = '\(none.id.uuidString)';
+                    """)
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(referenced)'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(orphan)'") == 0)
+
+                func header(_ item: ClipboardItem) throws -> (Int?, Bool?) {
+                    let loaded = try #require(try store.fetchAll().first { $0.id == item.id })
+                    return (loaded.revisionCount, loaded.hasSensitiveRevisions)
+                }
+                #expect(try header(mixed) == (2, true))
+                #expect(try header(sealedOnly) == (1, true))
+                #expect(try header(clean) == (3, nil))
+                #expect(try header(none) == (nil, nil))
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(none.id.uuidString)';") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(clean.id.uuidString)';") == 0)
+            }
+        }
+
+        // MARK: Capture matching and revision reads
+
+        @Test
+        func captureMatchesActiveThenKeptThenFavoriteThenNewestDuplicate() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let tag = try store.createTag(name: "Keep", color: "#3B85ED")
+                let older = Date(timeIntervalSince1970: 1_700_000_000)
+                let newer = Date(timeIntervalSince1970: 1_700_000_900)
+
+                // A favorite beats a newer plain duplicate.
+                let favorite = ClipboardItem.fixture(text: "dup favorite", copiedAt: older, isFavorite: true)
+                let newerPlain = ClipboardItem.fixture(text: "dup favorite", copiedAt: newer)
+                try store.upsert(favorite)
+                try store.upsert(newerPlain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup favorite"), updatesCopySequence: false).id == favorite.id)
+
+                // A tagged item beats a newer plain duplicate.
+                let tagged = ClipboardItem.fixture(text: "dup tagged", copiedAt: older, tags: [tag.id])
+                let plain = ClipboardItem.fixture(text: "dup tagged", copiedAt: newer)
+                try store.upsert(tagged)
+                try store.upsert(plain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup tagged"), updatesCopySequence: false).id == tagged.id)
+
+                // A favorite beats a tagged duplicate.
+                let taggedOnly = ClipboardItem.fixture(text: "dup both", copiedAt: newer, tags: [tag.id])
+                let favoriteOnly = ClipboardItem.fixture(text: "dup both", copiedAt: older, isFavorite: true)
+                try store.upsert(taggedOnly)
+                try store.upsert(favoriteOnly)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup both"), updatesCopySequence: false).id == favoriteOnly.id)
+
+                // An active duplicate beats a trashed kept one.
+                let trashedFavorite = ClipboardItem.fixture(text: "dup trashed", copiedAt: newer, isFavorite: true)
+                let activePlain = ClipboardItem.fixture(text: "dup trashed", copiedAt: older)
+                try store.upsert(trashedFavorite)
+                try store.upsert(activePlain)
+                try store.moveToTrash(ids: [trashedFavorite.id], at: Date(timeIntervalSince1970: 1_700_001_000))
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup trashed"), updatesCopySequence: false).id == activePlain.id)
+
+                // Equal rank falls back to the newest copy.
+                let oldPlain = ClipboardItem.fixture(text: "dup plain", copiedAt: older)
+                let newPlain = ClipboardItem.fixture(text: "dup plain", copiedAt: newer)
+                try store.upsert(oldPlain)
+                try store.upsert(newPlain)
+                #expect(try store.capture(ClipboardItem.fixture(text: "dup plain"), updatesCopySequence: false).id == newPlain.id)
+            }
+        }
+
+        @Test
+        func fetchRevisionsOrdersLatestFirstAndMasksSealedRows() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "revisions")
+                try store.upsert(item)
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 0, title: "Plain title", preview: "Plain preview")
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 1, isEncrypted: true, title: "sealed title junk", preview: "sealed preview junk")
+                try Self.seedRevision(at: dbURL, clipID: item.id, sequence: 2, isSensitive: true, title: "flagged title", preview: "flagged preview")
+
+                let revisions = try store.fetchRevisions(for: item.id)
+                #expect(revisions.map(\.sequence) == [2, 1, 0])
+
+                let sealed = try #require(revisions.first { $0.sequence == 1 })
+                #expect(sealed.isSensitive)
+                #expect(sealed.title == nil)
+                #expect(sealed.preview == nil)
+
+                let flagged = try #require(revisions.first { $0.sequence == 2 })
+                #expect(flagged.isSensitive)
+                #expect(flagged.title == nil)
+                #expect(flagged.preview == nil)
+
+                let original = try #require(revisions.first { $0.sequence == 0 })
+                #expect(original.isOriginal)
+                #expect(!original.isSensitive)
+                #expect(original.title == "Plain title")
+                #expect(original.preview == "Plain preview")
+
+                #expect(try store.fetchRevisions(for: UUID()).isEmpty)
+            }
+        }
+
+        @Test
+        func fetchActiveItemHeaderReturnsHeadersOfActiveItemsOnly() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let active = ClipboardItem.fixture(text: "active header")
+                let trashed = ClipboardItem.fixture(text: "trashed header")
+                try store.upsert(active)
+                try store.upsert(trashed)
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                try Self.exec(at: dbURL, "UPDATE clips SET revisionCount = 3 WHERE id = '\(active.id.uuidString)';")
+
+                let header = try #require(try store.fetchActiveItemHeader(id: active.id))
+                #expect(header.id == active.id)
+                #expect(header.revisionCount == 3)
+                #expect(!header.isContentLoaded)
+                #expect(try store.fetchActiveItemHeader(id: trashed.id) == nil)
+                #expect(try store.fetchActiveItemHeader(id: UUID()) == nil)
+            }
+        }
+
+        // MARK: Tracked mutation and revert
+
+        static let tick = Date(timeIntervalSince1970: 1_700_000_900)
+
+        @discardableResult
+        static func mutate(
+            _ store: GRDBHistoryStore,
+            _ id: UUID,
+            action: ClipboardModificationAction = .edit,
+            limit: RevisionHistoryLimit = .unlimited,
+            _ change: (inout ClipboardItem) -> Void
+        ) throws -> ClipMutationOutcome {
+            try #require(try store.applyTrackedMutation(
+                to: id,
+                action: action,
+                transformRawValue: nil,
+                limit: limit,
+                modifiedAt: tick,
+                convertingExternalAssets: false,
+                marksConfidentialContent: false,
+                mutating: change
+            ))
+        }
+
+        static func revisionSequences(at dbURL: URL, _ id: UUID) throws -> [Int] {
+            let text = try queryText(
+                at: dbURL,
+                "SELECT group_concat(sequence) FROM (SELECT sequence FROM clip_revisions WHERE clipId = '\(id.uuidString)' ORDER BY sequence);"
+            )
+            return (text ?? "").split(separator: ",").compactMap { Int($0) }
+        }
+
+        @Test
+        func redactedSecretRevisionIsSealedAndLeavesNoCanaryInTheDatabaseFiles() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let textCanary = ["sk", "-proj-", "REVCANARY_TEXT_", "0123456789abcdef"].joined()
+                let titleCanary = ["TITLE", "_REVCANARY_", "9876543210zyxwvu"].joined()
+                let htmlCanary = ["https://leak.example/", "REVCANARY_HREF_", "5566778899aabbcc"].joined()
+                let item = ClipboardItem.fixture(
+                    kind: .richText,
+                    title: titleCanary,
+                    text: "token \(textCanary)",
+                    html: "<a href=\"\(htmlCanary)\">link</a>"
+                )
+                try store.upsert(item)
+
+                try Self.mutate(store, item.id) {
+                    $0.title = nil
+                    $0.text = "REDACTED"
+                    $0.setFormatting(html: nil, rtfData: nil)
+                }
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%' AND isEncrypted = 1") >= 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash NOT LIKE 'e:%'") == 0)
+
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary, htmlCanary], inDatabaseAt: directory)
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                let original = try #require(bundle.revisions.first)
+                #expect(original.summary.isSensitive)
+                #expect(original.text == "token \(textCanary)")
+                #expect(original.html == "<a href=\"\(htmlCanary)\">link</a>")
+                #expect(original.summary.title == titleCanary)
+            }
+        }
+
+        @Test
+        func tamperedSealedRevisionRowsAreLeftOutOfExportsAndRefusedByRevert() throws {
+            func seeded(_ store: GRDBHistoryStore, _ text: String) throws -> UUID {
+                let item = ClipboardItem.fixture(text: text, sensitivity: .sensitive)
+                try store.upsert(item)
+                try Self.mutate(store, item.id) { $0.text = "after \(text)" }
+                return item.id
+            }
+            let bodyA = ["sk", "-proj-", "TAMPER_A_", "0123456789abcdef"].joined()
+            let bodyB = ["sk", "-proj-", "TAMPER_B_", "fedcba9876543210"].joined()
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let id = try seeded(store, bodyA)
+                #expect(try store.fetchExportableItemBundle(id: id, includesRevisions: true)?.revisions.count == 1)
+
+                // (a) an oversized hash is refused without trapping.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))' WHERE clipId = '\(id.uuidString)';")
+                // An export leaves out a revision that cannot be read, and still loads the item.
+                let damaged = try #require(try store.fetchExportableItemBundle(id: id, includesRevisions: true))
+                #expect(damaged.revisions.isEmpty)
+                #expect(damaged.item.id == id)
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let id = try seeded(store, bodyA)
+                // (b) a sealed row cannot be turned into a plain one.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 0 WHERE clipId = '\(id.uuidString)';")
+                let downgraded = try #require(try store.fetchExportableItemBundle(id: id, includesRevisions: true))
+                #expect(downgraded.revisions.isEmpty)
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let idA = try seeded(store, bodyA)
+                let idB = try seeded(store, bodyB)
+                // (c) a blob name moved from one clip to another does not verify.
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(idA.uuidString)')
+                    WHERE clipId = '\(idB.uuidString)';
+                    """)
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: idB, toSequence: 0, convertingExternalAssets: false)
+                }
+                #expect(try store.revert(clipID: idA, toSequence: 0, convertingExternalAssets: false) != nil)
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let id = try seeded(store, bodyA)
+                // (c) the sensitivity of a sealed row is bound to it.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET sensitivity = 'notSensitive' WHERE clipId = '\(id.uuidString)';")
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(id.uuidString)'") == 1)
+            }
+        }
+
+        @Test
+        func anExportBundleLeavesOutOnlyTheRevisionThatCannotBeRead() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "base", mutations: 3)
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))'
+                    WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;
+                    """)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.summary.sequence) == [0, 2])
+                #expect(bundle.revisions.map(\.text) == ["base", "base v2"])
+            }
+        }
+
+        @Test
+        func revertingRichTextRestoresBodyFormattingAndKeepsTagsFavoriteAndPlace() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let tag = try store.createTag(name: "Work", color: "#3B85ED")
+                let html = "<p>Rich <b>body</b></p>"
+                let rtf = Data("{\\rtf1\\ansi Rich body}".utf8)
+                var item = ClipboardItem.fixture(
+                    kind: .richText, text: "Rich body", rtfData: rtf, html: html, isFavorite: true, tags: [tag.id]
+                )
+                item.tagOrders = [tag.id: 4]
+                item.favoriteOrder = 2
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, item.id, action: .transform) {
+                    $0.text = "RICH BODY"
+                    $0.setFormatting(html: "<p>RICH</p>", rtfData: nil)
+                }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                let updatedItem = update.item
+                #expect(update.recordedSequence == 0)
+                #expect(!update.previousItem.isContentLoaded)
+                #expect(updatedItem.modifiedAt == Date(timeIntervalSince1970: 1_700_000_900))
+                #expect(updatedItem.revisionCount == 1)
+                #expect(updatedItem.hasSensitiveRevisions == nil)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "transform")
+
+                let reverted = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.modifiedAt == nil)
+                #expect(reverted.item.revisionCount == nil)
+                #expect(reverted.poppedRevisions.count == 1)
+                #expect(try #require(reverted.preRevertSnapshot).decodedSnapshot().text == "RICH BODY")
+
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(!header.isContentLoaded)
+                #expect(header.tagOrders == [tag.id: 4])
+                #expect(header.favoriteOrder == 2)
+                #expect(header.isFavorite)
+                #expect(header.deletedAt == nil)
+                let full = try store.loadingContent(of: header, scope: .full)
+                #expect(full.text == "Rich body")
+                #expect(full.html == html)
+                #expect(full.rtfData == rtf)
+
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "id = '\(item.id.uuidString)' AND modifiedAt IS NULL AND lastAction IS NULL AND revisionCount = 0") == 1)
+            }
+        }
+
+        @Test
+        func revertingALinkChangedToTextDoesNotBringBackStaleLinkPreview() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let details = LinkPreviewDetails(
+                    url: "https://example.com/page", title: "Example", description: "A page",
+                    imagePath: nil, faviconPath: nil, fetchedAt: Date(timeIntervalSince1970: 1_700_000_000)
+                )
+                let item = ClipboardItem.fixture(kind: .link, text: "https://example.com/page", linkPreviewDetails: details)
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, item.id) {
+                    $0.kind = .text
+                    $0.text = "plain words now"
+                }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                let updatedItem = update.item
+                #expect(updatedItem.kind == .text)
+
+                let reverted = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.kind == .link)
+                #expect(reverted.item.linkPreviewDetails == nil)
+                let full = try store.loadingContent(of: try #require(try store.fetchAll().first { $0.id == item.id }), scope: .full)
+                #expect(full.kind == .link)
+                #expect(full.text == "https://example.com/page")
+                #expect(full.linkPreviewDetails == nil)
+            }
+        }
+
+        @Test
+        func renamingAnImageKeepsItsRecognizedTextQRTextAndAsset() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let png = try TestSupport.makePNGData(pixelWidth: 8, pixelHeight: 8, color: .systemTeal)
+                let id = UUID()
+                let assetURL = try store.writeManagedAsset(pngData: png, role: .image, clipID: id, encrypted: false)
+                let item = ClipboardItem.fixture(
+                    id: id, kind: .image, title: "Before", text: "Recognized words", qrCodeText: "QR payload",
+                    assetPath: assetURL.path, imageDigest: store.computeImageDigest(forPNGData: png)
+                )
+                try store.upsert(item)
+
+                let outcome = try Self.mutate(store, id, action: .rename) { $0.title = "After" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                let snapshot = update.previousSnapshot
+                #expect(snapshot.summary.title == "Before")
+                #expect(snapshot.summary.preview == nil)
+                #expect(try snapshot.decodedSnapshot().text == nil)
+
+                func assertIntact(_ step: String) throws {
+                    let header = try #require(try store.fetchAll().first { $0.id == id })
+                    let full = try store.loadingContent(of: header, scope: .full)
+                    #expect(full.text == "Recognized words", "\(step)")
+                    #expect(full.qrCodeText == "QR payload", "\(step)")
+                    #expect(full.assetPath == assetURL.path, "\(step)")
+                    #expect(FileManager.default.fileExists(atPath: assetURL.path), "\(step)")
+                }
+                try assertIntact("rename")
+                #expect(try store.fetchAll().first?.title == "After")
+
+                let reverted = try #require(try store.revert(clipID: id, toSequence: 0, convertingExternalAssets: false))
+                #expect(reverted.item.title == "Before")
+                try assertIntact("revert")
+            }
+        }
+
+        @Test
+        func originalStaysPinnedAcrossMoreMutationsThanTheLimitKeeps() throws {
+            let cases: [(RevisionHistoryLimit, Int, [Int])] = [
+                (.originalOnly, 4, [0]),
+                (.revisions(5), 9, [0, 4, 5, 6, 7, 8]),
+                (.unlimited, 12, Array(0...11)),
+                (.off, 3, []),
+            ]
+            for (limit, mutations, expectedSequences) in cases {
+                try TestSupport.withTemporaryHistoryStore { store, directory in
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                    let item = ClipboardItem.fixture(text: "original text")
+                    try store.upsert(item)
+                    for step in 1...mutations {
+                        try Self.mutate(store, item.id, limit: limit) { $0.text = "version \(step)" }
+                    }
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == expectedSequences, "\(limit)")
+                    let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.map(\.summary.sequence) == expectedSequences, "\(limit)")
+                    if limit.isTrackingEnabled {
+                        #expect(bundle.revisions.first?.text == "original text", "\(limit)")
+                        #expect(bundle.revisions.first?.summary.isOriginal == true)
+                    }
+                    #expect(bundle.item.text == "version \(mutations)")
+                    #expect(bundle.item.modifiedAt != nil, "\(limit)")
+                    #expect(bundle.item.revisionCount == (expectedSequences.isEmpty ? nil : expectedSequences.count), "\(limit)")
+                    #expect(try Self.count(at: dbURL, "clip_revision_blobs") == expectedSequences.count, "\(limit)")
+                }
+            }
+        }
+
+        @Test
+        func unchangedMutationWritesNothing() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(title: "Same", text: "same body")
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "same body" }
+                guard case .unchanged(let unchanged) = outcome else {
+                    Issue.record("Expected an unchanged outcome")
+                    return
+                }
+                #expect(unchanged.id == item.id)
+                #expect(unchanged.modifiedAt == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "modifiedAt IS NULL AND lastAction IS NULL AND revisionCount = 0") == 1)
+                #expect(try store.applyTrackedMutation(
+                    to: UUID(), action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Self.tick
+                ) { $0.text = "x" } == nil)
+            }
+        }
+
+        @Test
+        func aChangeFromABodyAboveTheRevisionLimitIsMadeWithoutBeingRecorded() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+                let item = ClipboardItem.fixture(text: huge)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "small end" }
+                guard case .updatedWithoutRecord(let previous, let updated) = outcome else {
+                    Issue.record("Expected updatedWithoutRecord")
+                    return
+                }
+                #expect(!previous.isContentLoaded)
+                #expect(updated.revisionCount == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(try store.loadingContent(of: header, scope: .body).text == "small end")
+            }
+        }
+
+        @Test
+        func aChangeToABodyAboveTheRevisionLimitIsRecordedAndCannotBeRedone() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "small start")
+                try store.upsert(item)
+                let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+                let outcome = try Self.mutate(store, item.id) { $0.text = huge }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected updated")
+                    return
+                }
+                #expect(update.postPayload == nil)
+                #expect(update.recordedSequence == 0)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "small start")
+                #expect(try Self.revisionSequences(at: dbURL, item.id).isEmpty)
+            }
+        }
+
+        @Test
+        func theStoreReportsABodyTooLargeToRecordFromItsStoredSize() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let cap = RevisionBlobCodec.defaultMaxOutputBytes
+                let small = ClipboardItem.fixture(text: "small body")
+                let atCap = ClipboardItem.fixture(text: TestSupport.quicklyScannedText(utf8Count: cap))
+                #expect(atCap.text?.utf8.count == cap)
+                let overCap = ClipboardItem.fixture(text: String(repeating: "b", count: cap + 1))
+                let sealedOverCap = ClipboardItem.fixture(
+                    text: String(repeating: "c", count: cap + 1), sensitivity: .sensitive
+                )
+                let overCapFormatting = ClipboardItem.fixture(
+                    kind: .richText, text: "short", rtfData: Data(count: cap + 1), html: "<b>short</b>"
+                )
+                for item in [small, atCap, overCap, sealedOverCap, overCapFormatting] {
+                    try store.upsert(item)
+                }
+
+                #expect(try !store.holdsBodyTooLargeToRecord(for: small.id))
+                #expect(try !store.holdsBodyTooLargeToRecord(for: atCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: overCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: sealedOverCap.id))
+                #expect(try store.holdsBodyTooLargeToRecord(for: overCapFormatting.id))
+                #expect(try !store.holdsBodyTooLargeToRecord(for: UUID()))
+            }
+        }
+
+        @Test
+        func sealedMergeRevisionsAreStoredRawWhileOtherSealedRevisionsAreCompressed() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let secret = ["sk", "-proj-", "MERGE_BLOB_", "0123456789abcdef"].joined()
+                let item = ClipboardItem.fixture(
+                    text: String(repeating: "\(secret) padding padding ", count: 40), sensitivity: .sensitive
+                )
+                try store.upsert(item)
+                try Self.mutate(store, item.id, action: .copyAndMerge) {
+                    $0.text = String(repeating: "\(secret) merged merged ", count: 40)
+                }
+                try Self.mutate(store, item.id, action: .edit) {
+                    $0.text = String(repeating: "\(secret) edited edited ", count: 40)
+                }
+                func compression(_ sequence: Int) throws -> Int? {
+                    try Self.queryInt(at: dbURL, """
+                        SELECT compression FROM clip_revision_blobs
+                        WHERE hash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(item.id.uuidString)' AND sequence = \(sequence));
+                        """)
+                }
+                #expect(try compression(0) == 1)
+                #expect(try compression(1) == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 1 AND action = 'copyAndMerge'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%'") == 2)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions[1].text == String(repeating: "\(secret) merged merged ", count: 40))
+            }
+        }
+
+        @Test
+        func plainRevisionBlobsAreCompressedAndSharedAcrossClipsAndAHealedBlobIsRewritten() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let html = String(repeating: "<p class=\"row\">shared formatting body</p>\n", count: 800)
+                #expect(html.utf8.count >= 32 * 1024)
+                func clip(_ text: String) throws -> ClipboardItem {
+                    let item = ClipboardItem.fixture(kind: .richText, text: text, html: html)
+                    try store.upsert(item)
+                    return item
+                }
+                let first = try clip("first clip")
+                let second = try clip("second clip")
+                for item in [first, second] {
+                    try Self.mutate(store, item.id) { $0.text = "changed \(item.text ?? "")" }
+                }
+
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%' AND length(hash) = 66") == 3)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%'") == 0)
+                let htmlHash = try #require(try Self.queryText(at: dbURL, "SELECT htmlHash FROM clip_revisions WHERE clipId = '\(first.id.uuidString)';"))
+                #expect(try Self.queryText(at: dbURL, "SELECT htmlHash FROM clip_revisions WHERE clipId = '\(second.id.uuidString)';") == htmlHash)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(htmlHash)' AND compression = 1 AND length(bytes) < rawByteLength") == 1)
+
+                try store.delete(first.id)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(htmlHash)'") == 1)
+
+                try Self.exec(at: dbURL, "UPDATE clip_revision_blobs SET bytes = X'0001' WHERE hash = '\(htmlHash)';")
+                let third = try clip("third clip")
+                try Self.mutate(store, third.id) { $0.text = "changed third" }
+                let bundle = try #require(try store.fetchExportableItemBundle(id: second.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.html == html)
+                #expect(try #require(try store.fetchExportableItemBundle(id: third.id, includesRevisions: true)).revisions.first?.html == html)
+
+                try store.delete(second.id)
+                try store.delete(third.id)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+            }
+        }
+
+        @Test
+        func restoreMutationStateKeepsLiveTagOrdersAndIgnoresMissingOrTrashedItems() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                let tag = try store.createTag(name: "Live", color: "#3B85ED")
+                var item = ClipboardItem.fixture(text: "undo me", tags: [tag.id])
+                item.tagOrders = [tag.id: 7]
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "mutated" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                let previousSnapshot = update.previousSnapshot
+
+                var live = try #require(try store.fetchActiveItemHeader(id: item.id))
+                live.tagOrders = [tag.id: 9]
+                try store.upsert(live)
+
+                func request(
+                    _ id: UUID,
+                    expecting expected: ClipboardItem,
+                    restoring: Bool = true,
+                    target: EncodedRevisionSnapshot? = previousSnapshot
+                ) -> ClipboardRevisionRestoreRequest {
+                    ClipboardRevisionRestoreRequest(
+                        clipID: id, expectedState: ClipboardRevisionExpectedState(of: expected),
+                        restoresBodyAndFormatting: restoring, target: target,
+                        linkPreviewDetails: nil, targetCopyMetadata: nil, modifiedAt: nil,
+                        lastAction: nil, lastTransformRawValue: nil, insertingRevisions: [], deletingSequences: [0]
+                    )
+                }
+                let restored = try #require(try store.restoreMutationState(
+                    request(item.id, expecting: update.item), convertingExternalAssets: false
+                ))
+                #expect(restored.tagOrders == [tag.id: 9])
+                #expect(restored.modifiedAt == nil)
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "undo me")
+
+                #expect(throws: RevisionBlobCodecError.corruptedData) {
+                    _ = try store.restoreMutationState(
+                        request(item.id, expecting: restored, target: nil), convertingExternalAssets: false
+                    )
+                }
+                #expect(try store.restoreMutationState(
+                    request(item.id, expecting: restored, restoring: false, target: nil), convertingExternalAssets: false
+                ) != nil)
+
+                #expect(try store.restoreMutationState(request(UUID(), expecting: restored), convertingExternalAssets: false) == nil)
+                try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_001_000))
+                #expect(try store.restoreMutationState(request(item.id, expecting: restored), convertingExternalAssets: false) == nil)
+                #expect(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false) == nil)
+                #expect(try store.applyTrackedMutation(
+                    to: item.id, action: .edit, transformRawValue: nil, limit: .unlimited, modifiedAt: Self.tick
+                ) { $0.text = "no" } == nil)
+            }
+        }
+
+        @Test
+        func exportableBundleIsNilForTrashedOrExpiringItems() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let live = ClipboardItem.fixture(text: "exportable")
+                let trashed = ClipboardItem.fixture(text: "trashed")
+                let expiring = ClipboardItem.fixture(text: "expiring")
+                for item in [live, trashed, expiring] {
+                    try store.upsert(item)
+                }
+                try store.moveToTrash(ids: [trashed.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 4102444800 WHERE id = '\(expiring.id.uuidString)';")
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: live.id, includesRevisions: false))
+                #expect(bundle.item.id == live.id)
+                #expect(bundle.revisions.isEmpty)
+                #expect(try store.fetchExportableItemBundle(id: trashed.id, includesRevisions: true) == nil)
+                #expect(try store.fetchExportableItemBundle(id: expiring.id, includesRevisions: false) == nil)
+                #expect(try store.fetchExportableItemBundle(id: UUID(), includesRevisions: false) == nil)
+            }
+        }
+
+        // MARK: Hardened revert, sealing and open-time sweep
+
+        @Test
+        func revertingPastAnUnreadableLaterRevisionDeletesItAndStillNeedsTheTargetToVerify() throws {
+            let corruptHash = String(repeating: "a", count: 300)
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "base", mutations: 4)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2, 3])
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = '\(corruptHash)'
+                    WHERE clipId = '\(item.id.uuidString)' AND sequence IN (2, 3);
+                    """)
+
+                let result = try #require(try store.revert(clipID: item.id, toSequence: 1, convertingExternalAssets: false))
+
+                #expect(try store.loadingContent(of: result.item, scope: .body).text == "base v1")
+                #expect(result.poppedRevisions.count == 1)
+                #expect(try result.poppedRevisions[0].decodedSnapshot().text == "base v1")
+                let preRevert = try #require(result.preRevertSnapshot)
+                #expect(try preRevert.decodedSnapshot().text == "base v4")
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "base", mutations: 3)
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET textHash = '\(corruptHash)'
+                    WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;
+                    """)
+
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    _ = try store.revert(clipID: item.id, toSequence: 1, convertingExternalAssets: false)
+                }
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                let header = try #require(try store.fetchAll().first { $0.id == item.id })
+                #expect(try store.loadingContent(of: header, scope: .body).text == "base v3")
+            }
+        }
+
+        @Test
+        func revertingAnItemWhoseBodyIsTooLargeToKeepStillRevertsAndReturnsNoSnapshot() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "small start")
+                try store.upsert(item)
+                try Self.mutate(store, item.id) { $0.text = "small middle" }
+                let huge = String(repeating: "a", count: RevisionBlobCodec.defaultMaxOutputBytes + 1)
+                try Self.mutate(store, item.id) { $0.text = huge }
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1])
+
+                let result = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+
+                #expect(result.preRevertSnapshot == nil)
+                #expect(result.poppedRevisions.isEmpty)
+                #expect(try store.loadingContent(of: result.item, scope: .body).text == "small start")
+                #expect(try Self.revisionSequences(at: dbURL, item.id).isEmpty)
+                #expect(result.item.revisionCount == nil)
+            }
+        }
+
+        @Test
+        func markingAnItemSensitiveStampsRevisionsThatWereAlreadySealedSoARevertKeepsItSensitive() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let secret = ["sk", "-proj-", "STAMP_CANARY_", "0123456789abcdef"].joined()
+                // The item says nothing about its sensitivity, so a revision that
+                // holds the secret is sealed without being stamped as sensitive.
+                let item = ClipboardItem.fixture(text: secret)
+                try store.upsert(item)
+                try Self.mutate(store, item.id) { $0.text = "clean one" }
+                try Self.mutate(store, item.id) { $0.text = "clean two" }
+                let idClause = "clipId = '\(item.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND sequence = 0 AND isEncrypted = 1") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND (sensitivity IS NULL OR sensitivity != 'sensitive')") == 1)
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: idClause) == 2)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL") == 2)
+                // The seal covers what a revision says, so each one still verifies.
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == [secret, "clean one"])
+                #expect(bundle.revisions.allSatisfy { $0.summary.sensitivity == .sensitive })
+
+                let toOne = try #require(try store.revert(clipID: item.id, toSequence: 1, convertingExternalAssets: false))
+                #expect(toOne.item.sensitivity == .sensitive)
+                let toOriginal = try #require(try store.revert(clipID: item.id, toSequence: 0, convertingExternalAssets: false))
+                #expect(toOriginal.item.sensitivity == .sensitive)
+                #expect(try store.loadingContent(of: toOriginal.item, scope: .body).text == secret)
+            }
+        }
+
+        @Test
+        func openingTheStoreSealsPlainRevisionsOfSensitiveClipsAndRepairsTheirConfidentialKey() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let textCanary = "SWEEPCANARY_TEXT_0123456789abcdef"
+                let titleCanary = "SWEEPCANARY_TITLE_fedcba9876543210"
+                let marked = ClipboardItem.fixture(title: titleCanary, text: textCanary)
+                let bystander = ClipboardItem.fixture(text: "bystander body")
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(marked)
+                    try seed.upsert(bystander)
+                    try Self.mutate(seed, marked.id) {
+                        $0.title = nil
+                        $0.text = "changed away"
+                    }
+                    try Self.mutate(seed, bystander.id) { $0.text = "bystander changed" }
+                    seed.close()
+                }
+                // A build that does not know about revisions marks the item sensitive and leaves its revisions as they are.
+                try Self.exec(at: dbURL, "UPDATE clips SET sensitivity = 'sensitive' WHERE id = '\(marked.id.uuidString)';")
+                let markedClause = "clipId = '\(marked.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(markedClause) AND isEncrypted = 0") == 1)
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(marked.id.uuidString)';") == 1)
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(markedClause) AND isEncrypted = 0") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(markedClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "clipId = '\(bystander.id.uuidString)' AND isEncrypted = 0") == 1)
+                #expect(try Self.queryInt(at: dbURL, "SELECT length(confidentialContentKey) FROM clips WHERE id = '\(marked.id.uuidString)';") == 32)
+                #expect(try Self.queryInt(at: dbURL, "SELECT confidentialContentKey IS NULL FROM clips WHERE id = '\(bystander.id.uuidString)';") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 1)
+
+                store.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary], inDatabaseAt: directory)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: marked.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.text == textCanary)
+                #expect(bundle.revisions.first?.summary.title == titleCanary)
+            }
+        }
+
+        @Test
+        func openingTheStoreMarksSealedRevisionsOfSensitiveClipsAsSensitiveWhenTheyDoNotSayTheyAre() throws {
+            try TestSupport.withTemporaryDirectory { directory in
+                let masterKey = SymmetricKey(size: .bits256)
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let secret = ["sk", "-proj-", "SWEEPSTAMP_", "0123456789abcdef"].joined()
+                // The item says nothing about its sensitivity, so the revision
+                // that holds the secret is sealed without being marked sensitive.
+                let item = ClipboardItem.fixture(text: secret)
+                do {
+                    let seed = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                    try seed.upsert(item)
+                    try Self.mutate(seed, item.id) { $0.text = "clean" }
+                    seed.close()
+                }
+                let idClause = "clipId = '\(item.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND sensitivity IS NULL") == 1)
+                try Self.exec(at: dbURL, "UPDATE clips SET sensitivity = 'sensitive' WHERE id = '\(item.id.uuidString)';")
+
+                let store = GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider(key: masterKey))
+                defer { store.close() }
+                #expect(store.lockState == .unlocked)
+
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL") == 1)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.text == secret)
+                #expect(bundle.revisions.first?.summary.sensitivity == .sensitive)
+            }
+        }
+
+        @Test
+        func evictingRevisionsLeavesOutAnUnsealedRevisionWhoseBlobNoLongerMatchesItsName() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "evict", mutations: 3)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                // The blob keeps its length and its name but not its bytes.
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revision_blobs SET bytes = zeroblob(length(bytes))
+                    WHERE hash = (SELECT textHash FROM clip_revisions WHERE clipId = '\(item.id.uuidString)' AND sequence = 1);
+                    """)
+
+                let outcome = try Self.mutate(store, item.id, limit: .originalOnly) { $0.text = "evict v4" }
+
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(update.evictedRevisions.map(\.summary.sequence) == [2])
+                #expect(try update.evictedRevisions.map { try $0.decodedSnapshot().text } == ["evict v2"])
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+            }
+        }
+
+        @Test
+        func restoringAStateWithTheSameBodyKeepsTheSensitivityAndTheEarlierExpiryTheItemHasNow() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                var item = ClipboardItem.fixture(text: "same body")
+                item.expiresAt = Date(timeIntervalSince1970: 4_000_000_000)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id, action: .rename) { $0.title = "Renamed" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                #expect(update.previousSnapshot.summary.sensitivity == nil)
+                #expect(update.previousSnapshot.summary.expiresAt == Date(timeIntervalSince1970: 4_000_000_000))
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 3900000000 WHERE id = '\(item.id.uuidString)';")
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(restored.title == update.previousItem.title)
+                #expect(restored.sensitivity == .sensitive)
+                #expect(restored.expiresAt == Date(timeIntervalSince1970: 3_900_000_000))
+            }
+        }
+
+        @Test
+        func restoringAStateWithADifferentBodyTakesItsSensitivityAndExpiry() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                var item = ClipboardItem.fixture(text: "before")
+                item.expiresAt = Date(timeIntervalSince1970: 4_000_000_000)
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "after" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                try Self.exec(at: dbURL, "UPDATE clips SET expiresAt = 3900000000 WHERE id = '\(item.id.uuidString)';")
+
+                let restored = try #require(try store.restoreMutationState(
+                    Self.undoRequest(of: update), convertingExternalAssets: false
+                ))
+                #expect(try store.loadingContent(of: restored, scope: .body).text == "before")
+                #expect(restored.sensitivity == nil)
+                #expect(restored.expiresAt == Date(timeIntervalSince1970: 4_000_000_000))
+            }
+        }
+
+        @Test
+        func restoreMutationStateLeavesAnItemThatChangedSinceTheStepWasRecorded() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = ClipboardItem.fixture(text: "before")
+                try store.upsert(item)
+                let outcome = try Self.mutate(store, item.id) { $0.text = "after" }
+                guard case .updated(let update) = outcome else {
+                    Issue.record("Expected an updated outcome")
+                    return
+                }
+                try Self.mutate(store, item.id, action: .copyAndMerge) { $0.text = "after merged" }
+
+                #expect(try store.restoreMutationState(Self.undoRequest(of: update), convertingExternalAssets: false) == nil)
+                let live = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(try store.loadingContent(of: live, scope: .body).text == "after merged")
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1])
+            }
+        }
+
+        /// The request that undoes the change.
+        static func undoRequest(of update: TrackedMutationUpdate) -> ClipboardRevisionRestoreRequest {
+            ClipboardRevisionRestoreRequest(
+                clipID: update.item.id,
+                expectedState: ClipboardRevisionExpectedState(of: update.item),
+                restoresBodyAndFormatting: true,
+                target: update.previousSnapshot,
+                linkPreviewDetails: nil,
+                targetCopyMetadata: nil,
+                modifiedAt: nil,
+                lastAction: nil,
+                lastTransformRawValue: nil,
+                insertingRevisions: update.evictedRevisions,
+                deletingSequences: update.recordedSequence.map { [$0] } ?? []
+            )
+        }
+
+        // MARK: Sensitivity, clearing, pruning and expiry
+
+        /// Stores an item and changes its text `mutations` times, so it holds
+        /// `mutations` revisions, the original among them.
+        @discardableResult
+        static func seedRevised(
+            _ store: GRDBHistoryStore,
+            text: String = "start",
+            kind: ClipboardKind = .text,
+            html: String? = nil,
+            sensitivity: ItemSensitivity? = nil,
+            mutations: Int
+        ) throws -> ClipboardItem {
+            let item = ClipboardItem.fixture(kind: kind, text: text, html: html, sensitivity: sensitivity)
+            try store.upsert(item)
+            for step in 1...max(mutations, 1) where mutations > 0 {
+                try mutate(store, item.id) { $0.text = "\(text) v\(step)" }
+            }
+            return item
+        }
+
+        @Test
+        func markingAnItemSensitiveSealsItsPlainRevisionsAndScrubsEarlierPlaintext() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let textCanary = "PLAINCANARY_TEXT_0123456789abcdef"
+                let titleCanary = "PLAINCANARY_TITLE_fedcba9876543210"
+                let htmlCanary = "PLAINCANARY_HTML_aabbccddeeff0011"
+                let item = ClipboardItem.fixture(
+                    kind: .richText, title: titleCanary, text: textCanary, html: "<p>\(htmlCanary)</p>"
+                )
+                try store.upsert(item)
+                try Self.mutate(store, item.id) {
+                    $0.title = nil
+                    $0.text = "changed"
+                    $0.setFormatting(html: nil, rtfData: nil)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0 AND isSensitive = 0 AND integrity IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 2)
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL AND sensitivity = 'sensitive'") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'e:%' AND isEncrypted = 1") == 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+
+                store.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary, htmlCanary], inDatabaseAt: directory)
+
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.first?.text == textCanary)
+                #expect(bundle.revisions.first?.html == "<p>\(htmlCanary)</p>")
+                #expect(bundle.revisions.first?.summary.title == titleCanary)
+                #expect(bundle.revisions.first?.summary.confidentialContentKey?.count == 32)
+            }
+        }
+
+        @Test
+        func sealingRevisionsPromotesTheEarliestSurvivorWhenTheOriginalIsUnreadable() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "seal me", mutations: 3)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revision_blobs SET bytes = X'00'
+                    WHERE hash = (SELECT textHash FROM clip_revisions WHERE sequence = 0);
+                    """)
+
+                _ = try #require(try store.setSensitivity(.sensitive, for: item.id))
+
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 2])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND transformRawValue IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1 AND isSensitive = 1 AND integrity IS NOT NULL") == 2)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 2)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == ["seal me v1", "seal me v2"])
+                #expect(bundle.revisions.map(\.summary.sequence) == [0, 2])
+            }
+        }
+
+        @Test
+        func clearRevisionsRefusesSensitiveHydrationAndDeletesDamagedRowsOtherwise() throws {
+            let secret = ["sk", "-proj-", "CLEAR_SECRET_", "0123456789abcdef"].joined()
+
+            // Hydrating a sensitive revision needs confirmation, and nothing is deleted.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: secret, sensitivity: .sensitive, mutations: 2)
+                #expect(throws: HistoryStoreError.requiresSensitiveConfirmation) {
+                    _ = try store.clearRevisions(for: item.id, hydratingSnapshots: true)
+                }
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 2)
+                #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 2)
+
+                // Without hydration, damaged sealed rows are deleted and nothing is opened.
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET integrity = X'0102030405', textHash = '\(String(repeating: "b", count: 300))';")
+                let result = try #require(try store.clearRevisions(for: item.id, hydratingSnapshots: false))
+                #expect(result.clearedRevisions.isEmpty)
+                #expect(result.previousItem.revisionCount == 2)
+                #expect(result.item.revisionCount == nil)
+                #expect(result.item.modifiedAt == nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clips", where: "modifiedAt IS NULL AND lastAction IS NULL AND hasSensitiveRevisions = 0") == 1)
+                #expect(try store.clearRevisions(for: UUID(), hydratingSnapshots: false) == nil)
+            }
+
+            // Hydrating plain revisions skips damaged ones and still deletes them.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "plain clear", mutations: 3)
+                let damaged = "p:" + String(repeating: "0", count: 64)
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET textHash = '\(damaged)' WHERE sequence = 1;")
+                let result = try #require(try store.clearRevisions(for: item.id, hydratingSnapshots: true))
+                #expect(result.clearedRevisions.count == 2)
+                #expect(try result.clearedRevisions.map { try $0.decodedSnapshot().text } == ["plain clear", "plain clear v2"])
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+            }
+        }
+
+        @Test
+        func pruningKeepsTheOriginalForEveryLimitButOff() throws {
+            for (limit, expected) in [
+                (RevisionHistoryLimit.originalOnly, [0]),
+                (.revisions(2), [0, 4, 5]),
+            ] {
+                try TestSupport.withTemporaryHistoryStore { store, directory in
+                    let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                    let item = try Self.seedRevised(store, mutations: 6)
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2, 3, 4, 5])
+                    let headers = try store.pruneRevisions(to: limit)
+                    #expect(headers.map(\.id) == [item.id], "\(limit)")
+                    #expect(headers.first?.revisionCount == expected.count, "\(limit)")
+                    #expect(headers.first?.modifiedAt != nil, "\(limit)")
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == expected, "\(limit)")
+                    #expect(try Self.count(at: dbURL, "clip_revision_blobs") == expected.count, "\(limit)")
+                    #expect(try store.pruneRevisions(to: limit).isEmpty, "\(limit)")
+                }
+            }
+
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, mutations: 3)
+                #expect(try store.pruneRevisions(to: .unlimited).isEmpty)
+                let headers = try store.pruneRevisions(to: .off)
+                #expect(headers.map(\.id) == [item.id])
+                #expect(headers.first?.revisionCount == nil)
+                #expect(headers.first?.modifiedAt != nil)
+                #expect(try Self.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "edit")
+            }
+        }
+
+        @Test
+        func revisionLimitQueriesReportWhatIsStored() throws {
+            try TestSupport.withTemporaryHistoryStore { store, _ in
+                for limit in [RevisionHistoryLimit.off, .originalOnly, .revisions(5), .unlimited] {
+                    #expect(try !store.hasRevisionsExceeding(limit: limit), "\(limit)")
+                }
+                #expect(try store.maxStoredIntermediateRevisions() == 0)
+
+                try Self.seedRevised(store, text: "a", mutations: 6)
+                try Self.seedRevised(store, text: "b", mutations: 2)
+                #expect(try store.maxStoredIntermediateRevisions() == 5)
+                #expect(try store.hasRevisionsExceeding(limit: .off))
+                #expect(try store.hasRevisionsExceeding(limit: .originalOnly))
+                #expect(try store.hasRevisionsExceeding(limit: .revisions(4)))
+                #expect(try !store.hasRevisionsExceeding(limit: .revisions(5)))
+                #expect(try !store.hasRevisionsExceeding(limit: .unlimited))
+                #expect(try !store.hasAnySensitiveRevisions())
+            }
+        }
+
+        @Test
+        func purgingSensitiveRevisionsBatchesPastFiveHundredIDsAndPromotesTheOldestSurvivor() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let first = try Self.seedRevised(store, text: "first", mutations: 3)
+                let second = try Self.seedRevised(store, text: "second", mutations: 3)
+                let bystander = try Self.seedRevised(store, text: "bystander", mutations: 3)
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET isSensitive = 1 WHERE sequence IN (0, 1);")
+                try Self.exec(at: dbURL, "UPDATE clips SET hasSensitiveRevisions = 1;")
+                #expect(try store.hasAnySensitiveRevisions())
+
+                var ids: Set<UUID> = [first.id, second.id]
+                while ids.count < 1_200 {
+                    ids.insert(UUID())
+                }
+                let headers = try store.purgeSensitiveRevisions(for: ids)
+                #expect(Set(headers.map(\.id)) == [first.id, second.id])
+                for item in [first, second] {
+                    #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                    #expect(try Self.queryText(at: dbURL, "SELECT action FROM clip_revisions WHERE clipId = '\(item.id.uuidString)';") == nil)
+                    #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 0)
+                    #expect(try Self.queryInt(at: dbURL, "SELECT revisionCount FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+                    let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.first?.text == "\(item.text ?? "") v2")
+                }
+                #expect(try Self.revisionSequences(at: dbURL, bystander.id) == [0, 1, 2])
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 5)
+
+                #expect(try store.purgeSensitiveRevisions(for: []).isEmpty)
+                let everyone = try store.purgeSensitiveRevisions(for: nil)
+                #expect(everyone.map(\.id) == [bystander.id])
+                #expect(try Self.revisionSequences(at: dbURL, bystander.id) == [0])
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 3)
+                #expect(try !store.hasAnySensitiveRevisions())
+            }
+        }
+
+        @Test
+        func sharedPlainBlobsAreReclaimedOnceEveryClipHoldingThemIsDeleted() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let html = String(repeating: "<p class=\"row\">reclaimed formatting body</p>\n", count: 800)
+                let first = try Self.seedRevised(store, text: "one", kind: .richText, html: html, mutations: 1)
+                let second = try Self.seedRevised(store, text: "two", kind: .richText, html: html, mutations: 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%' AND compression = 1") == 1)
+
+                try store.delete(first.id)
+                try store.delete(second.id)
+                store.flushPendingFreePageRelease()
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 0)
+                #expect(try Self.queryInt(at: dbURL, "PRAGMA freelist_count;") == 0)
+            }
+        }
+
+        @Test
+        func revisionExpiriesDriveTheNextExpiryAndCanBeCleared() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, mutations: 3)
+                let other = try Self.seedRevised(store, text: "other", mutations: 2)
+                #expect(try store.nextExpiryDate() == nil)
+
+                try Self.exec(at: dbURL, """
+                    UPDATE clips SET expiresAt = 5000 WHERE id = '\(other.id.uuidString)';
+                    UPDATE clip_revisions SET expiresAt = 3000 WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;
+                    UPDATE clip_revisions SET expiresAt = 4000 WHERE clipId = '\(item.id.uuidString)' AND sequence = 2;
+                    """)
+                #expect(try store.nextExpiryDate() == Date(timeIntervalSince1970: 3000))
+
+                let headers = try store.clearRevisionExpiries(for: [item.id, UUID(), other.id])
+                #expect(headers.map(\.id) == [item.id])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "expiresAt IS NOT NULL") == 0)
+                #expect(try store.nextExpiryDate() == Date(timeIntervalSince1970: 5000))
+                #expect(try store.clearRevisionExpiries(for: [item.id]).isEmpty)
+                #expect(try store.clearRevisionExpiries(for: []).isEmpty)
+            }
+        }
+
+        @Test
+        func purgingExpiredRevisionsKeepsTheClipPromotesTheOriginalAndClearsTheSensitiveFlag() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "expiring", mutations: 3)
+                let id = item.id.uuidString
+                try Self.exec(at: dbURL, """
+                    UPDATE clip_revisions SET isSensitive = 1, expiresAt = 100 WHERE clipId = '\(id)' AND sequence = 0;
+                    UPDATE clip_revisions SET expiresAt = 150 WHERE clipId = '\(id)' AND sequence = 1;
+                    UPDATE clips SET hasSensitiveRevisions = 1 WHERE id = '\(id)';
+                    """)
+
+                #expect(try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 50)).isEmpty)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+
+                let headers = try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 200))
+                #expect(headers.map(\.id) == [item.id])
+                #expect(headers.first?.revisionCount == 1)
+                #expect(headers.first?.hasSensitiveRevisions == nil)
+                #expect(headers.first?.modifiedAt != nil)
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND isSensitive = 0") == 1)
+                #expect(try store.fetchAll().map(\.id) == [item.id])
+                #expect(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)?.revisions.first?.text == "expiring v2")
+
+                try Self.exec(at: dbURL, "UPDATE clip_revisions SET expiresAt = 10;")
+                let last = try store.purgeExpiredRevisions(by: Date(timeIntervalSince1970: 20))
+                #expect(last.first?.revisionCount == nil)
+                #expect(last.first?.modifiedAt == nil)
+                #expect(try store.fetchAll().map(\.id) == [item.id])
+            }
+        }
+
+        @Test
+        func replacingRevisionsResequencesDenselySealsSensitiveSnapshotsAndWorksOnTrashedClips() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let item = try Self.seedRevised(store, text: "replace me", mutations: 2)
+                try store.moveToTrash(ids: [item.id], at: Date(timeIntervalSince1970: 1_700_000_300))
+                let oldHash = try #require(try Self.queryText(at: dbURL, "SELECT textHash FROM clip_revisions WHERE sequence = 0;"))
+
+                func snapshot(_ sequence: Int, text: String, sensitivity: ItemSensitivity?) -> ClipboardRevisionSnapshot {
+                    ClipboardRevisionSnapshot(
+                        summary: ClipboardRevisionSummary(
+                            sequence: sequence, action: sequence == 0 ? .rename : .transform, transformRawValue: "upperCase",
+                            createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence)), kind: .text,
+                            title: "Title \(sequence)", byteSize: text.utf8.count, preview: text, isSensitive: false,
+                            sensitivity: sensitivity, expiresAt: nil
+                        ),
+                        text: text, html: nil, rtfData: nil
+                    )
+                }
+                let secret = ["sk", "-proj-", "REPLACE_SECRET_", "0123456789abcdef"].joined()
+                let replaced = try #require(try store.replaceRevisions(
+                    [snapshot(3, text: "imported original", sensitivity: nil),
+                     snapshot(7, text: secret, sensitivity: .sensitive),
+                     snapshot(9, text: "imported latest", sensitivity: nil)],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_000_500.7),
+                    lastAction: .transform,
+                    lastTransformRawValue: "upperCase"
+                ))
+                #expect(replaced.id == item.id)
+                #expect(replaced.deletedAt != nil)
+                #expect(replaced.revisionCount == 3)
+                #expect(replaced.hasSensitiveRevisions == true)
+                #expect(replaced.modifiedAt == Date(timeIntervalSince1970: 1_700_000_500))
+
+                #expect(try Self.revisionSequences(at: dbURL, item.id) == [0, 1, 2])
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 0 AND action IS NULL AND transformRawValue IS NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 1 AND isSensitive = 1 AND isEncrypted = 1 AND integrity IS NOT NULL AND confidentialContentKey IS NOT NULL") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "sequence = 2 AND action = 'transform' AND isEncrypted = 0") == 1)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash = '\(oldHash)'") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs") == 3)
+                #expect(try Self.queryText(at: dbURL, "SELECT lastAction FROM clips WHERE id = '\(item.id.uuidString)';") == "transform")
+
+                let summaries = try store.fetchRevisions(for: item.id)
+                #expect(summaries.map(\.sequence) == [2, 1, 0])
+                #expect(summaries[1].title == nil)
+                #expect(summaries[2].title == "Title 3")
+                #expect(try store.replaceRevisions([], for: UUID(), modifiedAt: nil, lastAction: nil, lastTransformRawValue: nil) == nil)
+            }
+        }
+
+        @Test
+        func replacingTheRevisionsOfASensitiveItemSealsEveryRevisionItInserts() throws {
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let dbURL = TestSupport.historyDatabaseURL(in: directory)
+                let textCanary = "IMPORTCANARY_TEXT_0123456789abcdef"
+                let titleCanary = "IMPORTCANARY_TITLE_fedcba9876543210"
+                let item = ClipboardItem.fixture(text: "owner body", sensitivity: .sensitive)
+                try store.upsert(item)
+
+                func plainSnapshot(_ sequence: Int) -> ClipboardRevisionSnapshot {
+                    let text = "\(textCanary) \(sequence)"
+                    return ClipboardRevisionSnapshot(
+                        summary: ClipboardRevisionSummary(
+                            sequence: sequence, action: nil, transformRawValue: nil,
+                            createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence)), kind: .text,
+                            title: titleCanary, byteSize: text.utf8.count, preview: text, isSensitive: false,
+                            sensitivity: nil, expiresAt: nil
+                        ),
+                        text: text, html: nil, rtfData: nil
+                    )
+                }
+                _ = try #require(try store.replaceRevisions(
+                    (0..<3).map(plainSnapshot),
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_000_500),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                ))
+
+                let idClause = "clipId = '\(item.id.uuidString)'"
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 1 AND isSensitive = 1 AND sensitivity = 'sensitive' AND integrity IS NOT NULL AND confidentialContentKey IS NOT NULL") == 3)
+                #expect(try Self.count(at: dbURL, "clip_revisions", where: "\(idClause) AND isEncrypted = 0") == 0)
+                #expect(try Self.count(at: dbURL, "clip_revision_blobs", where: "hash LIKE 'p:%'") == 0)
+                #expect(try Self.queryInt(at: dbURL, "SELECT hasSensitiveRevisions FROM clips WHERE id = '\(item.id.uuidString)';") == 1)
+
+                store.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([textCanary, titleCanary], inDatabaseAt: directory)
+                let bundle = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.map(\.text) == (0..<3).map { "\(textCanary) \($0)" })
+                #expect(bundle.revisions.allSatisfy { $0.summary.title == titleCanary })
+            }
+        }
+
+        @Test
+        func markingNotSensitiveKeepsTheExpiryUnlessTheConfidentialPayloadWasReplaced() throws {
+            let secret = "private words one"
+            func expiresAt(_ store: GRDBHistoryStore, _ directory: URL, _ id: UUID) throws -> Int? {
+                try Self.queryInt(
+                    at: TestSupport.historyDatabaseURL(in: directory),
+                    "SELECT CAST(expiresAt AS INTEGER) FROM clips WHERE id = '\(id.uuidString)';"
+                )
+            }
+            func prepared(_ store: GRDBHistoryStore, _ directory: URL) throws -> UUID {
+                let item = ClipboardItem.fixture(text: secret, sensitivity: .sensitive)
+                try store.upsert(item)
+                try Self.exec(at: TestSupport.historyDatabaseURL(in: directory), "UPDATE clips SET expiresAt = 4000000000 WHERE id = '\(item.id.uuidString)';")
+                return item.id
+            }
+
+            // Unmodified.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+            }
+
+            // Changed away and back to the same payload.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                try Self.mutate(store, id) { $0.text = "x" }
+                try Self.mutate(store, id) { $0.text = secret }
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+            }
+
+            // Redacted with a single edit.
+            try TestSupport.withTemporaryHistoryStore { store, directory in
+                let id = try prepared(store, directory)
+                try Self.mutate(store, id) { $0.text = "REDACTED" }
+                #expect(try expiresAt(store, directory, id) == 4_000_000_000)
+                _ = try store.setSensitivity(.notSensitive, for: id)
+                #expect(try expiresAt(store, directory, id) == nil)
+            }
+        }
+    }
+}
+
+extension SQLiteHistoryStoreAndArchiveTests {
+    @Suite
+    struct CompressedArchiveTests {
+        typealias Revisions = SQLiteHistoryStoreAndArchiveTests.RevisionStoreTests
+
+        // MARK: Helpers
+
+        static let fileManager = FileManager.default
+        let fileManager = FileManager.default
+        static let testIterations = 1_000
+
+        static func makeStore(_ directory: URL) -> GRDBHistoryStore {
+            GRDBHistoryStore(directory: directory, keyProvider: InMemoryDatabaseKeyProvider())
+        }
+
+        static func makeService(_ directory: URL) -> ClipBookArchiveService {
+            ClipBookArchiveService(supportDirectory: directory, kdfIterations: testIterations, allowTestIterations: true)
+        }
+
+        /// A new folder named `name` in `workspace`, for a store or an archive service to use.
+        static func makeSupportDirectory(in workspace: URL, named name: String) throws -> URL {
+            let directory = workspace.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            return directory
+        }
+
+        static func permissions(of url: URL) throws -> Int {
+            var info = stat()
+            guard Darwin.lstat(url.path, &info) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return Int(info.st_mode & 0o7777)
+        }
+
+        static func isDirectory(_ url: URL) -> Bool {
+            var isDirectory: ObjCBool = false
+            return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+
+        static func totalRegularFileBytes(under url: URL) -> Int {
+            guard let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else {
+                return 0
+            }
+            var total = 0
+            for case let fileURL as URL in enumerator {
+                let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                if values?.isRegularFile == true {
+                    total += values?.fileSize ?? 0
+                }
+            }
+            return total
+        }
+
+        /// Extracts a single-file archive with the system tool into a fresh folder.
+        static func extract(_ archive: URL, into destination: URL) throws {
+            try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
+            process.arguments = ["extract", "-i", archive.path, "-d", destination.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0, "aa extract failed")
+        }
+
+        static func listDirectory(_ url: URL) throws -> [String] {
+            try fileManager.contentsOfDirectory(atPath: url.path).sorted()
+        }
+
+        // MARK: Crafted single-file archives
+
+        struct CraftedEntry {
+            var path: String
+            var type: ArchiveHeader.EntryType
+            var data: Data?
+            var linkTarget: String?
+
+            init(path: String, type: ArchiveHeader.EntryType = .regularFile, data: Data? = nil, linkTarget: String? = nil) {
+                self.path = path
+                self.type = type
+                self.data = data
+                self.linkTarget = linkTarget
+            }
+        }
+
+        static func writeCrafted(_ entry: CraftedEntry, to stream: ArchiveStream) throws {
+            let header = ArchiveHeader()
+            header.append(.string(key: ArchiveHeader.FieldKey("PAT"), value: entry.path))
+            header.append(.uint(key: ArchiveHeader.FieldKey("TYP"), value: UInt64(entry.type.rawValue)))
+            header.append(.uint(key: ArchiveHeader.FieldKey("MOD"), value: 0o600))
+            if let linkTarget = entry.linkTarget {
+                header.append(.string(key: ArchiveHeader.FieldKey("LNK"), value: linkTarget))
+            }
+            if let data = entry.data {
+                header.append(.blob(key: ArchiveHeader.FieldKey("DAT"), size: UInt64(data.count)))
+            }
+            try stream.writeHeader(header)
+            if let data = entry.data {
+                try data.withUnsafeBytes { try stream.writeBlob(key: ArchiveHeader.FieldKey("DAT"), from: $0) }
+            }
+        }
+
+        static func craftArchive(at url: URL, _ body: (ArchiveStream) throws -> Void) throws {
+            let descriptor = try FileDescriptor.open(
+                FilePath(url.path),
+                .readWrite,
+                options: [.create, .truncate],
+                permissions: FilePermissions(rawValue: 0o600)
+            )
+            defer { try? descriptor.close() }
+            try ArchiveByteStream.withFileStream(fd: descriptor, automaticClose: false) { fileStream in
+                try ArchiveByteStream.withCompressionStream(using: .lzfse, writingTo: fileStream, blockSize: 65_536, threadCount: 1) { compressed in
+                    try ArchiveStream.withEncodeStream(writingTo: compressed, threadCount: 1) { encoded in
+                        try body(encoded)
+                    }
+                }
+            }
+        }
+
+        /// The manifest, tags and history of a valid unencrypted archive holding one item.
+        static func validBaseEntries(in workspace: URL) throws -> [CraftedEntry] {
+            let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "BaseSupport")
+            let store = makeStore(supportDirectory)
+            defer { store.close() }
+            let item = ClipboardItem.fixture(text: "crafted base item")
+            try store.upsert(item)
+            let folder = workspace.appendingPathComponent("BaseFolder.clipbookarchive", isDirectory: true)
+            try makeService(supportDirectory).export(
+                items: try store.fetchAll(),
+                tags: [],
+                to: folder,
+                containerFormat: .directoryBundle
+            )
+            return try ["manifest.json", "tags.json", "history.json"].map {
+                CraftedEntry(path: $0, data: try Data(contentsOf: folder.appendingPathComponent($0)))
+            }
+        }
+
+        /// Imports a crafted archive into an empty store and returns what was thrown and what was left behind.
+        static func importCrafted(
+            in workspace: URL,
+            name: String,
+            appending extra: (ArchiveStream) throws -> Void
+        ) throws -> (error: Error?, itemCount: Int) {
+            let base = try validBaseEntries(in: workspace.appendingPathComponent("Base-\(name)", isDirectory: true))
+            let archiveURL = workspace.appendingPathComponent("\(name).clipbookarchive")
+            try craftArchive(at: archiveURL) { stream in
+                for entry in base { try writeCrafted(entry, to: stream) }
+                try extra(stream)
+            }
+            let supportDirectory = workspace.appendingPathComponent("ImportSupport-\(name)", isDirectory: true)
+            try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let store = makeStore(supportDirectory)
+            defer { store.close() }
+            var thrown: Error?
+            do {
+                _ = try makeService(supportDirectory).import(from: archiveURL, into: store)
+            } catch {
+                thrown = error
+            }
+            return (thrown, try store.fetchAll().count)
+        }
+
+        // MARK: Revision caps on export and import
+
+        static func revisionSnapshot(
+            _ sequence: Int,
+            text: String?,
+            title: String? = nil,
+            kind: ClipboardKind = .text
+        ) -> ClipboardRevisionSnapshot {
+            ClipboardRevisionSnapshot(
+                summary: ClipboardRevisionSummary(
+                    sequence: sequence,
+                    action: sequence == 0 ? nil : .edit,
+                    transformRawValue: nil,
+                    createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence)),
+                    kind: kind,
+                    title: title,
+                    byteSize: text?.utf8.count ?? 0,
+                    preview: nil,
+                    isSensitive: false,
+                    sensitivity: nil,
+                    expiresAt: nil
+                ),
+                text: text,
+                html: nil,
+                rtfData: nil
+            )
+        }
+
+        static func exportBundle(_ revisions: [ClipboardRevisionSnapshot]) -> ExportableItemBundle {
+            ExportableItemBundle(
+                item: ClipboardItem.fixture(text: "current body"),
+                revisions: revisions,
+                lastAction: .edit,
+                lastTransformRawValue: nil
+            )
+        }
+
+        @Test
+        func anExportLeavesOutRevisionsOverTheSizeCapAndNumbersTheRestAgainFromTheOriginal() {
+            let oversized = TestSupport.quicklyScannedText(utf8Count: ClipBookArchiveService.maxRevisionPayloadBytes)
+            var budget = ClipBookArchiveService.RevisionExportBudget()
+
+            // A revision over the cap goes, and the others keep their order.
+            let middleDropped = ClipBookArchiveService.exportedRevisions(
+                of: Self.exportBundle([
+                    Self.revisionSnapshot(0, text: "zero"),
+                    Self.revisionSnapshot(1, text: oversized, title: "t"),
+                    Self.revisionSnapshot(2, text: "two"),
+                ]),
+                isEncrypted: false,
+                budget: &budget
+            )
+            #expect(middleDropped?.map(\.text) == ["zero", "two"])
+            #expect(middleDropped?.map(\.sequence) == [0, 1])
+            #expect(middleDropped?.first?.action == nil)
+            #expect(budget.revisionCount == 2)
+
+            // The size of one revision counts its title, text, formatting and RTF together.
+            let withinCap = ClipBookArchiveService.exportedRevisions(
+                of: Self.exportBundle([Self.revisionSnapshot(0, text: oversized)]),
+                isEncrypted: false,
+                budget: &budget
+            )
+            #expect(withinCap?.count == 1)
+
+            // When the original is the one over the cap, the next revision takes its place.
+            var freshBudget = ClipBookArchiveService.RevisionExportBudget()
+            let originalDropped = ClipBookArchiveService.exportedRevisions(
+                of: Self.exportBundle([
+                    Self.revisionSnapshot(0, text: oversized, title: "t"),
+                    Self.revisionSnapshot(1, text: "one"),
+                ]),
+                isEncrypted: false,
+                budget: &freshBudget
+            )
+            #expect(originalDropped?.map(\.text) == ["one"])
+            #expect(originalDropped?.map(\.sequence) == [0])
+            #expect(originalDropped?.first?.action == nil)
+        }
+
+        @Test
+        func anExportKeepsTheOriginalAndTheNewestRevisionsWithinThePerItemAndTotalCaps() {
+            let perItem = ClipBookArchiveService.maxRevisionsPerItem
+            let revisions = (0..<(perItem + 100)).map { Self.revisionSnapshot($0, text: "r\($0)") }
+            var budget = ClipBookArchiveService.RevisionExportBudget()
+            let capped = ClipBookArchiveService.exportedRevisions(of: Self.exportBundle(revisions), isEncrypted: false, budget: &budget)
+            #expect(capped?.count == perItem)
+            #expect(capped?.map(\.sequence) == Array(0..<perItem))
+            #expect(capped?.first?.text == "r0")
+            #expect(capped?[1].text == "r101")
+            #expect(capped?.last?.text == "r\(perItem + 99)")
+            #expect(budget.revisionCount == perItem)
+
+            // What earlier items took comes off what is left for the archive.
+            var nearlyFull = ClipBookArchiveService.RevisionExportBudget(
+                revisionCount: ClipBookArchiveService.maxTotalRevisions - 3,
+                payloadBytes: 0
+            )
+            let tenRevisions = (0..<10).map { Self.revisionSnapshot($0, text: "t\($0)") }
+            let squeezed = ClipBookArchiveService.exportedRevisions(of: Self.exportBundle(tenRevisions), isEncrypted: false, budget: &nearlyFull)
+            #expect(squeezed?.map(\.text) == ["t0", "t8", "t9"])
+            #expect(nearlyFull.revisionCount == ClipBookArchiveService.maxTotalRevisions)
+
+            // An item that does not even fit its original leaves no revisions.
+            let beforeFull = nearlyFull
+            let none = ClipBookArchiveService.exportedRevisions(of: Self.exportBundle(tenRevisions), isEncrypted: false, budget: &nearlyFull)
+            #expect(none == nil)
+            #expect(nearlyFull.revisionCount == beforeFull.revisionCount)
+            #expect(nearlyFull.payloadBytes == beforeFull.payloadBytes)
+        }
+
+        @Test
+        func anExportStaysWithinTheCapOnTheBytesOfAllRevisionsAndKeepsTheOriginalIfItFits() {
+            let tenBytes = (0..<5).map { Self.revisionSnapshot($0, text: String(repeating: "\($0)", count: 10)) }
+            var budget = ClipBookArchiveService.RevisionExportBudget(
+                revisionCount: 0,
+                payloadBytes: ClipBookArchiveService.maxExportedTotalRevisionBytes - 25
+            )
+            let trimmed = ClipBookArchiveService.exportedRevisions(of: Self.exportBundle(tenBytes), isEncrypted: false, budget: &budget)
+            #expect(trimmed?.map(\.text) == [String(repeating: "0", count: 10), String(repeating: "4", count: 10)])
+            #expect(budget.payloadBytes == ClipBookArchiveService.maxExportedTotalRevisionBytes - 5)
+
+            var tooSmall = ClipBookArchiveService.RevisionExportBudget(
+                revisionCount: 0,
+                payloadBytes: ClipBookArchiveService.maxExportedTotalRevisionBytes - 5
+            )
+            #expect(ClipBookArchiveService.exportedRevisions(of: Self.exportBundle(tenBytes), isEncrypted: false, budget: &tooSmall) == nil)
+            #expect(tooSmall.revisionCount == 0)
+        }
+
+        @Test(arguments: [false, true])
+        func anItemWithMoreRevisionsThanAnImportTakesIsExportedTrimmedAndTheArchiveImportsAgain(encrypted: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                let perItem = ClipBookArchiveService.maxRevisionsPerItem
+                let revisionCount = perItem + 100
+                _ = try source.replaceRevisions(
+                    (0..<revisionCount).map { Self.revisionSnapshot($0, text: "r\($0)") },
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                #expect(try source.fetchRevisions(for: item.id).count == revisionCount)
+
+                let archiveURL = workspace.appendingPathComponent("Capped.clipbookarchive")
+                _ = try Self.makeService(sourceSupport).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    passphrase: encrypted ? "capped-archive-passphrase" : nil,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(
+                    from: archiveURL,
+                    into: dest,
+                    passphrase: encrypted ? "capped-archive-passphrase" : nil
+                )
+                #expect(result.itemIDs == [item.id])
+                let bundle = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.revisions.count == perItem)
+                #expect(bundle.revisions.first?.text == "r0")
+                #expect(bundle.revisions.first?.summary.isOriginal == true)
+                #expect(bundle.revisions.last?.text == "r\(revisionCount - 1)")
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func anExportDropsOldRevisionsToKeepItsHistoryWithinTheEncodedSizeBudget(encrypted: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                // Newlines are escaped in JSON, so each revision encodes to about twice its raw size.
+                _ = try source.replaceRevisions(
+                    (0..<10).map { Self.revisionSnapshot($0, text: String(repeating: "\($0)\n", count: 500)) },
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                let archiveURL = workspace.appendingPathComponent("Budget.clipbookarchive")
+                let passphrase = encrypted ? "budget-archive-passphrase" : nil
+                _ = try ClipBookArchiveService(
+                    supportDirectory: sourceSupport,
+                    kdfIterations: Self.testIterations,
+                    allowTestIterations: true,
+                    historyItemsByteBudget: 8_000
+                ).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    passphrase: passphrase,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: archiveURL, into: dest, passphrase: passphrase)
+                #expect(result.itemIDs == [item.id])
+                let revisions = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(revisions.count >= 2 && revisions.count < 10)
+                #expect(revisions.first?.text == String(repeating: "0\n", count: 500))
+                #expect(revisions.first?.summary.isOriginal == true)
+                #expect(revisions.last?.text == String(repeating: "9\n", count: 500))
+                #expect(revisions.map(\.summary.sequence) == Array(0..<revisions.count))
+            }
+        }
+
+        @Test
+        func anExportFailsOnlyWhenAnItemWithoutRevisionsExceedsTheEncodedSizeBudget() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: String(repeating: "x", count: 5_000))],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                func export(budget: UInt64, named name: String) throws -> URL {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+                    _ = try ClipBookArchiveService(
+                        supportDirectory: sourceSupport,
+                        kdfIterations: Self.testIterations,
+                        allowTestIterations: true,
+                        historyItemsByteBudget: budget
+                    ).export(
+                        itemIDs: [item.id],
+                        tags: [],
+                        to: url,
+                        includesRevisionHistory: true,
+                        containerFormat: .directoryBundle,
+                        loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                    )
+                    return url
+                }
+
+                // Not even the original fits, so the item goes without its history.
+                let bare = try export(budget: 2_000, named: "Bare")
+                let json = try String(contentsOf: bare.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(json.contains("current body"))
+                #expect(!json.contains("revisions") && !json.contains("modifiedAt") && !json.contains("lastAction"))
+
+                #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
+                    _ = try export(budget: 50, named: "Tiny")
+                }
+                #expect(!Self.fileManager.fileExists(atPath: workspace.appendingPathComponent("Tiny.clipbookarchive").path))
+            }
+        }
+
+        @Test
+        func anExportWhoseHistoryLeavesNoRoomForALaterItemIsMadeAgainWithoutHistory() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let first = ClipboardItem.fixture(text: "first body")
+                let second = ClipboardItem.fixture(text: "second body")
+                try source.upsert(first)
+                try source.upsert(second)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "first original"), Self.revisionSnapshot(1, text: "first edit")],
+                    for: first.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                func export(budget: UInt64, history: Bool, named name: String) throws -> (json: String, leftOutHistory: Bool) {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+                    let result = try ClipBookArchiveService(
+                        supportDirectory: sourceSupport,
+                        kdfIterations: Self.testIterations,
+                        allowTestIterations: true,
+                        historyItemsByteBudget: budget
+                    ).export(
+                        itemIDs: [first.id, second.id],
+                        tags: [],
+                        to: url,
+                        includesRevisionHistory: history,
+                        containerFormat: .directoryBundle,
+                        loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                    )
+                    let json = try String(contentsOf: url.appendingPathComponent("history.json"), encoding: .utf8)
+                    return (json, result.leftOutRevisionHistory)
+                }
+
+                let withRoom = try export(budget: .max, history: true, named: "Full")
+                #expect(withRoom.json.contains("first original"))
+                #expect(!withRoom.leftOutHistory)
+
+                // The two items without history, between the brackets of the array.
+                let plain = try export(budget: .max, history: false, named: "Plain")
+                #expect(!plain.leftOutHistory)
+                let itemsBytes = UInt64(plain.json.utf8.count - 2)
+                // The first item's original would take the room the second item needs.
+                let retried = try export(budget: itemsBytes + 10, history: true, named: "Retried")
+                #expect(retried.json.contains("first body") && retried.json.contains("second body"))
+                #expect(!retried.json.contains("revisions") && !retried.json.contains("first original"))
+                #expect(retried.leftOutHistory)
+            }
+        }
+
+        static func archiveItem(revisionTexts: [String]) -> ClipBookArchiveItem {
+            let date = Date(timeIntervalSince1970: 1_700_000_000)
+            return ClipBookArchiveItem(
+                id: UUID(), kind: ClipboardKind.text.rawValue, title: nil, text: "current body",
+                qrCodeText: nil, rtfBase64: nil, html: nil, assetPath: nil, filePaths: [],
+                sourceAppName: nil, sourceBundleIdentifier: nil, copiedAt: date, firstCopiedAt: date,
+                byteSize: 12, isFavorite: false, tagIDs: [], tagNames: [], copyCount: 1,
+                linkPreviewDetails: nil, copySequenceID: nil, copySequenceOrder: nil,
+                favoriteOrder: nil, tagOrders: nil, sensitivity: nil,
+                modifiedAt: date, lastAction: ClipboardModificationAction.edit.rawValue, lastTransformRawValue: nil,
+                revisions: revisionTexts.enumerated().map { index, text in
+                    ClipBookArchiveRevision(
+                        sequence: index, action: index == 0 ? nil : ClipboardModificationAction.edit.rawValue,
+                        transformRawValue: nil, createdAt: date, kind: ClipboardKind.text.rawValue,
+                        title: nil, text: text, rtfBase64: nil, html: nil, sensitivity: nil
+                    )
+                }
+            )
+        }
+
+        @Test
+        func fittingAnItemKeepsTheOriginalAndTheNewestRevisionsThatFitTheBytesLeft() throws {
+            let encoder = ClipBookArchiveService.makeEncoder()
+            let texts = (0..<6).map { String(repeating: "\($0)", count: 200) }
+            let item = Self.archiveItem(revisionTexts: texts)
+            let encoded = try encoder.encode(item)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+
+            // An item that fits is written as it is.
+            #expect(try ClipBookArchiveService.fitEncodedItem(
+                item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(encoded.count)
+            ) == ClipBookArchiveService.FittedArchiveItem(data: encoded, carriesRevisions: true))
+
+            var bare = item
+            bare.revisions = nil
+            let bareBytes = try encoder.encode(bare).count
+            let revisions = try #require(item.revisions)
+            // The original carries no action, so it encodes shorter than the revisions after it.
+            let originalBytes = try encoder.encode(revisions[0]).count
+            let laterBytes = try encoder.encode(revisions[5]).count
+            func fitted(_ remaining: Int) throws -> (carriesRevisions: Bool, item: ClipBookArchiveItem) {
+                let fitted = try ClipBookArchiveService.fitEncodedItem(
+                    item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(remaining)
+                )
+                #expect(fitted.data.count <= remaining)
+                return (fitted.carriesRevisions, try decoder.decode(ClipBookArchiveItem.self, from: fitted.data))
+            }
+
+            // Room for the original and two more: the two newest are kept, numbered again.
+            let three = try fitted(bareBytes + 16 + originalBytes + (laterBytes + 1) * 2)
+            #expect(three.item.revisions?.map(\.text) == [texts[0], texts[4], texts[5]])
+            #expect(three.item.revisions?.map(\.sequence) == [0, 1, 2])
+            #expect(three.item.revisions?.first?.action == nil)
+            #expect(three.item.modifiedAt != nil)
+            #expect(three.carriesRevisions)
+
+            // Room for the original alone.
+            let original = try fitted(bareBytes + 16 + originalBytes)
+            #expect(original.item.revisions?.map(\.text) == [texts[0]])
+            #expect(original.item.lastAction == ClipboardModificationAction.edit.rawValue)
+
+            // No room for the array: the item goes without its history.
+            let none = try fitted(bareBytes + 15)
+            #expect(none.item.revisions == nil)
+            #expect(none.item.modifiedAt == nil && none.item.lastAction == nil)
+            #expect(!none.carriesRevisions)
+
+            #expect(throws: ClipBookArchiveError.archiveLimitExceeded) {
+                _ = try ClipBookArchiveService.fitEncodedItem(
+                    item, encoded: encoded, encoder: encoder, remainingBytes: UInt64(bareBytes - 1)
+                )
+            }
+        }
+
+        @Test
+        func anArchiveExportedWithAnUnreadableRevisionImportsTheRest() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "current body")
+                try source.upsert(item)
+                _ = try source.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "zero"), Self.revisionSnapshot(1, text: "one"), Self.revisionSnapshot(2, text: "two")],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                try Revisions.exec(
+                    at: TestSupport.historyDatabaseURL(in: sourceSupport),
+                    "UPDATE clip_revisions SET textHash = '\(String(repeating: "a", count: 300))' WHERE clipId = '\(item.id.uuidString)' AND sequence = 1;"
+                )
+                let archiveURL = workspace.appendingPathComponent("Skip.clipbookarchive")
+                _ = try Self.makeService(sourceSupport).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    includesRevisionHistory: true,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: archiveURL, into: dest)
+                #expect(result.itemIDs == [item.id])
+                let revisions = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(revisions.map(\.text) == ["zero", "two"])
+                #expect(revisions.map(\.summary.sequence) == [0, 1])
+            }
+        }
+
+        /// Exports a folder archive of one item with two revisions, lets `edit`
+        /// rewrite the history file, and imports the result into an empty store.
+        static func importRewrittenRevisionArchive(
+            in workspace: URL,
+            name: String,
+            edit: (inout [[String: Any]]) -> Void
+        ) throws -> (error: Error?, itemCount: Int, revisionRows: Int) {
+            let sourceSupport = try makeSupportDirectory(in: workspace, named: "Source-\(name)")
+            let source = makeStore(sourceSupport)
+            defer { source.close() }
+            let item = ClipboardItem.fixture(text: "owner body")
+            try source.upsert(item)
+            _ = try source.replaceRevisions(
+                [revisionSnapshot(0, text: "zero"), revisionSnapshot(1, text: "one")],
+                for: item.id,
+                modifiedAt: Date(timeIntervalSince1970: 1_700_001_000),
+                lastAction: .edit,
+                lastTransformRawValue: nil
+            )
+            let folder = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+            try makeService(sourceSupport).export(
+                itemIDs: [item.id],
+                tags: [],
+                to: folder,
+                includesRevisionHistory: true,
+                containerFormat: .directoryBundle,
+                loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+            )
+            let historyURL = folder.appendingPathComponent("history.json")
+            var items = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: historyURL)) as? [[String: Any]])
+            edit(&items)
+            try JSONSerialization.data(withJSONObject: items).write(to: historyURL)
+
+            let destSupport = try makeSupportDirectory(in: workspace, named: "Dest-\(name)")
+            let dest = makeStore(destSupport)
+            defer { dest.close() }
+            var thrown: Error?
+            do {
+                _ = try makeService(destSupport).import(from: folder, into: dest)
+            } catch {
+                thrown = error
+            }
+            let rows = try Revisions.count(at: TestSupport.historyDatabaseURL(in: destSupport), "clip_revisions")
+            return (thrown, try dest.fetchAll().count, rows)
+        }
+
+        @Test(arguments: [
+            "tooManyRevisionsOnOneItem", "tooManyRevisionsInTotal", "revisionOverTheSizeCap",
+            "sequenceGap", "sequenceStartsAboveZero", "unknownRevisionKind", "invalidRTFBase64",
+            "imageOwnerWithTextRevision", "textOwnerWithImageRevision", "fileOwnerWithHTMLRevision",
+        ])
+        func anImportRefusesRevisionsOutsideTheCapsAndLeavesNothingBehind(scenario: String) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outcome = try Self.importRewrittenRevisionArchive(in: workspace, name: scenario) { items in
+                    var revisions = items[0]["revisions"] as? [[String: Any]] ?? []
+                    func setRevisions(_ newRevisions: [[String: Any]]) {
+                        items[0]["revisions"] = newRevisions
+                    }
+                    switch scenario {
+                    case "tooManyRevisionsOnOneItem":
+                        setRevisions((0...ClipBookArchiveService.maxRevisionsPerItem).map { index in
+                            var revision = revisions[0]
+                            revision["sequence"] = index
+                            return revision
+                        })
+                    case "tooManyRevisionsInTotal":
+                        // Every item is within the per-item cap, and together they are over the total cap.
+                        let perItem = ClipBookArchiveService.maxRevisionsPerItem
+                        let template = items[0]
+                        let itemCount = ClipBookArchiveService.maxTotalRevisions / perItem + 1
+                        items = (0..<itemCount).map { _ in
+                            var copy = template
+                            copy["id"] = UUID().uuidString
+                            copy["revisions"] = (0..<perItem).map { index in
+                                var revision = revisions[0]
+                                revision["sequence"] = index
+                                return revision
+                            }
+                            return copy
+                        }
+                    case "revisionOverTheSizeCap":
+                        revisions[1]["text"] = String(repeating: "c", count: ClipBookArchiveService.maxRevisionPayloadBytes)
+                        revisions[1]["title"] = "t"
+                        setRevisions(revisions)
+                    case "sequenceGap":
+                        revisions[1]["sequence"] = 2
+                        setRevisions(revisions)
+                    case "sequenceStartsAboveZero":
+                        revisions[0]["sequence"] = 1
+                        revisions[1]["sequence"] = 2
+                        setRevisions(revisions)
+                    case "unknownRevisionKind":
+                        revisions[1]["kind"] = "hologram"
+                        setRevisions(revisions)
+                    case "invalidRTFBase64":
+                        revisions[1]["rtfBase64"] = "%%% not base64 %%%"
+                        setRevisions(revisions)
+                    case "imageOwnerWithTextRevision":
+                        // The original has no body; the next revision still carries text.
+                        items[0]["kind"] = "image"
+                        revisions[0]["kind"] = "image"
+                        revisions[1]["kind"] = "image"
+                        revisions[0].removeValue(forKey: "text")
+                        setRevisions(revisions)
+                    case "textOwnerWithImageRevision":
+                        revisions[1]["kind"] = "image"
+                        revisions[1].removeValue(forKey: "text")
+                        setRevisions(revisions)
+                    case "fileOwnerWithHTMLRevision":
+                        items[0]["kind"] = "file"
+                        for index in revisions.indices {
+                            revisions[index]["kind"] = "file"
+                            revisions[index].removeValue(forKey: "text")
+                            revisions[index]["html"] = "<p>body</p>"
+                        }
+                        setRevisions(revisions)
+                    default:
+                        Issue.record("Unknown scenario \(scenario)")
+                    }
+                }
+
+                let expected: ClipBookArchiveError =
+                    ["tooManyRevisionsOnOneItem", "tooManyRevisionsInTotal", "revisionOverTheSizeCap"].contains(scenario)
+                    ? .archiveLimitExceeded
+                    : .corruptedArchive
+                #expect(outcome.error as? ClipBookArchiveError == expected, "\(scenario) threw \(String(describing: outcome.error))")
+                #expect(outcome.itemCount == 0, "\(scenario)")
+                #expect(outcome.revisionRows == 0, "\(scenario)")
+            }
+        }
+
+        // MARK: Encrypted archive versions
+
+        @Test
+        func encryptedExportsWriteFormatVersionThreeAndAVersionTwoArchiveStillImports() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let item = ClipboardItem.fixture(text: "version two body")
+                try source.upsert(item)
+                try Revisions.mutate(source, item.id) { $0.text = "version two edited" }
+                let passphrase = "legacy-version-two-passphrase"
+                let folder = workspace.appendingPathComponent("VersionTwo.clipbookarchive", isDirectory: true)
+                let service = Self.makeService(sourceSupport)
+                try service.export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: folder,
+                    passphrase: passphrase,
+                    includesRevisionHistory: true,
+                    containerFormat: .directoryBundle,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+                )
+
+                // What an export writes now.
+                let manifestURL = folder.appendingPathComponent("manifest.json")
+                let manifestBytes = try Data(contentsOf: manifestURL)
+                var manifest = try ClipBookArchiveService.makeDecoder().decode(ClipBookArchiveManifest.self, from: manifestBytes)
+                #expect(manifest.formatVersion == 3)
+                #expect(ClipBookArchiveService.encryptedFormatVersion == 3)
+                #expect(try service.inspect(at: folder) == ClipBookArchiveInspection(formatVersion: 3, isEncrypted: true))
+                let encryption = try #require(manifest.encryption)
+                let keys = try HistoryCrypto.deriveArchiveKeys(
+                    passphrase: passphrase,
+                    salt: try #require(Data(base64Encoded: encryption.saltBase64)),
+                    iterations: encryption.iterations,
+                    archiveID: encryption.archiveID,
+                    allowTestIterations: true
+                )
+                let rootPath = folder.resolvingSymlinksInPath().path
+                var entries: [(relativePath: String, plaintext: Data)] = []
+                for case let fileURL as URL in try #require(fileManager.enumerator(at: folder, includingPropertiesForKeys: nil)) where fileURL.pathExtension == "enc" {
+                    let relativePath = String(fileURL.resolvingSymlinksInPath().path.dropFirst(rootPath.count + 1))
+                    let sealed = try Data(contentsOf: fileURL)
+                    #expect(sealed.prefix(8) == HistoryCrypto.archiveEntryMagicV3, "\(relativePath)")
+                    entries.append((relativePath, try HistoryCrypto.openArchiveEntry(
+                        sealed,
+                        key: keys.aeadKey,
+                        archiveID: encryption.archiveID,
+                        manifestDigest: Data(SHA256.hash(data: manifestBytes)),
+                        relativePath: relativePath
+                    )))
+                }
+                #expect(entries.contains { $0.relativePath == "history.json.enc" })
+
+                // Turn it into what builds before this one wrote: version 2, with every entry in the earlier layout.
+                manifest.formatVersion = 2
+                let legacyManifestBytes = try ClipBookArchiveService.makeEncoder().encode(manifest)
+                try legacyManifestBytes.write(to: manifestURL)
+                for entry in entries {
+                    try HistoryCrypto.sealLegacyArchiveEntryForTesting(
+                        entry.plaintext,
+                        key: keys.aeadKey,
+                        archiveID: encryption.archiveID,
+                        manifestDigest: Data(SHA256.hash(data: legacyManifestBytes)),
+                        relativePath: entry.relativePath
+                    ).write(to: folder.appendingPathComponent(entry.relativePath))
+                }
+                for entry in entries {
+                    #expect(try Data(contentsOf: folder.appendingPathComponent(entry.relativePath)).prefix(8) == HistoryCrypto.archiveEntryMagic)
+                }
+
+                #expect(try service.inspect(at: folder) == ClipBookArchiveInspection(formatVersion: 2, isEncrypted: true))
+                try service.verifyPassphrase(passphrase, at: folder)
+                #expect(throws: ClipBookArchiveError.incorrectPassphrase) {
+                    try service.verifyPassphrase("not the passphrase", at: folder)
+                }
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: folder, into: dest, passphrase: passphrase)
+                #expect(result.itemIDs == [item.id])
+                let bundle = try #require(try dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(bundle.item.text == "version two edited")
+                #expect(bundle.revisions.map(\.text) == ["version two body"])
+            }
+        }
+
+        // MARK: Container layout
+
+        @Test(arguments: [false, true])
+        func singleFileExportIsPrivateCompactAndSmallerThanTheFolderForm(encrypted: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                let body = String(repeating: "compressible clipboard text ", count: 6_000)
+                for index in 0..<3 {
+                    try store.upsert(ClipboardItem.fixture(text: "\(index) \(body)", copiedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(index))))
+                }
+                let service = Self.makeService(supportDirectory)
+                let passphrase: String? = encrypted ? "compressed-passphrase" : nil
+
+                let singleURL = workspace.appendingPathComponent("Single.clipbookarchive")
+                let folderURL = workspace.appendingPathComponent("Folder.clipbookarchive", isDirectory: true)
+                let loadItem: (ClipboardItem) throws -> ClipboardItem = { try store.loadingContent(of: $0, scope: .full) }
+                let singleResult = try service.export(
+                    items: try store.fetchAll(),
+                    tags: [],
+                    to: singleURL,
+                    passphrase: passphrase,
+                    loadItem: loadItem
+                )
+                let folderResult = try service.export(
+                    items: try store.fetchAll(),
+                    tags: [],
+                    to: folderURL,
+                    passphrase: passphrase,
+                    containerFormat: .directoryBundle,
+                    loadItem: loadItem
+                )
+                #expect(singleResult.itemCount == 3)
+                #expect(folderResult.itemCount == 3)
+
+                #expect(!Self.isDirectory(singleURL))
+                #expect(try Self.permissions(of: singleURL) == 0o600)
+                let singleBytes = try Data(contentsOf: singleURL)
+                #expect(singleBytes.prefix(4) == Data("pbze".utf8))
+                #expect(Self.isDirectory(folderURL))
+                #expect(try Self.permissions(of: folderURL) == 0o700)
+                let folderBytes = Self.totalRegularFileBytes(under: folderURL)
+                let plaintextBytes = try store.fetchAll().reduce(0) { $0 + (try store.loadingContent(of: $1, scope: .full).text?.utf8.count ?? 0) }
+                #expect(plaintextBytes > 400_000)
+                // Both layouts compress the compressible payload well below its raw size.
+                #expect(singleBytes.count < plaintextBytes / 4)
+                if encrypted {
+                    #expect(folderBytes < plaintextBytes / 4)
+                    // Entries are compressed before they are sealed, so the packed file is the folder's size plus framing.
+                    #expect(singleBytes.count <= folderBytes + 2_048)
+                }
+
+                #expect(try service.inspect(at: singleURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 3 : 1, isEncrypted: encrypted))
+                #expect(try service.inspect(at: folderURL) == ClipBookArchiveInspection(formatVersion: encrypted ? 3 : 1, isEncrypted: encrypted))
+
+                let extracted = workspace.appendingPathComponent("Extracted", isDirectory: true)
+                try Self.extract(singleURL, into: extracted)
+                let manifestText = try String(contentsOf: extracted.appendingPathComponent("manifest.json"), encoding: .utf8)
+                #expect(!manifestText.contains("\n"))
+                let historyName = encrypted ? "history.json.enc" : "history.json"
+                #expect(fileManager.fileExists(atPath: extracted.appendingPathComponent(historyName).path))
+                if !encrypted {
+                    let historyText = try String(contentsOf: extracted.appendingPathComponent("history.json"), encoding: .utf8)
+                    #expect(!historyText.contains("\n"))
+                    #expect(!historyText.contains("  \""))
+                }
+                for entry in try Self.listDirectory(extracted) {
+                    let mode = try Self.permissions(of: extracted.appendingPathComponent(entry))
+                    #expect(mode & 0o077 == 0, "\(entry) is readable by others")
+                }
+
+                for (label, url) in [("single", singleURL), ("folder", folderURL)] {
+                    let destSupport = workspace.appendingPathComponent("Dest-\(label)", isDirectory: true)
+                    try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                    let destStore = Self.makeStore(destSupport)
+                    defer { destStore.close() }
+                    let result = try Self.makeService(destSupport).import(from: url, into: destStore, passphrase: passphrase)
+                    #expect(result.itemCount == 3, "\(label) import")
+                    #expect(Set(try destStore.fetchAll().compactMap(\.text)) == Set(try store.fetchAll().compactMap(\.text)))
+                }
+            }
+        }
+
+        @Test
+        func exportPassingTheFolderOrFileLayoutReplacesTheOtherAndLeavesNoStagingSiblings() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(text: "layout switch"))
+                let service = Self.makeService(supportDirectory)
+                let outputDirectory = try Self.makeSupportDirectory(in: workspace, named: "Out")
+                let target = outputDirectory.appendingPathComponent("Archive.clipbookarchive")
+
+                try service.export(items: try store.fetchAll(), tags: [], to: target, containerFormat: .directoryBundle)
+                #expect(Self.isDirectory(target))
+                try service.export(items: try store.fetchAll(), tags: [], to: target)
+                #expect(!Self.isDirectory(target))
+                #expect(try Self.permissions(of: target) == 0o600)
+                try service.export(items: try store.fetchAll(), tags: [], to: target, containerFormat: .directoryBundle)
+                #expect(Self.isDirectory(target))
+                #expect(try Self.permissions(of: target) == 0o700)
+                try service.export(items: try store.fetchAll(), tags: [], to: target)
+                #expect(!Self.isDirectory(target))
+
+                #expect(try Self.listDirectory(outputDirectory) == ["Archive.clipbookarchive"])
+                #expect(try Self.listDirectory(supportDirectory).filter { $0.hasPrefix(".export-staging-") }.isEmpty)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let destStore = Self.makeStore(destSupport)
+                defer { destStore.close() }
+                #expect(try Self.makeService(destSupport).import(from: target, into: destStore).itemCount == 1)
+            }
+        }
+
+        @Test(arguments: [true, false])
+        func replacingAnArchiveTargetAcrossTypesWorksWithAndWithoutRenameSwap(allowsRenameSwap: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let parent = workspace.appendingPathComponent("Parent", isDirectory: true)
+                let stagingParent = workspace.appendingPathComponent("Staging", isDirectory: true)
+                try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+                try fileManager.createDirectory(at: stagingParent, withIntermediateDirectories: true)
+
+                func makeFile(at url: URL, contents: String, mode: Int) throws {
+                    try Data(contents.utf8).write(to: url)
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+                }
+                func makeFolder(at url: URL, contents: String, mode: Int) throws {
+                    try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+                    try Data(contents.utf8).write(to: url.appendingPathComponent("inner.txt"))
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+                }
+
+                // file -> folder
+                let destinationA = parent.appendingPathComponent("A.clipbookarchive")
+                try makeFile(at: destinationA, contents: "old file", mode: 0o644)
+                let stagedFolder = stagingParent.appendingPathComponent("A-staged", isDirectory: true)
+                try makeFolder(at: stagedFolder, contents: "new folder", mode: 0o700)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationA, with: stagedFolder, allowsRenameSwap: allowsRenameSwap)
+                #expect(Self.isDirectory(destinationA))
+                #expect(try String(contentsOf: destinationA.appendingPathComponent("inner.txt"), encoding: .utf8) == "new folder")
+                #expect(try Self.permissions(of: destinationA) == 0o700)
+                #expect(!fileManager.fileExists(atPath: stagedFolder.path))
+
+                // folder -> file
+                let destinationB = parent.appendingPathComponent("B.clipbookarchive", isDirectory: true)
+                try makeFolder(at: destinationB, contents: "old folder", mode: 0o755)
+                let stagedFile = stagingParent.appendingPathComponent("B-staged")
+                try makeFile(at: stagedFile, contents: "new file", mode: 0o600)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationB, with: stagedFile, allowsRenameSwap: allowsRenameSwap)
+                #expect(!Self.isDirectory(destinationB))
+                #expect(try String(contentsOf: destinationB, encoding: .utf8) == "new file")
+                #expect(try Self.permissions(of: destinationB) == 0o600)
+                #expect(!fileManager.fileExists(atPath: stagedFile.path))
+
+                // file -> file
+                let destinationC = parent.appendingPathComponent("C.clipbookarchive")
+                try makeFile(at: destinationC, contents: "old", mode: 0o644)
+                let stagedC = stagingParent.appendingPathComponent("C-staged")
+                try makeFile(at: stagedC, contents: "new", mode: 0o600)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationC, with: stagedC, allowsRenameSwap: allowsRenameSwap)
+                #expect(try String(contentsOf: destinationC, encoding: .utf8) == "new")
+                #expect(try Self.permissions(of: destinationC) == 0o600)
+
+                // folder -> folder
+                let destinationD = parent.appendingPathComponent("D.clipbookarchive", isDirectory: true)
+                try makeFolder(at: destinationD, contents: "old", mode: 0o755)
+                let stagedD = stagingParent.appendingPathComponent("D-staged", isDirectory: true)
+                try makeFolder(at: stagedD, contents: "new", mode: 0o700)
+                try ClipBookArchiveService.replaceArchiveTarget(at: destinationD, with: stagedD, allowsRenameSwap: allowsRenameSwap)
+                #expect(try String(contentsOf: destinationD.appendingPathComponent("inner.txt"), encoding: .utf8) == "new")
+                #expect(try Self.permissions(of: destinationD) == 0o700)
+
+                // nothing else is left next to the targets or in the staging folder
+                #expect(try Self.listDirectory(parent) == ["A.clipbookarchive", "B.clipbookarchive", "C.clipbookarchive", "D.clipbookarchive"])
+                #expect(try Self.listDirectory(stagingParent).isEmpty)
+            }
+        }
+
+        @Test(arguments: [true, false])
+        func replacingASymbolicLinkDestinationIsRefusedAndLeavesTheLinkTargetUntouched(allowsRenameSwap: Bool) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outside = workspace.appendingPathComponent("outside.txt")
+                try Data("outside".utf8).write(to: outside)
+                let link = workspace.appendingPathComponent("Link.clipbookarchive")
+                try fileManager.createSymbolicLink(at: link, withDestinationURL: outside)
+                let staged = workspace.appendingPathComponent("staged")
+                try Data("staged".utf8).write(to: staged)
+
+                #expect(throws: ClipBookArchiveError.invalidAssetPath("Link.clipbookarchive")) {
+                    try ClipBookArchiveService.replaceArchiveTarget(at: link, with: staged, allowsRenameSwap: allowsRenameSwap)
+                }
+                #expect(try String(contentsOf: outside, encoding: .utf8) == "outside")
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: link.path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: staged.path))
+
+                // An export through the service is refused the same way.
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(text: "link export"))
+                let service = Self.makeService(supportDirectory)
+                for format in [ClipBookArchiveContainerFormat.compressedSingleFile, .directoryBundle] {
+                    #expect(throws: ClipBookArchiveError.invalidAssetPath("Link.clipbookarchive")) {
+                        try service.export(items: try store.fetchAll(), tags: [], to: link, containerFormat: format)
+                    }
+                    #expect(try String(contentsOf: outside, encoding: .utf8) == "outside")
+                }
+                #expect(try Self.listDirectory(workspace).filter { $0.contains(".tmp-") || $0.contains(".backup-") }.isEmpty)
+            }
+        }
+
+        // MARK: Revision history privacy
+
+        struct PrivacyMatrix {
+            var text: ClipboardItem
+            var html: ClipboardItem
+            var image: ClipboardItem
+            var link: ClipboardItem
+            var plain: ClipboardItem
+            var secret: String
+
+            var sensitiveItems: [ClipboardItem] { [text, html, image, link] }
+            var allIDs: [UUID] { [text.id, html.id, image.id, link.id, plain.id] }
+        }
+
+        static let secretToken = ["sk-", "proj-", "RevisionMatrix", "9f8e7d6c5b4a3210ZYXW"].joined()
+        static let htmlSecret = ["<a href=\"https://u", ":", "pass12345", "@example.com\">link</a>"].joined()
+        static let imageTitleCanary = "Internal Key Backup"
+        static let linkTitleCanary = "Internal Status"
+
+        static func seedPrivacyMatrix(_ store: GRDBHistoryStore, supportDirectory: URL) throws -> PrivacyMatrix {
+            let imagesDirectory = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+            try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
+
+            // A text secret that was redacted and marked not sensitive.
+            let text = ClipboardItem.fixture(text: secretToken)
+            try store.upsert(text)
+            try Revisions.mutate(store, text.id) { $0.text = "redacted first" }
+            try Revisions.mutate(store, text.id) { $0.text = "redacted second" }
+            _ = try store.setSensitivity(.notSensitive, for: text.id)
+
+            // A secret that lives only in the HTML.
+            let html = ClipboardItem.fixture(kind: .richText, text: "link", html: htmlSecret)
+            try store.upsert(html)
+            try Revisions.mutate(store, html.id) {
+                $0.setFormatting(html: nil, rtfData: nil)
+                $0.text = "link edited"
+            }
+            try Revisions.mutate(store, html.id) { $0.text = "link edited again" }
+
+            // A renamed image whose OCR text holds the secret.
+            let imageID = UUID()
+            let imageURL = imagesDirectory.appendingPathComponent("\(imageID.uuidString).png")
+            try TestSupport.makePNGData(pixelWidth: 16, pixelHeight: 16, color: .systemOrange).write(to: imageURL)
+            let image = ClipboardItem.fixture(
+                id: imageID,
+                kind: .image,
+                title: imageTitleCanary,
+                text: "key \(secretToken)",
+                assetPath: imageURL.path
+            )
+            _ = try store.saveAndReconcileItem(image, convertingExternalAssets: true)
+            try Revisions.mutate(store, imageID) { $0.title = "Renamed" }
+            try Revisions.mutate(store, imageID) { $0.title = "Renamed again" }
+
+            // A starred link whose preview description holds the secret.
+            let link = ClipboardItem.fixture(
+                kind: .link,
+                title: linkTitleCanary,
+                text: "https://example.com/status",
+                isFavorite: true,
+                linkPreviewDetails: LinkPreviewDetails(
+                    url: "https://example.com/status",
+                    title: "Status",
+                    description: "token \(secretToken)",
+                    imagePath: nil,
+                    faviconPath: nil,
+                    fetchedAt: Date(timeIntervalSince1970: 1_700_000_100)
+                )
+            )
+            try store.upsert(link)
+            try Revisions.mutate(store, link.id) { $0.title = "https://example.com" }
+            try Revisions.mutate(store, link.id) { $0.title = "https://example.com/final" }
+
+            // An ordinary rich-text item with plain revisions.
+            let plain = ClipboardItem.fixture(kind: .richText, text: "one", html: "<b>one</b>")
+            try store.upsert(plain)
+            try Revisions.mutate(store, plain.id) {
+                $0.text = "two"
+                $0.setFormatting(html: "<b>two</b>", rtfData: nil)
+            }
+            try Revisions.mutate(store, plain.id) {
+                $0.text = "three"
+                $0.setFormatting(html: "<b>three</b>", rtfData: nil)
+            }
+            return PrivacyMatrix(text: text, html: html, image: image, link: link, plain: plain, secret: secretToken)
+        }
+
+        /// The revision entries of every item in a plain history file, as one string.
+        static func revisionJSON(inHistoryAt url: URL) throws -> String {
+            let items = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+            var pieces: [String] = []
+            for item in items {
+                guard let revisions = item["revisions"] else { continue }
+                let data = try JSONSerialization.data(withJSONObject: revisions, options: [.sortedKeys, .withoutEscapingSlashes])
+                pieces.append(String(decoding: data, as: UTF8.self))
+            }
+            return pieces.joined(separator: "\n")
+        }
+
+        static func exportWithRevisions(
+            _ store: GRDBHistoryStore,
+            ids: [UUID],
+            service: ClipBookArchiveService,
+            to url: URL,
+            passphrase: String?,
+            containerFormat: ClipBookArchiveContainerFormat = .compressedSingleFile
+        ) throws -> ClipBookArchiveExportResult {
+            try service.export(
+                itemIDs: ids,
+                tags: [],
+                to: url,
+                passphrase: passphrase,
+                includesRevisionHistory: true,
+                containerFormat: containerFormat,
+                loadBundle: { try store.fetchExportableItemBundle(id: $0, includesRevisions: true) }
+            )
+        }
+
+        @Test
+        func revisionHistoryPrivacyMatrixStripsSensitiveRevisionsFromPlainArchivesAndKeepsThemSealedInEncryptedOnes() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let matrix = try Self.seedPrivacyMatrix(source, supportDirectory: sourceSupport)
+                let service = Self.makeService(sourceSupport)
+
+                // The source holds a sensitive original for every secret-bearing item and none for the plain one.
+                for item in matrix.sensitiveItems {
+                    let revisions = try #require(try source.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                    #expect(revisions.first?.summary.isSensitive == true, "item \(item.kind) original should be sensitive")
+                }
+                let plainSource = try #require(try source.fetchExportableItemBundle(id: matrix.plain.id, includesRevisions: true))
+                #expect(plainSource.revisions.count == 2)
+                #expect(plainSource.revisions.allSatisfy { !$0.summary.isSensitive })
+
+                // Plain (v1) archive: the sensitive revisions are left out.
+                let v1URL = workspace.appendingPathComponent("V1.clipbookarchive", isDirectory: true)
+                let v1Result = try Self.exportWithRevisions(source, ids: matrix.allIDs, service: service, to: v1URL, passphrase: nil, containerFormat: .directoryBundle)
+                #expect(v1Result.itemCount == 5)
+                let v1History = try String(contentsOf: v1URL.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(!v1History.contains("\"isSensitive\""))
+                let v1Revisions = try Self.revisionJSON(inHistoryAt: v1URL.appendingPathComponent("history.json"))
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(!v1Revisions.contains(canary), "\(canary) leaked into v1 revisions")
+                }
+                #expect(v1Revisions.contains("<b>one<\\/b>") || v1Revisions.contains("<b>one</b>"))
+                #expect(v1Revisions.contains("redacted first"))
+
+                let v1Support = try Self.makeSupportDirectory(in: workspace, named: "V1Dest")
+                let v1Dest = Self.makeStore(v1Support)
+                defer { v1Dest.close() }
+                #expect(try Self.makeService(v1Support).import(from: v1URL, into: v1Dest).itemCount == 5)
+                for item in matrix.sensitiveItems {
+                    let bundle = try #require(try v1Dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.allSatisfy { !$0.summary.isSensitive })
+                    #expect(bundle.revisions.allSatisfy { $0.summary.title != Self.imageTitleCanary && $0.summary.title != Self.linkTitleCanary })
+                    #expect(bundle.revisions.allSatisfy { !($0.text ?? "").contains(matrix.secret) && !($0.html ?? "").contains("pass12345") })
+                }
+                let v1Text = try #require(try v1Dest.fetchExportableItemBundle(id: matrix.text.id, includesRevisions: true))
+                #expect(v1Text.revisions.map(\.text) == ["redacted first"])
+                let v1Plain = try #require(try v1Dest.fetchExportableItemBundle(id: matrix.plain.id, includesRevisions: true))
+                #expect(v1Plain.revisions.map(\.text) == ["one", "two"])
+                #expect(v1Plain.revisions.map(\.html) == ["<b>one</b>", "<b>two</b>"])
+                #expect(v1Plain.revisions.allSatisfy { $0.summary.kind == .richText })
+                #expect(try v1Dest.fetchAll().allSatisfy { !$0.holdsSensitiveRevisionContent })
+
+                // Encrypted (v2) archive: every revision round-trips, sealed.
+                let passphrase = "revision-privacy-passphrase"
+                let v2URL = workspace.appendingPathComponent("V2.clipbookarchive")
+                let v2Result = try Self.exportWithRevisions(source, ids: matrix.allIDs, service: service, to: v2URL, passphrase: passphrase)
+                #expect(v2Result.itemCount == 5)
+                let v2Bytes = try Data(contentsOf: v2URL)
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(v2Bytes.range(of: Data(canary.utf8)) == nil, "\(canary) is cleartext in the v2 archive")
+                }
+
+                let v2Support = try Self.makeSupportDirectory(in: workspace, named: "V2Dest")
+                let v2Dest = Self.makeStore(v2Support)
+                defer { v2Dest.close() }
+                #expect(try Self.makeService(v2Support).import(from: v2URL, into: v2Dest, passphrase: passphrase).itemCount == 5)
+
+                let sourceCounts = try Dictionary(uniqueKeysWithValues: matrix.allIDs.map {
+                    ($0, try #require(try source.fetchExportableItemBundle(id: $0, includesRevisions: true)).revisions.count)
+                })
+                for id in matrix.allIDs {
+                    let bundle = try #require(try v2Dest.fetchExportableItemBundle(id: id, includesRevisions: true))
+                    #expect(bundle.revisions.count == sourceCounts[id], "revision count for \(id)")
+                }
+                let importedByID = Dictionary(uniqueKeysWithValues: try v2Dest.fetchAll().map { ($0.id, $0) })
+                for item in matrix.sensitiveItems {
+                    let bundle = try #require(try v2Dest.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                    #expect(bundle.revisions.first?.summary.isSensitive == true)
+                    #expect(importedByID[item.id]?.holdsSensitiveRevisionContent == true)
+                }
+                #expect(importedByID[matrix.plain.id]?.holdsSensitiveRevisionContent != true)
+                let v2Text = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.text.id, includesRevisions: true))
+                #expect(v2Text.revisions.first?.text == matrix.secret)
+                #expect(v2Text.revisions.dropFirst().allSatisfy { $0.summary.sensitivity == .notSensitive || !$0.summary.isSensitive })
+                let v2Image = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.image.id, includesRevisions: true))
+                #expect(v2Image.revisions.first?.summary.title == Self.imageTitleCanary)
+                let v2Link = try #require(try v2Dest.fetchExportableItemBundle(id: matrix.link.id, includesRevisions: true))
+                #expect(v2Link.revisions.first?.summary.title == Self.linkTitleCanary)
+
+                let dbURL = TestSupport.historyDatabaseURL(in: v2Support)
+                var sensitivePattern: [String: [Bool]] = [:]
+                for (label, id) in [("text", matrix.text.id), ("html", matrix.html.id), ("image", matrix.image.id), ("link", matrix.link.id), ("plain", matrix.plain.id)] {
+                    sensitivePattern[label] = try #require(try v2Dest.fetchExportableItemBundle(id: id, includesRevisions: true)).revisions.map(\.summary.isSensitive)
+                }
+                let sourcePattern = try Dictionary(uniqueKeysWithValues: [("text", matrix.text.id), ("html", matrix.html.id), ("image", matrix.image.id), ("link", matrix.link.id), ("plain", matrix.plain.id)].map {
+                    ($0.0, try #require(try source.fetchExportableItemBundle(id: $0.1, includesRevisions: true)).revisions.map(\.summary.isSensitive))
+                })
+                #expect(sensitivePattern == sourcePattern)
+                let sealedSensitiveRows = try Revisions.count(at: dbURL, "clip_revisions", where: "isSensitive = 1 AND isEncrypted = 1")
+                #expect(sealedSensitiveRows == sourcePattern.values.reduce(0) { $0 + $1.filter { $0 }.count })
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isSensitive = 1 AND isEncrypted = 0") == 0)
+                v2Dest.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([Self.imageTitleCanary, Self.linkTitleCanary, matrix.secret, "pass12345"], inDatabaseAt: v2Support)
+
+                // Exporting the imported history without a passphrase strips the sensitive revisions again.
+                let reexportURL = workspace.appendingPathComponent("Reexport.clipbookarchive", isDirectory: true)
+                try Self.exportWithRevisions(v2Dest, ids: matrix.allIDs, service: Self.makeService(v2Support), to: reexportURL, passphrase: nil, containerFormat: .directoryBundle)
+                let reexported = try String(contentsOf: reexportURL.appendingPathComponent("history.json"), encoding: .utf8)
+                #expect(!reexported.contains("\"isSensitive\""))
+                let reexportedRevisions = try Self.revisionJSON(inHistoryAt: reexportURL.appendingPathComponent("history.json"))
+                for canary in [matrix.secret, Self.imageTitleCanary, Self.linkTitleCanary, "pass12345"] {
+                    #expect(!reexportedRevisions.contains(canary), "\(canary) leaked into the re-export")
+                }
+                #expect(reexportedRevisions.contains("<b>one<\\/b>") || reexportedRevisions.contains("<b>one</b>"))
+            }
+        }
+
+        @Test
+        func droppingSensitiveRevisionsOnImportLeavesNoRowsAndNoBytesInTheDatabase() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let secret = Self.secretToken
+                let item = ClipboardItem.fixture(text: secret)
+                try source.upsert(item)
+                try Revisions.mutate(source, item.id) { $0.text = "scrubbed" }
+                _ = try source.setSensitivity(.notSensitive, for: item.id)
+                let sourceBundle = try #require(try source.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+                #expect(sourceBundle.revisions.count == 1)
+                #expect(sourceBundle.revisions[0].summary.isSensitive)
+
+                let passphrase = "drop-sensitive-passphrase"
+                let archiveURL = workspace.appendingPathComponent("Sensitive.clipbookarchive")
+                try Self.exportWithRevisions(source, ids: [item.id], service: Self.makeService(sourceSupport), to: archiveURL, passphrase: passphrase)
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(
+                    from: archiveURL,
+                    into: dest,
+                    passphrase: passphrase,
+                    dropsSensitiveRevisions: true
+                )
+                #expect(result.itemCount == 1)
+                let imported = try #require(try dest.fetchAll().first)
+                #expect(try dest.loadingContent(of: imported, scope: .full).text == "scrubbed")
+                #expect(imported.holdsSensitiveRevisionContent == false)
+                let dbURL = TestSupport.historyDatabaseURL(in: destSupport)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == 0)
+                #expect(try Revisions.count(at: dbURL, "clip_revision_blobs") == 0)
+                dest.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([secret], inDatabaseAt: destSupport)
+
+                // Without the flag the same archive keeps the sealed revision.
+                let keepSupport = try Self.makeSupportDirectory(in: workspace, named: "Keep")
+                let keep = Self.makeStore(keepSupport)
+                defer { keep.close() }
+                _ = try Self.makeService(keepSupport).import(from: archiveURL, into: keep, passphrase: passphrase)
+                #expect(try Revisions.count(at: TestSupport.historyDatabaseURL(in: keepSupport), "clip_revisions") == 1)
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithoutHistoryKeepsTheRevisionsOfTheMatchingLocalItem() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                let item = ClipboardItem.fixture(text: "plain start")
+                try store.upsert(item)
+
+                // The default export carries no revisions.
+                let archiveURL = workspace.appendingPathComponent("Plain.clipbookarchive")
+                _ = try Self.makeService(support).export(
+                    itemIDs: [item.id],
+                    tags: [],
+                    to: archiveURL,
+                    loadBundle: { try store.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+                )
+
+                // The item is modified afterwards, and one of its revisions is sealed.
+                try Revisions.mutate(store, item.id) { $0.text = Self.secretToken }
+                try Revisions.mutate(store, item.id) { $0.text = "plain end" }
+                let dbURL = TestSupport.historyDatabaseURL(in: support)
+                let revisionRowsBefore = try Revisions.count(at: dbURL, "clip_revisions")
+                let sealedRowsBefore = try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1")
+                let headerBefore = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(revisionRowsBefore == 2)
+                #expect(sealedRowsBefore == 1)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == revisionRowsBefore)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 1") == sealedRowsBefore)
+                let headerAfter = try #require(try store.fetchActiveItemHeader(id: item.id))
+                #expect(headerAfter.modifiedAt == headerBefore.modifiedAt)
+                #expect(headerAfter.revisionCount == headerBefore.revisionCount)
+                #expect(headerAfter.hasSensitiveRevisions == headerBefore.hasSensitiveRevisions)
+                #expect(try store.fetchRevisions(for: item.id).map(\.sequence) == [1, 0])
+            }
+        }
+
+        @Test
+        func importingASensitiveItemWithoutHistorySealsTheRevisionsTheLocalItemKeeps() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let canary = "plain-revision-canary-7731"
+                let id = UUID()
+
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                try source.upsert(ClipboardItem.fixture(id: id, text: "imported body", sensitivity: .sensitive))
+                let archiveURL = workspace.appendingPathComponent("Sensitive.clipbookarchive")
+                _ = try Self.makeService(sourceSupport).export(
+                    itemIDs: [id],
+                    tags: [],
+                    to: archiveURL,
+                    loadBundle: { try source.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+                )
+
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                try store.upsert(ClipboardItem.fixture(id: id, text: "local start"))
+                try Revisions.mutate(store, id) { $0.text = "\(canary) middle" }
+                try Revisions.mutate(store, id) { $0.text = "local end" }
+                let dbURL = TestSupport.historyDatabaseURL(in: support)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0") == 2)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                #expect(try Revisions.count(at: dbURL, "clip_revisions") == 2)
+                #expect(try Revisions.count(at: dbURL, "clip_revisions", where: "isEncrypted = 0") == 0)
+                let header = try #require(try store.fetchActiveItemHeader(id: id))
+                #expect(header.hasSensitiveRevisions == true)
+                store.flushPendingFreePageRelease()
+                try TestSupport.expectNoPlaintext([canary], inDatabaseAt: support)
+            }
+        }
+
+        /// Exports a plain archive of an item with `archivedText`, then changes the
+        /// item in a store of its own to "B" and "C", and returns the store, the
+        /// item and the archive.
+        private static func makeModifiedLocalItem(
+            in workspace: URL,
+            archivedText: String
+        ) throws -> (support: URL, store: GRDBHistoryStore, id: UUID, archive: URL) {
+            let support = try makeSupportDirectory(in: workspace, named: "Local")
+            let store = makeStore(support)
+            let item = ClipboardItem.fixture(text: "A")
+            try store.upsert(item)
+            let archiveURL = workspace.appendingPathComponent("Plain.clipbookarchive")
+            var archived = item
+            archived.text = archivedText
+            let archiveSource = makeStore(try makeSupportDirectory(in: workspace, named: "Archive"))
+            defer { archiveSource.close() }
+            try archiveSource.upsert(archived)
+            _ = try makeService(support).export(
+                itemIDs: [item.id],
+                tags: [],
+                to: archiveURL,
+                loadBundle: { try archiveSource.fetchExportableItemBundle(id: $0, includesRevisions: false) }
+            )
+            try Revisions.mutate(store, item.id) { $0.text = "B" }
+            try Revisions.mutate(store, item.id) { $0.text = "C" }
+            return (support, store, item.id, archiveURL)
+        }
+
+        @Test
+        func importingAnArchiveWithoutHistorySavesTheContentItReplacesAsARevision() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "A")
+                defer { local.store.close() }
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .unlimited
+                )
+
+                let header = try #require(try local.store.fetchActiveItemHeader(id: local.id))
+                #expect(try local.store.loadingContent(of: header, scope: .body).text == "A")
+                #expect(header.revisionCount == 3)
+                #expect(header.modifiedAt != nil)
+                let revisions = try local.store.fetchRevisions(for: local.id)
+                #expect(revisions.map(\.sequence) == [2, 1, 0])
+                #expect(revisions.first?.action == .edit)
+
+                // Revert Last Change brings back the content the import replaced.
+                let reverted = try #require(try local.store.revert(
+                    clipID: local.id, toSequence: 2, convertingExternalAssets: false
+                ))
+                #expect(try local.store.loadingContent(of: reverted.item, scope: .body).text == "C")
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithTheSameContentSavesNoRevision() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "C")
+                defer { local.store.close() }
+                let modifiedAtBefore = try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .unlimited
+                )
+
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
+                #expect(try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt == modifiedAtBefore)
+            }
+        }
+
+        @Test
+        func importingWithTheHistoryOffSavesNoRevisionOfTheContentItReplaces() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let local = try Self.makeModifiedLocalItem(in: workspace, archivedText: "A")
+                defer { local.store.close() }
+                let modifiedAtBefore = try #require(try local.store.fetchActiveItemHeader(id: local.id)).modifiedAt
+
+                _ = try Self.makeService(local.support).import(
+                    from: local.archive, into: local.store, revisionLimit: .off
+                )
+
+                let header = try #require(try local.store.fetchActiveItemHeader(id: local.id))
+                #expect(try local.store.loadingContent(of: header, scope: .body).text == "A")
+                #expect(header.modifiedAt == modifiedAtBefore)
+                #expect(try local.store.fetchRevisions(for: local.id).map(\.sequence) == [1, 0])
+            }
+        }
+
+        @Test
+        func importingAnArchiveWithHistoryReplacesTheRevisionsOfTheMatchingLocalItem() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let support = try Self.makeSupportDirectory(in: workspace, named: "Local")
+                let store = Self.makeStore(support)
+                defer { store.close() }
+                let item = ClipboardItem.fixture(text: "archived start")
+                try store.upsert(item)
+                try Revisions.mutate(store, item.id) { $0.text = "archived middle" }
+                try Revisions.mutate(store, item.id) { $0.text = "archived end" }
+                let archiveURL = workspace.appendingPathComponent("History.clipbookarchive")
+                _ = try Self.exportWithRevisions(
+                    store, ids: [item.id], service: Self.makeService(support), to: archiveURL, passphrase: nil
+                )
+                let archivedRevisions = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+
+                // The local item now has a different history.
+                _ = try store.replaceRevisions(
+                    [Self.revisionSnapshot(0, text: "local only")],
+                    for: item.id,
+                    modifiedAt: Date(timeIntervalSince1970: 1_700_002_000),
+                    lastAction: .edit,
+                    lastTransformRawValue: nil
+                )
+                #expect(try store.fetchRevisions(for: item.id).count == 1)
+
+                _ = try Self.makeService(support).import(from: archiveURL, into: store)
+
+                let imported = try #require(try store.fetchExportableItemBundle(id: item.id, includesRevisions: true)).revisions
+                #expect(imported.map(\.text) == archivedRevisions.map(\.text))
+                #expect(imported.count == archivedRevisions.count)
+                #expect(!imported.contains { $0.text == "local only" })
+            }
+        }
+
+        // MARK: Malicious and damaged archives
+
+        @Test
+        func emptyAndNonArchiveFilesAreCorruptedNotMissing() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                let service = Self.makeService(supportDirectory)
+
+                let payloads: [(String, Data)] = [
+                    ("empty", Data()),
+                    ("gzip", Data([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x4B, 0x4C])),
+                    ("xz", Data([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x04, 0xE6, 0xD6, 0xB4, 0x46])),
+                    ("garbage", Data((0..<256).map { UInt8(($0 * 37 + 11) & 0xFF) })),
+                    ("text", Data("not an archive at all".utf8)),
+                ]
+                for (name, bytes) in payloads {
+                    let url = workspace.appendingPathComponent("\(name).clipbookarchive")
+                    try bytes.write(to: url)
+                    #expect(throws: ClipBookArchiveError.corruptedArchive, "\(name) import") {
+                        try service.import(from: url, into: store)
+                    }
+                    #expect(throws: ClipBookArchiveError.corruptedArchive, "\(name) inspect") {
+                        try service.inspect(at: url)
+                    }
+                }
+                #expect(try store.fetchAll().isEmpty)
+
+                // A truncated real archive is damaged, not absent.
+                let realURL = workspace.appendingPathComponent("Real.clipbookarchive")
+                try store.upsert(ClipboardItem.fixture(text: "truncate me " + String(repeating: "x", count: 4_000)))
+                try service.export(items: try store.fetchAll(), tags: [], to: realURL)
+                let realBytes = try Data(contentsOf: realURL)
+                let truncatedURL = workspace.appendingPathComponent("Truncated.clipbookarchive")
+                try realBytes.prefix(realBytes.count / 2).write(to: truncatedURL)
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                var thrown: Error?
+                do { _ = try Self.makeService(destSupport).import(from: truncatedURL, into: dest) } catch { thrown = error }
+                #expect(thrown != nil)
+                #expect(try dest.fetchAll().isEmpty)
+
+                // A path that does not exist is the missing-file case.
+                let missing = workspace.appendingPathComponent("Nope.clipbookarchive")
+                #expect(throws: ClipBookArchiveError.missingFile("Nope.clipbookarchive")) {
+                    try service.import(from: missing, into: store)
+                }
+            }
+        }
+
+        @Test
+        func archivesWithMoreThanTheHeaderCapAreRefused() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outcome = try Self.importCrafted(in: workspace, name: "ManyHeaders") { stream in
+                    for _ in 0..<(ClipBookArchiveService.maxArchiveHeaderCount + 1) {
+                        let header = ArchiveHeader()
+                        header.append(.string(key: ArchiveHeader.FieldKey("PAT"), value: "."))
+                        header.append(.uint(key: ArchiveHeader.FieldKey("TYP"), value: UInt64(ArchiveHeader.EntryType.directory.rawValue)))
+                        try stream.writeHeader(header)
+                    }
+                }
+                #expect(outcome.error as? ClipBookArchiveError == .archiveLimitExceeded)
+                #expect(outcome.itemCount == 0)
+            }
+        }
+
+        @Test
+        func caseCollisionsSymlinksLinksAndPipesAreRejectedAsInvalidAssetPaths() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let cases: [(String, [CraftedEntry])] = [
+                    ("caseCollision", [
+                        CraftedEntry(path: "assets/images/Photo.png", data: Data("a".utf8)),
+                        CraftedEntry(path: "assets/images/photo.png", data: Data("b".utf8)),
+                    ]),
+                    ("symlinkEntry", [
+                        CraftedEntry(path: "assets/images/link.png", type: .link, linkTarget: "/etc/hosts"),
+                    ]),
+                    ("regularFileWithLinkField", [
+                        CraftedEntry(path: "assets/images/sneaky.png", data: Data("x".utf8), linkTarget: "/etc/hosts"),
+                    ]),
+                    ("fifo", [
+                        CraftedEntry(path: "assets/images/pipe.png", type: .fifo),
+                    ]),
+                    ("dotPath", [
+                        CraftedEntry(path: ".", data: Data("x".utf8)),
+                    ]),
+                ]
+                for (name, entries) in cases {
+                    let outcome = try Self.importCrafted(in: workspace, name: name) { stream in
+                        for entry in entries { try Self.writeCrafted(entry, to: stream) }
+                    }
+                    let error = outcome.error as? ClipBookArchiveError
+                    if case .invalidAssetPath = error {
+                        // expected
+                    } else {
+                        Issue.record("\(name) threw \(String(describing: outcome.error))")
+                    }
+                    #expect(outcome.itemCount == 0, "\(name) imported items")
+                }
+            }
+        }
+
+        @Test(arguments: ["../escape.txt", "/absolute.txt", "a//b.txt", "assets/../../escape.txt"])
+        func pathsThatEscapeOrAreMalformedAreRejectedByTheDecoder(path: String) throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let outcome = try Self.importCrafted(in: workspace, name: "path") { stream in
+                    try Self.writeCrafted(CraftedEntry(path: path, data: Data("escape".utf8)), to: stream)
+                }
+                #expect(outcome.error as? ClipBookArchiveError == .corruptedArchive, "\(path)")
+                #expect(outcome.itemCount == 0)
+                let escaped = workspace.appendingPathComponent("escape.txt")
+                #expect(!fileManager.fileExists(atPath: escaped.path))
+                #expect(!fileManager.fileExists(atPath: "/absolute.txt"))
+            }
+        }
+
+        // MARK: Staging sweep
+
+        @Test
+        func launchSweepRemovesLeftoverStagingFoldersButNotLinksOrFiles() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let supportDirectory = try Self.makeSupportDirectory(in: workspace, named: "Support")
+                let outside = try Self.makeSupportDirectory(in: workspace, named: "Outside")
+                let sentinel = outside.appendingPathComponent("sentinel.txt")
+                try Data("keep me".utf8).write(to: sentinel)
+
+                func plantFolders() throws -> [String] {
+                    var names: [String] = []
+                    for prefix in [".export-staging-", ".import-extract-", ".import-rollback-"] {
+                        let folder = supportDirectory.appendingPathComponent("\(prefix)\(UUID().uuidString)", isDirectory: true)
+                        try fileManager.createDirectory(at: folder.appendingPathComponent("nested", isDirectory: true), withIntermediateDirectories: true)
+                        try Data("leftover".utf8).write(to: folder.appendingPathComponent("nested/history.json"))
+                        names.append(folder.lastPathComponent)
+                    }
+                    return names
+                }
+
+                let linkName = ".export-staging-link"
+                try fileManager.createSymbolicLink(at: supportDirectory.appendingPathComponent(linkName), withDestinationURL: outside)
+                let fileName = ".import-extract-file"
+                try Data("plain file".utf8).write(to: supportDirectory.appendingPathComponent(fileName))
+                let bystander = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+                try fileManager.createDirectory(at: bystander, withIntermediateDirectories: true)
+                let unrelated = supportDirectory.appendingPathComponent(".other-staging-keep", isDirectory: true)
+                try fileManager.createDirectory(at: unrelated, withIntermediateDirectories: true)
+
+                // Called directly.
+                let planted = try plantFolders()
+                ClipBookArchiveService.sweepLeftoverStagingDirectories(in: supportDirectory)
+                for name in planted {
+                    #expect(!fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(name).path), "\(name) survived the sweep")
+                }
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: supportDirectory.appendingPathComponent(linkName).path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: sentinel.path))
+                #expect(fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(fileName).path))
+                #expect(fileManager.fileExists(atPath: bystander.path))
+                #expect(fileManager.fileExists(atPath: unrelated.path))
+
+                // Opening the store runs the same sweep.
+                let plantedAtOpen = try plantFolders()
+                let store = Self.makeStore(supportDirectory)
+                defer { store.close() }
+                _ = try store.fetchAll()
+                for name in plantedAtOpen {
+                    #expect(!fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(name).path), "\(name) survived the store opening")
+                }
+                #expect((try? fileManager.destinationOfSymbolicLink(atPath: supportDirectory.appendingPathComponent(linkName).path)) == outside.path)
+                #expect(fileManager.fileExists(atPath: sentinel.path))
+                #expect(fileManager.fileExists(atPath: supportDirectory.appendingPathComponent(fileName).path))
+                #expect(fileManager.fileExists(atPath: unrelated.path))
+            }
+        }
+
+        // MARK: Framed archive entries
+
+        struct EntryKit {
+            var key = SymmetricKey(size: .bits256)
+            var archiveID = UUID()
+            var manifestDigest = Data(SHA256.hash(data: Data("manifest".utf8)))
+            var path = "history.json.enc"
+
+            func seal(_ plaintext: Data) throws -> Data {
+                try HistoryCrypto.sealArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
+            }
+
+            func sealLegacy(_ plaintext: Data) throws -> Data {
+                try HistoryCrypto.sealLegacyArchiveEntryForTesting(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: path)
+            }
+
+            func open(_ blob: Data, maxOutputBytes: Int = HistoryCrypto.maxArchiveEntryPlaintextBytes, willProduceOutput: ((Int) throws -> Void)? = nil) throws -> Data {
+                try HistoryCrypto.openArchiveEntry(
+                    blob,
+                    key: key,
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: path,
+                    maxOutputBytes: maxOutputBytes,
+                    willProduceOutput: willProduceOutput
+                )
+            }
+
+            /// Seals a hand-built frame under the framed layout.
+            func sealFrame(tag: UInt8, declaredLength: UInt64, payload: Data) throws -> Data {
+                var frame = Data([tag])
+                withUnsafeBytes(of: declaredLength.bigEndian) { frame.append(contentsOf: $0) }
+                frame.append(payload)
+                return try sealRawFrame(frame)
+            }
+
+            func sealRawFrame(_ frame: Data) throws -> Data {
+                let aad = try HistoryCrypto.archiveEntryAAD(
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: path,
+                    entryEncoding: HistoryCrypto.archiveEntryEncodingFramed
+                )
+                let box = try AES.GCM.seal(frame, using: key, authenticating: aad)
+                return HistoryCrypto.archiveEntryMagicV3 + (try #require(box.combined))
+            }
+
+            func relabeled(_ blob: Data, from: Data, to: Data) -> Data {
+                to + blob.dropFirst(from.count)
+            }
+        }
+
+        @Test
+        func framedEntriesRoundTripEmptyTinyCompressibleAndIncompressiblePayloads() throws {
+            let kit = EntryKit()
+            var generator = SystemRandomNumberGenerator()
+            let random = Data((0..<100_000).map { _ in UInt8.random(in: 0...255, using: &generator) })
+            let compressible = Data(String(repeating: "abcdefgh", count: 20_000).utf8)
+            let payloads: [(String, Data)] = [
+                ("empty", Data()),
+                ("oneByte", Data([0x41])),
+                ("belowCompressionThreshold", Data("short text".utf8)),
+                ("compressible", compressible),
+                ("incompressible", random),
+            ]
+            for (label, plaintext) in payloads {
+                let sealed = try kit.seal(plaintext)
+                #expect(sealed.prefix(HistoryCrypto.archiveEntryMagicV3.count) == HistoryCrypto.archiveEntryMagicV3, "\(label)")
+                #expect(try kit.open(sealed) == plaintext, "\(label)")
+                // The sealed form is the magic, a 12-byte nonce, the 9-byte frame header, the payload and a 16-byte tag.
+                let overhead = HistoryCrypto.archiveEntryMagicV3.count + 12 + HistoryCrypto.archiveEntryFrameHeaderLength + 16
+                if label == "compressible" {
+                    #expect(sealed.count < plaintext.count / 20, "compressible entry was not compressed")
+                } else {
+                    #expect(sealed.count == overhead + plaintext.count, "\(label) should be stored raw")
+                }
+            }
+        }
+
+        @Test
+        func entryRelabeledUnderTheOtherLayoutsMagicFailsAuthentication() throws {
+            let kit = EntryKit()
+            let plaintext = Data(String(repeating: "relabel me ", count: 500).utf8)
+            let framed = try kit.seal(plaintext)
+            let legacy = try kit.sealLegacy(plaintext)
+            #expect(legacy.prefix(HistoryCrypto.archiveEntryMagic.count) == HistoryCrypto.archiveEntryMagic)
+
+            let framedAsLegacy = kit.relabeled(framed, from: HistoryCrypto.archiveEntryMagicV3, to: HistoryCrypto.archiveEntryMagic)
+            let legacyAsFramed = kit.relabeled(legacy, from: HistoryCrypto.archiveEntryMagic, to: HistoryCrypto.archiveEntryMagicV3)
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(framedAsLegacy) }
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(legacyAsFramed) }
+
+            // Entries are also bound to their path, and unrelabeled ones still open.
+            #expect(try kit.open(framed) == plaintext)
+            #expect(try kit.open(legacy) == plaintext)
+            var elsewhere = kit
+            elsewhere.path = "tags.json.enc"
+            #expect(throws: HistoryStoreError.authenticationFailed) { try elsewhere.open(framed) }
+        }
+
+        @Test
+        func legacyEntriesSealedWithTheOlderLayoutStillOpenIncludingEmptyOnes() throws {
+            let kit = EntryKit()
+            for plaintext in [Data(), Data([0x01]), Data(String(repeating: "legacy ", count: 1_000).utf8)] {
+                let legacy = try kit.sealLegacy(plaintext)
+                #expect(legacy.count == HistoryCrypto.archiveEntryMagic.count + 12 + plaintext.count + 16)
+                #expect(try kit.open(legacy) == plaintext)
+            }
+        }
+
+        @Test
+        func framesWithAnUnknownTagOrTooFewBytesAreRejected() throws {
+            let kit = EntryKit()
+            let compressed = try RevisionBlobCodec.encodeBody(Data(String(repeating: "z", count: 4_000).utf8)).bytes
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 2, declaredLength: 3, payload: Data("abc".utf8)))
+            }
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 0xFF, declaredLength: 4_000, payload: compressed))
+            }
+            for short in [Data(), Data([0]), Data([0, 0, 0, 0, 0, 0, 0, 0])] {
+                #expect(throws: HistoryStoreError.authenticationFailed) {
+                    try kit.open(try kit.sealRawFrame(short))
+                }
+            }
+            // A length that does not match the payload is refused as well.
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 0, declaredLength: 50, payload: Data("abc".utf8)))
+            }
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(try kit.sealFrame(tag: 1, declaredLength: 10, payload: Data([0x62, 0x76, 0x78, 0x2D])))
+            }
+        }
+
+        @Test
+        func aDeclaredLengthOverTheCapOrABombPastItsDeclaredLengthFailsBeforeItIsKept() throws {
+            let kit = EntryKit()
+
+            // Declared over the cap: refused from the frame header alone.
+            let overCap = UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes) + 1
+            let overCapEntry = try kit.sealFrame(tag: 0, declaredLength: overCap, payload: Data("tiny".utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(overCapEntry) }
+            let hugeEntry = try kit.sealFrame(tag: 1, declaredLength: UInt64.max, payload: Data("tiny".utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(hugeEntry) }
+
+            // A caller's tighter cap applies to the declared length too.
+            let honest = try kit.seal(Data(String(repeating: "q", count: 20_000).utf8))
+            #expect(throws: RevisionBlobCodecError.outputLimitExceeded) { try kit.open(honest, maxOutputBytes: 1_000) }
+
+            // A payload that expands past what the frame declares is stopped before the excess is added.
+            let bomb = try RevisionBlobCodec.encodeBody(Data(repeating: 0, count: 8 * 1024 * 1024))
+            #expect(bomb.compression == .lzfse)
+            #expect(bomb.bytes.count < 200_000)
+            let bombEntry = try kit.sealFrame(tag: UInt8(bomb.compression.rawValue), declaredLength: 4_096, payload: bomb.bytes)
+            var largestOutput = 0
+            #expect(throws: HistoryStoreError.authenticationFailed) {
+                try kit.open(bombEntry) { size in largestOutput = max(largestOutput, size) }
+            }
+            #expect(largestOutput <= 4_096)
+
+            // A bomb under a lower declared length is refused the same way when it understates by a little.
+            let nearMiss = try kit.sealFrame(tag: UInt8(bomb.compression.rawValue), declaredLength: UInt64(8 * 1024 * 1024 - 1), payload: bomb.bytes)
+            #expect(throws: HistoryStoreError.authenticationFailed) { try kit.open(nearMiss) }
+        }
+
+        // MARK: Legacy and tampered encrypted archives
+
+        struct EncryptedFolder {
+            var url: URL
+            var passphrase: String
+            var archiveID: UUID
+            var manifestDigest: Data
+            var key: SymmetricKey
+
+            func rewriteEntry(_ relativePath: String, _ transform: (Data) throws -> Data) throws {
+                let fileURL = url.appendingPathComponent(relativePath)
+                let opened = try HistoryCrypto.openArchiveEntry(
+                    Data(contentsOf: fileURL),
+                    key: key,
+                    archiveID: archiveID,
+                    manifestDigest: manifestDigest,
+                    relativePath: relativePath
+                )
+                try transform(opened).write(to: fileURL)
+            }
+
+            func sealed(_ plaintext: Data, at relativePath: String, legacy: Bool) throws -> Data {
+                legacy
+                    ? try HistoryCrypto.sealLegacyArchiveEntryForTesting(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
+                    : try HistoryCrypto.sealArchiveEntry(plaintext, key: key, archiveID: archiveID, manifestDigest: manifestDigest, relativePath: relativePath)
+            }
+        }
+
+        static func exportEncryptedFolder(
+            in workspace: URL,
+            name: String,
+            store: GRDBHistoryStore,
+            service: ClipBookArchiveService
+        ) throws -> EncryptedFolder {
+            let passphrase = "framed-archive-passphrase"
+            let url = workspace.appendingPathComponent("\(name).clipbookarchive", isDirectory: true)
+            try service.export(
+                items: try store.fetchAll(),
+                tags: try store.fetchTags(),
+                to: url,
+                passphrase: passphrase,
+                containerFormat: .directoryBundle,
+                loadItem: { try store.loadingContent(of: $0, scope: .full) }
+            )
+            let manifestBytes = try Data(contentsOf: url.appendingPathComponent("manifest.json"))
+            let manifest = try ClipBookArchiveService.makeDecoder().decode(ClipBookArchiveManifest.self, from: manifestBytes)
+            let encryption = try #require(manifest.encryption)
+            let keys = try HistoryCrypto.deriveArchiveKeys(
+                passphrase: passphrase,
+                salt: try #require(Data(base64Encoded: encryption.saltBase64)),
+                iterations: encryption.iterations,
+                archiveID: encryption.archiveID,
+                allowTestIterations: true
+            )
+            return EncryptedFolder(
+                url: url,
+                passphrase: passphrase,
+                archiveID: encryption.archiveID,
+                manifestDigest: Data(SHA256.hash(data: manifestBytes)),
+                key: keys.aeadKey
+            )
+        }
+
+        static func seedTextAndImage(_ store: GRDBHistoryStore, supportDirectory: URL) throws -> (text: ClipboardItem, imageID: UUID, png: Data) {
+            let imagesDirectory = supportDirectory.appendingPathComponent("Images", isDirectory: true)
+            try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
+            let tag = try store.createTag(name: "FramedTag", color: "#336699")
+            let text = ClipboardItem.fixture(text: String(repeating: "framed archive text ", count: 400), tags: [tag.id])
+            try store.upsert(text)
+            let imageID = UUID()
+            let png = try TestSupport.makePNGData(pixelWidth: 24, pixelHeight: 24, color: .systemTeal)
+            let imageURL = imagesDirectory.appendingPathComponent("\(imageID.uuidString).png")
+            try png.write(to: imageURL)
+            _ = try store.saveAndReconcileItem(
+                ClipboardItem.fixture(id: imageID, kind: .image, text: nil, assetPath: imageURL.path, sensitivity: .sensitive),
+                convertingExternalAssets: true
+            )
+            return (text, imageID, png)
+        }
+
+        @Test
+        func aFramedFolderArchiveImportsWithItsEncryptedImageReadableLocally() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
+                let folder = try Self.exportEncryptedFolder(in: workspace, name: "Framed", store: source, service: Self.makeService(sourceSupport))
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                #expect(result.itemCount == 2)
+                let importedImage = try #require(try dest.fetchAll().first { $0.id == seeded.imageID })
+                let imagePath = try #require(importedImage.assetPath)
+                #expect(URL(fileURLWithPath: imagePath).pathExtension == "enc")
+                #expect(try ImageAssetStore.readAssetData(at: URL(fileURLWithPath: imagePath), role: .image, ownerClipID: seeded.imageID, requiresEncryption: true) == seeded.png)
+            }
+        }
+
+        @Test
+        func aFolderArchiveSealedEntirelyInTheLegacyLayoutStillImports() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                let seeded = try Self.seedTextAndImage(source, supportDirectory: sourceSupport)
+                let folder = try Self.exportEncryptedFolder(in: workspace, name: "Legacy", store: source, service: Self.makeService(sourceSupport))
+
+                // Every sealed entry written now uses the framed layout.
+                var encryptedPaths: [String] = []
+                for case let fileURL as URL in try #require(fileManager.enumerator(at: folder.url, includingPropertiesForKeys: nil)) where fileURL.pathExtension == "enc" {
+                    let relative = String(fileURL.resolvingSymlinksInPath().path.dropFirst(folder.url.resolvingSymlinksInPath().path.count + 1))
+                    encryptedPaths.append(relative)
+                    #expect(try Data(contentsOf: fileURL).prefix(8) == HistoryCrypto.archiveEntryMagicV3)
+                }
+                #expect(encryptedPaths.contains("history.json.enc"))
+                #expect(encryptedPaths.contains { $0.hasPrefix("assets/images/") })
+
+                // Rewrite each entry in the layout older archives use, then the history that lists the assets' digests.
+                var digests: [String: String] = [:]
+                for relative in encryptedPaths where relative != "history.json.enc" {
+                    try folder.rewriteEntry(relative) { plaintext in
+                        try folder.sealed(plaintext, at: relative, legacy: true)
+                    }
+                    if relative.hasPrefix("assets/") {
+                        digests[relative] = ContentDigest.sha256(try Data(contentsOf: folder.url.appendingPathComponent(relative)))
+                    }
+                }
+                // rewriteEntry opens the old bytes as framed entries and stores whatever the closure returns.
+                try folder.rewriteEntry("history.json.enc") { plaintext in
+                    var payload = try ClipBookArchiveService.makeDecoder().decode(ClipBookEncryptedHistoryPayload.self, from: plaintext)
+                    for (relative, digest) in digests {
+                        payload.expectedAssets[relative] = digest
+                    }
+                    return try folder.sealed(ClipBookArchiveService.makeEncoder().encode(payload), at: "history.json.enc", legacy: true)
+                }
+                for relative in encryptedPaths {
+                    let bytes = try Data(contentsOf: folder.url.appendingPathComponent(relative))
+                    #expect(bytes.prefix(8) == HistoryCrypto.archiveEntryMagic, "\(relative) should be a legacy entry")
+                }
+
+                let destSupport = try Self.makeSupportDirectory(in: workspace, named: "Dest")
+                let dest = Self.makeStore(destSupport)
+                defer { dest.close() }
+                let result = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                #expect(result.itemCount == 2)
+                #expect(result.tagCount == 1)
+                let importedText = try #require(try dest.fetchAll().first { $0.id == seeded.text.id })
+                #expect(try dest.loadingContent(of: importedText, scope: .full).text == seeded.text.text)
+                let importedImage = try #require(try dest.fetchAll().first { $0.id == seeded.imageID })
+                let imagePath = try #require(importedImage.assetPath)
+                #expect(URL(fileURLWithPath: imagePath).pathExtension == "enc")
+                #expect(try ImageAssetStore.readAssetData(at: URL(fileURLWithPath: imagePath), role: .image, ownerClipID: seeded.imageID, requiresEncryption: true) == seeded.png)
+            }
+        }
+
+        @Test
+        func importRefusesEntriesThatDeclareMoreThanTheCapOrExpandPastTheirDeclaredLength() throws {
+            try TestSupport.withTemporaryDirectory { workspace in
+                let sourceSupport = try Self.makeSupportDirectory(in: workspace, named: "Source")
+                let source = Self.makeStore(sourceSupport)
+                defer { source.close() }
+                try source.upsert(ClipboardItem.fixture(text: "tamper target"))
+                let service = Self.makeService(sourceSupport)
+
+                func forgedImport(name: String, tag: UInt8, declaredLength: UInt64, payload: Data) throws -> Error? {
+                    let folder = try Self.exportEncryptedFolder(in: workspace, name: name, store: source, service: service)
+                    var kit = EntryKit()
+                    kit.key = folder.key
+                    kit.archiveID = folder.archiveID
+                    kit.manifestDigest = folder.manifestDigest
+                    kit.path = "history.json.enc"
+                    try kit.sealFrame(tag: tag, declaredLength: declaredLength, payload: payload)
+                        .write(to: folder.url.appendingPathComponent("history.json.enc"))
+
+                    let destSupport = workspace.appendingPathComponent("Dest-\(name)", isDirectory: true)
+                    try fileManager.createDirectory(at: destSupport, withIntermediateDirectories: true)
+                    let dest = Self.makeStore(destSupport)
+                    defer { dest.close() }
+                    var thrown: Error?
+                    do {
+                        _ = try Self.makeService(destSupport).import(from: folder.url, into: dest, passphrase: folder.passphrase)
+                    } catch {
+                        thrown = error
+                    }
+                    #expect(try dest.fetchAll().isEmpty, "\(name) imported items")
+                    return thrown
+                }
+
+                let overCap = try forgedImport(
+                    name: "OverCap",
+                    tag: 0,
+                    declaredLength: UInt64(HistoryCrypto.maxArchiveEntryPlaintextBytes) + 1,
+                    payload: Data("[]".utf8)
+                )
+                #expect(overCap as? ClipBookArchiveError == .archiveLimitExceeded)
+
+                let bomb = try RevisionBlobCodec.encodeBody(Data(repeating: 0x20, count: 4 * 1024 * 1024))
+                let expanded = try forgedImport(
+                    name: "Bomb",
+                    tag: UInt8(bomb.compression.rawValue),
+                    declaredLength: 1_024,
+                    payload: bomb.bytes
+                )
+                if case .corruptedEncryptedArchive("history.json.enc")? = expanded as? ClipBookArchiveError {
+                } else {
+                    Issue.record("bomb import threw \(String(describing: expanded))")
+                }
+
+                let unknownTag = try forgedImport(name: "UnknownTag", tag: 9, declaredLength: 2, payload: Data("[]".utf8))
+                if case .corruptedEncryptedArchive("history.json.enc")? = unknownTag as? ClipBookArchiveError {
+                } else {
+                    Issue.record("unknown tag import threw \(String(describing: unknownTag))")
+                }
+            }
         }
     }
 }

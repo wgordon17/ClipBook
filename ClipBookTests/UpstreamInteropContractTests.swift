@@ -752,7 +752,7 @@ struct UpstreamInteropContractTests {
                     #expect(sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK)
                     defer { sqlite3_finalize(stmt) }
                     #expect(sqlite3_step(stmt) == SQLITE_ROW)
-                    #expect(sqlite3_column_int(stmt, 0) == 5)
+                    #expect(Int(sqlite3_column_int(stmt, 0)) == GRDBHistoryStore.currentSchemaVersion)
                 }
 
                 // 2. Normalized v5 tables exist (`clips`, `clip_contents`, `clip_tags`, `tags`, `store_metadata`).
@@ -767,7 +767,10 @@ struct UpstreamInteropContractTests {
                             tables.insert(String(cString: namePtr))
                         }
                     }
-                    #expect(tables == ["clips", "clip_contents", "clip_tags", "tags", "store_metadata"])
+                    #expect(tables == [
+                        "clips", "clip_contents", "clip_tags", "tags", "store_metadata",
+                        "clip_revisions", "clip_revision_blobs",
+                    ])
                 }
 
                 // 3. `clips` omits `payload`, `html`, `rtf`, and `searchText`, so legacy Upstream
@@ -956,7 +959,7 @@ struct UpstreamInteropContractTests {
             )
 
             let exportService = ClipBookArchiveService(supportDirectory: sourceSupport)
-            try exportService.export(items: [richItem, imageItem, linkItem], tags: [tag], to: archiveURL)
+            try exportService.export(items: [richItem, imageItem, linkItem], tags: [tag], to: archiveURL, containerFormat: .directoryBundle)
 
             let manifestURL = archiveURL.appendingPathComponent("manifest.json")
             let tagsURL = archiveURL.appendingPathComponent("tags.json")
@@ -1204,6 +1207,7 @@ struct UpstreamInteropContractTests {
                 tags: try sourceStore.fetchTags(),
                 to: archiveURL,
                 passphrase: nil,
+                containerFormat: .directoryBundle,
                 loadItem: { try sourceStore.loadingContent(of: $0, scope: .full) }
             )
 
@@ -1265,6 +1269,73 @@ struct UpstreamInteropContractTests {
             #expect(exportedFaviconData.prefix(4) == Data([0x00, 0x00, 0x01, 0x00]))
             #expect(exportedPreviewData == previewPNG)
             #expect(exportedFaviconData == faviconICO)
+
+            // Default single-file export: extracting it with the system `aa` tool yields the same upstream-shaped tree.
+            let singleFileURL = workspace.appendingPathComponent("UpstreamV1Single.clipbookarchive")
+            try exportService.export(
+                items: try sourceStore.fetchAll(),
+                tags: try sourceStore.fetchTags(),
+                to: singleFileURL,
+                passphrase: nil,
+                loadItem: { try sourceStore.loadingContent(of: $0, scope: .full) }
+            )
+            var isDirectory: ObjCBool = true
+            #expect(fileManager.fileExists(atPath: singleFileURL.path, isDirectory: &isDirectory))
+            #expect(!isDirectory.boolValue)
+            #expect(try Data(contentsOf: singleFileURL).prefix(4) == Data("pbze".utf8))
+
+            func runAA(_ arguments: [String]) throws {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
+                process.arguments = arguments
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                process.waitUntilExit()
+                #expect(process.terminationStatus == 0, "aa \(arguments.first ?? "") failed")
+            }
+
+            let extractedURL = workspace.appendingPathComponent("ExtractedSingle", isDirectory: true)
+            try fileManager.createDirectory(at: extractedURL, withIntermediateDirectories: true)
+            try runAA(["extract", "-i", singleFileURL.path, "-d", extractedURL.path])
+
+            let extractedManifest = try Data(contentsOf: extractedURL.appendingPathComponent("manifest.json"))
+            let extractedManifestObj = try #require(try JSONSerialization.jsonObject(with: extractedManifest) as? [String: Any])
+            #expect(extractedManifestObj["formatVersion"] as? Int == 1)
+            #expect(extractedManifestObj["encryption"] == nil)
+            #expect(Set(extractedManifestObj.keys).isSubset(of: UpstreamInteropStubs.expectedArchiveManifestKeys))
+
+            let extractedHistory = try Data(contentsOf: extractedURL.appendingPathComponent("history.json"))
+            let extractedHistoryUTF8 = try #require(String(data: extractedHistory, encoding: .utf8))
+            for forbiddenKey in [
+                "assetExtension", "imageExtension", "faviconExtension", "expectedAssets",
+                "revisions", "modifiedAt", "revisionCount", "lastAction", "lastTransformRawValue", "isSensitive",
+            ] {
+                #expect(!extractedHistoryUTF8.contains("\"\(forbiddenKey)\""), "single-file v1 history must omit \(forbiddenKey)")
+            }
+            let extractedArray = try #require(try JSONSerialization.jsonObject(with: extractedHistory) as? [[String: Any]])
+            #expect(extractedArray.count == 2)
+            for itemDict in extractedArray {
+                #expect(Set(itemDict.keys).isSubset(of: UpstreamInteropStubs.expectedArchiveItemKeys))
+            }
+            let extractedItems = try decoder.decode([UpstreamInteropStubs.UpstreamArchiveItemStub].self, from: extractedHistory)
+            #expect(Set(extractedItems.map(\.id)) == [screenshotID, sensitiveLinkID])
+            let extractedScreenshot = try #require(extractedItems.first { $0.id == screenshotID })
+            let extractedImagePath = try #require(extractedScreenshot.assetPath)
+            #expect(try Data(contentsOf: extractedURL.appendingPathComponent(extractedImagePath)) == screenshotPNG)
+
+            // A tree re-archived by `aa archive -d` carries extended-attribute headers; the importer still accepts it.
+            let repackedURL = workspace.appendingPathComponent("Repacked.aar")
+            try runAA(["archive", "-d", extractedURL.path, "-o", repackedURL.path])
+            let repackSupport = workspace.appendingPathComponent("RepackSupport", isDirectory: true)
+            try fileManager.createDirectory(at: repackSupport, withIntermediateDirectories: true)
+            let repackStore = GRDBHistoryStore(directory: repackSupport, keyProvider: InMemoryDatabaseKeyProvider())
+            defer { repackStore.close() }
+            let repackImporter = ClipBookArchiveService(supportDirectory: repackSupport)
+            let repackResult = try repackImporter.import(from: repackedURL, into: repackStore)
+            #expect(repackResult.itemCount == 2)
+            let repackedItems = try repackStore.fetchAll()
+            #expect(Set(repackedItems.map(\.id)) == [screenshotID, sensitiveLinkID])
         }
     }
 

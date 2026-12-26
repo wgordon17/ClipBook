@@ -5,7 +5,9 @@ import Foundation
 import Security
 import Testing
 
-@Suite struct ForkReleaseConfigTests {
+/// The tests that run scripts wait for them on a background thread, one test at a time, so the main
+/// actor, which most other tests need, stays free.
+@Suite(.serialized) nonisolated struct ForkReleaseConfigTests {
     private static var repoRootURL: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -161,7 +163,7 @@ import Testing
         #expect(releaseSettings["PRODUCT_BUNDLE_IDENTIFIER"] as? String == "com.ikryanov.clipbook.v2")
     }
 
-    @Test func publicCodeSigningCertificateParsesWithForkCommonName() throws {
+    @Test @concurrent func publicCodeSigningCertificateParsesWithForkCommonName() async throws {
         let certURL = Self.repoRootURL.appendingPathComponent("scripts/ClipBookForkCodeSigning.crt")
         let pem = try String(contentsOf: certURL, encoding: .utf8)
         #expect(!pem.contains("PRIVATE KEY"))
@@ -282,7 +284,7 @@ import Testing
         #expect(entitlements["com.apple.security.cs.disable-library-validation"] as? Bool == true)
     }
 
-    @Test func shellScriptsPassBashSyntaxCheck() throws {
+    @Test @concurrent func shellScriptsPassBashSyntaxCheck() async throws {
         let relativePaths = [
             "test.sh",
             "scripts/release-fork.sh",
@@ -296,7 +298,7 @@ import Testing
         }
     }
 
-    @Test func releaseForkScriptFailsClosedOnInvalidArgumentsBeforeBuilding() throws {
+    @Test @concurrent func releaseForkScriptFailsClosedOnInvalidArgumentsBeforeBuilding() async throws {
         let scriptPath = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh").path
 
         try TestSupport.withTemporaryDirectory { tempDir in
@@ -534,7 +536,7 @@ import Testing
         }
     }
 
-    @Test func bootstrapForkSigningScriptFailsClosedOnInvalidArguments() throws {
+    @Test @concurrent func bootstrapForkSigningScriptFailsClosedOnInvalidArguments() async throws {
         let scriptPath = Self.repoRootURL.appendingPathComponent("scripts/bootstrap-fork-signing.sh").path
 
         try TestSupport.withTemporaryDirectory { tempDir in
@@ -656,7 +658,7 @@ import Testing
         }
     }
 
-    @Test func githubWorkflowSecurityInvariantsHold() throws {
+    @Test @concurrent func githubWorkflowSecurityInvariantsHold() async throws {
         let ciPath = Self.repoRootURL.appendingPathComponent(".github/workflows/ci.yml").path
         let releasePath = Self.repoRootURL.appendingPathComponent(".github/workflows/release.yml").path
         let syncPath = Self.repoRootURL.appendingPathComponent(".github/workflows/sync-upstream.yml").path
@@ -925,7 +927,7 @@ import Testing
         #expect(result.status == 0, "Workflow security invariant failed: \(result.stderr)")
     }
 
-    @Test func bootstrapForkSigningTrustParserAndLivePreflightGuardsHold() throws {
+    @Test @concurrent func bootstrapForkSigningTrustParserAndLivePreflightGuardsHold() async throws {
         let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/bootstrap-fork-signing.sh")
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
@@ -1116,8 +1118,8 @@ import Testing
         }
     }
 
-    @Test
-    func releaseForkVerifySignedTargetHandlesUnquotedAndQuotedCsreqIdentifiers() throws {
+    @Test @concurrent
+    func releaseForkVerifySignedTargetHandlesUnquotedAndQuotedCsreqIdentifiers() async throws {
         let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh")
         let scriptText = try String(contentsOf: scriptURL, encoding: .utf8)
 
@@ -1248,8 +1250,8 @@ import Testing
         #expect(settings.contains("CLANG_ENABLE_EXPLICIT_MODULES=NO"))
     }
 
-    @Test
-    func releaseForkScrubsInheritedRcodesignEnvironmentAcrossSignAndVerify() throws {
+    @Test @concurrent
+    func releaseForkScrubsInheritedRcodesignEnvironmentAcrossSignAndVerify() async throws {
         let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh")
         let scriptText = try String(contentsOf: scriptURL, encoding: .utf8)
 
@@ -1313,8 +1315,8 @@ import Testing
         }
     }
 
-    @Test
-    func releaseForkVerifyAppRpathsValidatesSlicesAndFailsClosed() throws {
+    @Test @concurrent
+    func releaseForkVerifyAppRpathsValidatesSlicesAndFailsClosed() async throws {
         let scriptURL = Self.repoRootURL.appendingPathComponent("scripts/release-fork.sh")
         let scriptText = try String(contentsOf: scriptURL, encoding: .utf8)
 

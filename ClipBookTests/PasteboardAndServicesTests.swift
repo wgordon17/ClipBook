@@ -586,7 +586,8 @@ enum PasteboardAndServicesTests {
         func pasteboardMonitor(
             _ monitor: PasteboardMonitor,
             didCapture item: ClipboardItem,
-            updatedItems: [ClipboardItem]
+            updatedItems: [ClipboardItem],
+            mutationOutcome: ClipMutationOutcome?
         ) {
             capturedHistory.append((item: item, updatedItems: updatedItems))
             updatedItems.forEach(model.replace)
@@ -1760,7 +1761,7 @@ enum PasteboardAndServicesTests {
 
         @Test
         @MainActor
-        func copyAndMergeIntoLinkClearsPreviewDetailsAndScrubsManagedLinkPreviewFiles() async throws {
+        func copyAndMergeIntoLinkClearsPreviewDetailsAndLeavesPreviewFilesToTheCoordinator() async throws {
             let previewPNG = try TestSupport.makePNGData(pixelWidth: 40, pixelHeight: 24, color: .systemTeal)
             let faviconPNG = try TestSupport.makePNGData(pixelWidth: 16, pixelHeight: 16, color: .systemOrange)
 
@@ -1834,19 +1835,440 @@ enum PasteboardAndServicesTests {
                 let storedMerged = try #require(try fixture.store.fetchAll().first { $0.id == linkID })
                 #expect(storedMerged.linkPreviewDetails == nil)
 
-                #expect(!FileManager.default.fileExists(atPath: previewURL.path))
-                #expect(!FileManager.default.fileExists(atPath: faviconURL.path))
-
-                var scrubbedPreviewHeader = [UInt8](repeating: 0xFF, count: 16)
-                let readPreview = Darwin.pread(previewFD, &scrubbedPreviewHeader, scrubbedPreviewHeader.count, 0)
-                #expect(readPreview == scrubbedPreviewHeader.count)
-                #expect(scrubbedPreviewHeader.allSatisfy { $0 == 0 })
-
-                var scrubbedFaviconHeader = [UInt8](repeating: 0xFF, count: 16)
-                let readFavicon = Darwin.pread(faviconFD, &scrubbedFaviconHeader, scrubbedFaviconHeader.count, 0)
-                #expect(readFavicon == scrubbedFaviconHeader.count)
-                #expect(scrubbedFaviconHeader.allSatisfy { $0 == 0 })
+                // The store leaves the preview files in place; the coordinator
+                // removes them once the item stops being a link.
+                #expect(FileManager.default.fileExists(atPath: previewURL.path))
+                #expect(FileManager.default.fileExists(atPath: faviconURL.path))
             }
+        }
+    }
+
+    @Suite(.serialized)
+    struct CopyAndMergeRevisionTests {
+        private static let start = Date()
+
+        @MainActor
+        private static func makeHarness(
+            clock: OSAllocatedUnfairLock<Date>,
+            limit: RevisionHistoryLimit = .revisions(10)
+        ) throws -> TestCoordinatorHarness {
+            let harness = try TestSupport.makeTestCoordinator(
+                now: { clock.withLock { $0 } },
+                bindsMonitorDelegate: true,
+                configureInitialPreferences: {
+                    $0.copyAndMergeEnabled = true
+                    $0.copyAndMergeSeparator = CopyAndMergeSeparatorPreference.space.rawValue
+                    $0.copyToClipboardAfterMerge = true
+                    $0.confidentialContentLifetime = 120
+                    $0.sensitiveContentLifetime = 60
+                }
+            )
+            harness.model.forkPreferences.revisionHistoryLimit = limit.rawValue
+            harness.coordinator.saveForkPreferences()
+            return harness
+        }
+
+        private static func seedDate(_ seconds: TimeInterval = -100) -> Date {
+            start.addingTimeInterval(seconds)
+        }
+
+        @MainActor
+        private static func put(_ harness: TestCoordinatorHarness, _ text: String, concealed: Bool) {
+            harness.pasteboard.clearContents()
+            harness.pasteboard.setString(text, forType: .string)
+            if concealed {
+                harness.pasteboard.setData(Data("1".utf8), forType: PasteboardReader.concealedType)
+            }
+        }
+
+        /// Copies the text twice within the hold window, which merges it into
+        /// the most recent item.
+        @MainActor
+        private static func doubleCopy(
+            _ harness: TestCoordinatorHarness,
+            _ clock: OSAllocatedUnfairLock<Date>,
+            _ text: String,
+            concealed: Bool = false
+        ) async {
+            clock.withLock { $0 = $0.addingTimeInterval(1) }
+            put(harness, text, concealed: concealed)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+            clock.withLock { $0 = $0.addingTimeInterval(0.1) }
+            put(harness, text, concealed: concealed)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+        }
+
+        // MARK: Merging
+
+        @Test
+        @MainActor
+        func mergingIntoAnUnloadedRichTextItemWritesTheMergedTextAndKeepsTheFormattedOriginal() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(
+                kind: .richText, text: "Formatted body", rtfData: TestSupport.formattedRTF, html: TestSupport.formattedHTML, copiedAt: Self.seedDate()
+            )
+            try harness.seedHistory([item])
+            #expect(harness.currentItem(item.id)?.isContentLoaded == false)
+
+            await Self.doubleCopy(harness, clock, "appended")
+
+            #expect(harness.pasteboard.string(forType: .string) == "Formatted body appended")
+            let merged = try harness.fullItem(item.id)
+            #expect(merged.text == "Formatted body appended")
+            #expect(!merged.hasFormatting)
+            #expect(merged.modifiedAt != nil)
+            #expect(harness.model.items.filter { $0.id == item.id }.count == 1)
+
+            let bundle = try #require(try harness.historyStore.fetchExportableItemBundle(id: item.id, includesRevisions: true))
+            #expect(bundle.revisions.count == 1)
+            #expect(bundle.revisions[0].text == "Formatted body")
+            #expect(bundle.revisions[0].html == TestSupport.formattedHTML)
+            #expect(bundle.revisions[0].rtfData == TestSupport.formattedRTF)
+            #expect(bundle.lastAction == .copyAndMerge)
+
+            harness.coordinator.undoHistoryChange()
+            let undone = try harness.fullItem(item.id)
+            #expect(undone.text == "Formatted body")
+            #expect(undone.html == TestSupport.formattedHTML)
+            #expect(undone.rtfData == TestSupport.formattedRTF)
+            harness.coordinator.redoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "Formatted body appended")
+        }
+
+        @Test
+        @MainActor
+        func undoingAndRedoingAMergeRestoresTheCopyDetailsOfEachState() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+            let before = try #require(harness.currentItem(item.id))
+
+            await Self.doubleCopy(harness, clock, "tail")
+
+            let merged = try #require(harness.currentItem(item.id))
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
+            #expect(merged.copiedAt > before.copiedAt)
+            #expect(merged.copyCount > before.copyCount)
+
+            harness.coordinator.undoHistoryChange()
+            let undone = try #require(harness.currentItem(item.id))
+            #expect(try harness.fullItem(item.id).text == "merge target")
+            // Dates round-trip through SQLite as seconds since 1970, which can move
+            // them by a fraction of a microsecond.
+            #expect(abs(undone.copiedAt.timeIntervalSince(before.copiedAt)) < 0.001)
+            #expect(undone.copyCount == before.copyCount)
+
+            harness.coordinator.redoHistoryChange()
+            let redone = try #require(harness.currentItem(item.id))
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
+            #expect(abs(redone.copiedAt.timeIntervalSince(merged.copiedAt)) < 0.001)
+            #expect(redone.copyCount == merged.copyCount)
+        }
+
+        @Test
+        @MainActor
+        func mergingSuspiciousTextPastThePreviewCapWarnsOnce() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            harness.model.forkPreferences.warnsAboutSuspiciousUnicode = true
+            harness.model.forkPreferences.suspiciousUnicodeAlertSound = ""
+            harness.coordinator.saveForkPreferences()
+            var highlightCount = 0
+            harness.coordinator.highlightMenuBarIcon = { highlightCount += 1 }
+            let item = ClipboardItem.fixture(text: String(repeating: "a", count: 9_000), copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+            #expect(harness.currentItem(item.id)?.isContentLoaded == false)
+
+            await Self.doubleCopy(harness, clock, "if (x\u{202E}) {}")
+
+            let warned = await TestSupport.waitUntil { harness.model.hasSuspiciousUnicodeWarning && highlightCount >= 1 }
+            #expect(warned)
+            await PasteboardMonitor.deliveryOfCaptures()
+            #expect(highlightCount == 1)
+            #expect(try harness.fullItem(item.id).text?.hasSuffix("if (x\u{202E}) {}") == true)
+        }
+
+        @Test(arguments: [RevisionHistoryLimit.revisions(10), .originalOnly, .off])
+        @MainActor
+        func concealedMergesMarkTheItemSensitiveAndStayRevertible(limit: RevisionHistoryLimit) async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock, limit: limit)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(
+                text: "public words", copiedAt: Self.seedDate(), sensitivity: .notSensitive
+            )
+            try harness.seedHistory([item])
+
+            await Self.doubleCopy(harness, clock, "private words", concealed: true)
+
+            let merged = try harness.fullItem(item.id)
+            #expect(merged.text == "public words private words")
+            #expect(merged.sensitivity == .sensitive)
+            #expect((harness.pasteboard.types ?? []).contains(PasteboardReader.concealedType))
+            let rows = try harness.historyStore.fetchRevisions(for: item.id)
+            #expect(rows.count == (limit == .off ? 0 : 1))
+            if limit == .off {
+                harness.coordinator.undoHistoryChange()
+                #expect(try harness.fullItem(item.id).text == "public words")
+                harness.coordinator.redoHistoryChange()
+                #expect(try harness.fullItem(item.id).text == "public words private words")
+                return
+            }
+            #expect(rows.first?.sensitivity == .notSensitive)
+            #expect(rows.first?.isSensitive == false)
+
+            harness.coordinator.revertToOriginal(try #require(harness.currentItem(item.id)))
+            let reverted = try harness.fullItem(item.id)
+            #expect(reverted.text == "public words")
+            #expect(reverted.sensitivity == .notSensitive)
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "public words private words")
+            #expect(try harness.fullItem(item.id).sensitivity == .sensitive)
+            harness.coordinator.redoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "public words")
+        }
+
+        // MARK: Interleaved changes
+
+        /// Merges through the store as the monitor does, but holds back what the
+        /// monitor tells the coordinator, so a change can come in between.
+        @MainActor
+        private static func storeMerge(
+            _ harness: TestCoordinatorHarness,
+            into item: ClipboardItem,
+            appending text: String
+        ) throws -> (outcome: ClipMutationOutcome, merged: ClipboardItem) {
+            let outcome = try #require(try harness.historyStore.applyTrackedMutation(
+                to: item.id,
+                action: .copyAndMerge,
+                transformRawValue: nil,
+                limit: .revisions(10),
+                modifiedAt: Self.start
+            ) { updated in
+                updated.text = (updated.text ?? "") + " " + text
+                updated.byteSize = updated.text?.utf8.count ?? 0
+            })
+            guard case .updated(let update) = outcome else {
+                throw TestSQLiteFixtureError.stepFailed("The merge did not change the item")
+            }
+            return (outcome, update.item)
+        }
+
+        @MainActor
+        private static func deliver(_ harness: TestCoordinatorHarness, _ merged: ClipboardItem, _ outcome: ClipMutationOutcome) async {
+            harness.coordinator.pasteboardMonitor(
+                harness.clipboardMonitor, didCapture: merged, updatedItems: [], mutationOutcome: outcome
+            )
+            await PasteboardMonitor.deliveryOfCaptures()
+        }
+
+        @Test
+        @MainActor
+        func aMergeRegistersItsUndoStepWhenNothingChangedMeanwhile() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+
+            let (outcome, merged) = try Self.storeMerge(harness, into: item, appending: "tail")
+            await Self.deliver(harness, merged, outcome)
+
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            #expect(harness.currentItem(item.id)?.modifiedAt != nil)
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "merge target")
+        }
+
+        @Test
+        @MainActor
+        func aTargetDeletedBeforeDeliveryIsNeverBroughtBack() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+
+            let (outcome, merged) = try Self.storeMerge(harness, into: item, appending: "tail")
+            harness.coordinator.delete(try #require(harness.currentItem(item.id)))
+            await Self.deliver(harness, merged, outcome)
+
+            #expect(harness.currentItem(item.id) == nil)
+            #expect(try harness.trashedIDs() == [item.id])
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(harness.coordinator.undoGroupSlots.count == 1)
+        }
+
+        @Test
+        @MainActor
+        func aSensitivityChangeBeforeDeliveryRegistersNoStaleUndoStep() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+
+            let (outcome, merged) = try Self.storeMerge(harness, into: item, appending: "tail")
+            harness.coordinator.setSensitive(true, for: try #require(harness.currentItem(item.id)))
+            await Self.deliver(harness, merged, outcome)
+
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(harness.currentItem(item.id)?.sensitivity == .sensitive)
+            #expect(try harness.fullItem(item.id).text == "merge target tail")
+        }
+
+        @Test
+        @MainActor
+        func anEditBeforeDeliveryDropsTheItemsWholeUndoChain() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let item = ClipboardItem.fixture(text: "pre-E1 text", copiedAt: Self.seedDate())
+            try harness.seedHistory([item])
+
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "after E1")
+            #expect(harness.coordinator.sessionUndoEntriesByToken.count == 1)
+            let (outcome, merged) = try Self.storeMerge(harness, into: try #require(harness.currentItem(item.id)), appending: "tail")
+            harness.coordinator.editContent(try #require(harness.currentItem(item.id)), text: "after E2")
+            await Self.deliver(harness, merged, outcome)
+
+            #expect(harness.coordinator.sessionUndoEntriesByToken.values.allSatisfy { $0.itemID != item.id })
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(try harness.fullItem(item.id).text == "after E2")
+
+            // No step is left that could put older text over the newer content.
+            harness.coordinator.undoHistoryChange()
+            #expect(try harness.fullItem(item.id).text == "after E2")
+            #expect(try harness.fullItem(item.id).text != "pre-E1 text")
+            #expect(harness.currentItem(item.id) != nil)
+        }
+
+        // MARK: Link previews and duplicates
+
+        private struct SeededLink {
+            let id: UUID
+            let previewURL: URL
+            let faviconURL: URL
+            let previewFD: Int32
+            let faviconFD: Int32
+
+            func close() {
+                if previewFD >= 0 { Darwin.close(previewFD) }
+                if faviconFD >= 0 { Darwin.close(faviconFD) }
+            }
+
+            /// The first bytes of both files, read through descriptors opened before the files were deleted.
+            func scrubbedHeadersAreZero() -> Bool {
+                [previewFD, faviconFD].allSatisfy { fd in
+                    var header = [UInt8](repeating: 0xFF, count: 16)
+                    return Darwin.pread(fd, &header, header.count, 0) == header.count && header.allSatisfy { $0 == 0 }
+                }
+            }
+        }
+
+        @MainActor
+        private static func seedLinkWithPreviewFiles(_ harness: TestCoordinatorHarness) throws -> SeededLink {
+            let linkID = UUID()
+            let previewPNG = try TestSupport.makePNGData(pixelWidth: 40, pixelHeight: 24, color: .systemTeal)
+            let faviconPNG = try TestSupport.makePNGData(pixelWidth: 16, pixelHeight: 16, color: .systemOrange)
+            let previewURL = try harness.historyStore.writeManagedAsset(pngData: previewPNG, role: .linkPreview, clipID: linkID, encrypted: false)
+            let faviconURL = try harness.historyStore.writeManagedAsset(pngData: faviconPNG, role: .linkFavicon, clipID: linkID, encrypted: false)
+            let seeded = SeededLink(
+                id: linkID, previewURL: previewURL, faviconURL: faviconURL,
+                previewFD: Darwin.open(previewURL.path, O_RDONLY), faviconFD: Darwin.open(faviconURL.path, O_RDONLY)
+            )
+            #expect(seeded.previewFD >= 0 && seeded.faviconFD >= 0)
+            try harness.seedHistory([
+                ClipboardItem.fixture(
+                    id: linkID, kind: .link, text: "https://example.com/article", copiedAt: Self.seedDate(),
+                    linkPreviewDetails: LinkPreviewDetails(
+                        url: "https://example.com/article", title: "Article", description: nil,
+                        imagePath: previewURL.path, faviconPath: faviconURL.path, fetchedAt: Self.start
+                    )
+                )
+            ])
+            #expect(FileManager.default.fileExists(atPath: previewURL.path))
+            return seeded
+        }
+
+        @Test
+        @MainActor
+        func mergingIntoALinkScrubsItsManagedPreviewFiles() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let link = try Self.seedLinkWithPreviewFiles(harness)
+            defer { link.close() }
+
+            await Self.doubleCopy(harness, clock, "extra note")
+
+            let merged = try harness.fullItem(link.id)
+            #expect(merged.kind == .text)
+            #expect(merged.linkPreviewDetails == nil)
+            #expect(merged.text == "https://example.com/article extra note")
+            #expect(!FileManager.default.fileExists(atPath: link.previewURL.path))
+            #expect(!FileManager.default.fileExists(atPath: link.faviconURL.path))
+            #expect(link.scrubbedHeadersAreZero())
+        }
+
+        @Test
+        @MainActor
+        func aLinkTrashedBeforeItsMergeIsDeliveredStillLosesItsPreviewFiles() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let link = try Self.seedLinkWithPreviewFiles(harness)
+            defer { link.close() }
+            let item = try #require(harness.currentItem(link.id))
+
+            let (outcome, merged) = try Self.storeMerge(harness, into: item, appending: "tail")
+            harness.coordinator.delete(try #require(harness.currentItem(link.id)))
+            await Self.deliver(harness, merged, outcome)
+
+            #expect(harness.currentItem(link.id) == nil)
+            #expect(harness.coordinator.sessionUndoEntriesByToken.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: link.previewURL.path))
+            #expect(!FileManager.default.fileExists(atPath: link.faviconURL.path))
+            #expect(link.scrubbedHeadersAreZero())
+        }
+
+        @Test
+        @MainActor
+        func favoriteTaggedAndDuplicateItemsSurviveMergeEditAndOrdinaryRecopy() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Self.start)
+            let harness = try Self.makeHarness(clock: clock)
+            defer { harness.cleanup() }
+            let tag = try harness.historyStore.createTag(name: "Dup", color: "#3B85ED")
+            let target = ClipboardItem.fixture(text: "merge target", copiedAt: Self.seedDate(-10))
+            let favorite = ClipboardItem.fixture(text: "duplicated content", copiedAt: Self.seedDate(-50), isFavorite: true)
+            let tagged = ClipboardItem.fixture(text: "duplicated content", copiedAt: Self.seedDate(-60), tags: [tag.id])
+            let plain = ClipboardItem.fixture(text: "duplicated content", copiedAt: Self.seedDate(-70))
+            try harness.seedHistory([target, favorite, tagged, plain])
+            let ids: Set<UUID> = [target.id, favorite.id, tagged.id, plain.id]
+
+            func expectAllPresent(_ step: String) throws {
+                #expect(Set(harness.model.items.map(\.id)) == ids, "\(step) model")
+                #expect(Set(try harness.historyStore.fetchAll().map(\.id)) == ids, "\(step) store")
+            }
+
+            await Self.doubleCopy(harness, clock, "more")
+            try expectAllPresent("merge")
+            harness.coordinator.editContent(try #require(harness.currentItem(target.id)), text: "target edited")
+            try expectAllPresent("edit")
+
+            harness.model.preferences.copyAndMergeEnabled = false
+            harness.coordinator.savePreferences()
+            clock.withLock { $0 = $0.addingTimeInterval(5) }
+            Self.put(harness, "duplicated content", concealed: false)
+            await harness.clipboardMonitor.pollAndWaitForDelivery()
+            try expectAllPresent("recopy")
+            #expect(harness.currentItem(favorite.id)?.isFavorite == true)
+            #expect(harness.currentItem(tagged.id)?.tags == [tag.id])
         }
     }
 }
