@@ -6093,6 +6093,30 @@ extension SharedProcessStateTests {
             #expect(!SensitiveContent.losesTrackOfSecret(from: before, to: after, through: .extractURLs))
         }
 
+        /// The detector finds a word such as "password" in the place of a URL's password, though not after a name.
+        @Test(arguments: [ClipboardTextTransform.base64Encode, .snakeCase, .reverseText, .upperCase, .markdownToHTML])
+        @MainActor
+        func aPlaceholderUsedAsAURLPasswordStaysProtected(transform: ClipboardTextTransform) throws {
+            let harness = try TestSupport.makeTestCoordinator()
+            defer { harness.cleanup() }
+            let expiry = Self.expiry()
+            var item = ClipboardItem.fixture(
+                kind: .text, text: "use this\n\(["https://admin", "password@db.example.com/x"].joined(separator: ":"))"
+            )
+            item.expiresAt = expiry
+            #expect(SensitiveContent.shouldEncryptAtRest(item))
+            try harness.seedHistory([item])
+
+            harness.coordinator.transform(try Self.current(harness, item.id), using: transform)
+
+            let converted = try harness.fullItem(item.id)
+            #expect(converted.text != item.text)
+            #expect(SensitiveContent.shouldEncryptAtRest(converted))
+            #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
+            let shown = SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true)
+            #expect(shown.range(of: "password", options: .caseInsensitive) == nil)
+        }
+
         /// The password is still found, or gone with the rest, so there is nothing to hide the item for.
         @Test
         @MainActor
@@ -6106,7 +6130,15 @@ extension SharedProcessStateTests {
                 (.fixture(kind: .text, text: "note two\npassword: hunt\u{200B}\(secret)"), .removeHiddenUnicode),
                 (.fixture(kind: .text, text: "note three 2026\npassword: \(secret)"), .extractNumbers),
                 (.fixture(kind: .text, text: "note four\npassword: \(secret)"), .generateUUID),
-                (.fixture(kind: .richText, text: "note five", html: "<p>note five</p>\(links)"), .upperCase)
+                (.fixture(kind: .richText, text: "note five", html: "<p>note five</p>\(links)"), .upperCase),
+                // The word that stands for the password is in a harmless link as well.
+                (
+                    .fixture(
+                        kind: .text,
+                        text: "\(["postgres://user", "password@localhost/app"].joined(separator: ":")) https://example.com/password-reset"
+                    ),
+                    .extractURLs
+                )
             ]
             try harness.seedHistory(cases.map(\.item))
 
@@ -6187,13 +6219,14 @@ extension SharedProcessStateTests {
             }
         }
 
-        /// A table in which the detector no longer finds the password it found in the text.
-        @Test(arguments: ["A,B\n1,\"password:\n%@\"", "A\tpassword:\t%@"])
+        /// The table sets the password apart from its name. The detector finds one with digits all the same. One of
+        /// letters only could be any word, so its item is hidden.
+        @Test(arguments: ["A,B\n1,\"password:\n%@\"", "A\tpassword:\t%@"], [true, false])
         @MainActor
-        func aPasswordThatATableTakesFromTheDetectorIsHiddenAndExpires(format: String) throws {
+        func aPasswordThatATableSetsApartFromItsNameStaysHiddenAndExpires(format: String, hasDigits: Bool) throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
-            let secret = ["hunt", "er22", "xq"].joined()
+            let secret = (hasDigits ? ["hunt", "er22", "xq"] : ["correct", "horse"]).joined()
             let expiry = Self.expiry()
             var item = ClipboardItem.fixture(kind: .text, text: format.replacingOccurrences(of: "%@", with: secret))
             item.expiresAt = expiry
@@ -6205,8 +6238,10 @@ extension SharedProcessStateTests {
             let converted = try harness.fullItem(item.id)
             #expect(converted.text?.hasPrefix("| A |") == true)
             #expect(converted.text?.contains(secret) == true)
-            #expect(converted.sensitivity == .sensitive)
+            #expect(converted.sensitivity == (hasDigits ? nil : .sensitive))
+            #expect(SensitiveContent.shouldEncryptAtRest(converted))
             #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
+            #expect(!SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: true).contains(secret))
         }
 
         @Test
@@ -6322,16 +6357,19 @@ extension SharedProcessStateTests {
             #expect(!secrets.contains { shown.contains($0) })
         }
 
-        /// A format in which the detector no longer finds a secret it found before, though the text shows it.
-        @Test(arguments: ["tokenOfALink", "tokenWithABackslash", "tokenOfALinkInATable", "tokenOfAnRTFLink", "repeatedPassword"], [true, false])
+        /// The Markdown shows a secret that only the formatting held, or sets one apart from its name. The detector finds
+        /// all but the password of letters only, whose item is hidden, also when it does not look for secrets.
+        @Test(arguments: [
+            "tokenOfALink", "tokenWithABackslash", "tokenOfALinkInATable", "tokenOfAnRTFLink", "repeatedPassword",
+            "repeatedPasswordOfLetters"
+        ], [true, false])
         @MainActor
-        func aSecretTheMarkdownShowsWhereTheDetectorDoesNotFindItIsHiddenAndExpires(
-            scenario: String, detectsSensitiveContent: Bool
-        ) throws {
+        func aSecretTheMarkdownShowsStaysProtected(scenario: String, detectsSensitiveContent: Bool) throws {
             let harness = try TestSupport.makeTestCoordinator()
             defer { harness.cleanup() }
             harness.model.preferences.detectSensitiveContent = detectsSensitiveContent
-            let secret = ["abc1", "23de", "f456"].joined()
+            let isFound = scenario != "repeatedPasswordOfLetters"
+            let secret = (isFound ? ["abc1", "23de", "f456"] : ["correct", "horse"]).joined()
             let address = "https://app.example.com/reset?token=\(secret)"
             var item: ClipboardItem
             switch scenario {
@@ -6366,9 +6404,16 @@ extension SharedProcessStateTests {
 
             let converted = try harness.fullItem(item.id)
             #expect(converted.text?.contains(secret) == true)
-            #expect(converted.sensitivity == .sensitive)
+            #expect(converted.sensitivity == (isFound ? nil : .sensitive))
+            #expect(SensitiveContent.shouldEncryptAtRest(converted))
             #expect(abs((converted.expiresAt ?? .distantPast).timeIntervalSince(expiry)) < 0.001)
-            #expect(!SensitiveContent.maskedText(converted.text ?? "", for: converted, detectsAutomatically: detectsSensitiveContent).contains(secret))
+            // Without detection nothing is masked but an item marked sensitive.
+            if detectsSensitiveContent || !isFound {
+                let shown = SensitiveContent.maskedText(
+                    converted.text ?? "", for: converted, detectsAutomatically: detectsSensitiveContent
+                )
+                #expect(!shown.contains(secret))
+            }
         }
 
         @Test
