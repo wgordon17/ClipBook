@@ -606,8 +606,12 @@ extension ClipboardTextTransform {
       }
     }
     if mask.contains(.ol) {
-      result = replacingHTMLElements(named: "ol", in: result) { _, inner in
-        let itemsMD = convertHTMLListItems(inner, ordered: true, makePlaceholder: makePlaceholder)
+      result = replacingHTMLElements(named: "ol", in: result) { attrs, inner in
+        // Markdown list numbers are limited to 0...999_999_999.
+        let startValue = htmlAttribute("start", in: attrs)
+          .flatMap { Int(decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 1
+        let start = (0...999_999_999).contains(startValue) ? startValue : 1
+        let itemsMD = convertHTMLListItems(inner, ordered: true, start: start, makePlaceholder: makePlaceholder)
         return itemsMD.isEmpty ? inner : "\n\n\(itemsMD)\n\n"
       }
     }
@@ -1115,13 +1119,14 @@ extension ClipboardTextTransform {
     var cell = convertInlineHTMLElements(html, makePlaceholder: makePlaceholder)
     cell = flatteningBlockAndBreakTags(in: cell)
     cell = decodeHTMLText(strippingHTMLTagsLinearly(cell))
-    cell = resolvePlaceholders(cell)
+    cell = escapingTableBreakTags(resolvePlaceholders(cell))
     return collapsingWhitespace(in: cell).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   private nonisolated static func convertHTMLListItems(
     _ listHTML: String,
     ordered: Bool,
+    start: Int = 1,
     makePlaceholder: (String) -> String
   ) -> String {
     let liElements = extractOptionalCloseElements(
@@ -1131,7 +1136,7 @@ extension ClipboardTextTransform {
       in: listHTML
     )
     var items: [String] = []
-    var itemNumber = 1
+    var itemNumber = start
     for inner in liElements {
       var checkboxPrefix = ""
       var itemHTML = replacingVoidTagWithAttributes(named: "input", in: inner) { attrs in
@@ -1147,7 +1152,8 @@ extension ClipboardTextTransform {
         .trimmingCharacters(in: .whitespacesAndNewlines)
       if ordered {
         items.append("\(itemNumber). \(checkboxPrefix)\(text)")
-        itemNumber += 1
+        // Only the first number sets a Markdown list's numbering, so repeating the maximum is safe.
+        itemNumber = min(itemNumber + 1, 999_999_999)
       } else {
         items.append("- \(checkboxPrefix)\(text)")
       }
