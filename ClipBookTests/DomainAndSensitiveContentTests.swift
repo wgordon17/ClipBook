@@ -1089,6 +1089,98 @@ enum DomainAndSensitiveContentTests {
             #expect(Self.shown(body).text == expected)
         }
 
+        /// "SECRET" stands for a value with letters and digits, and for its mask in what is shown.
+        @Test(arguments: [
+            // A value in a URL ends where the link around it does.
+            "[Reset](https://app.example.com/reset?token=SECRET)",
+            "See [the page](https://app.example.com/r?a=1&token=SECRET). Then go on.",
+            "(https://app.example.com/reset?token=SECRET)",
+            "[링크](https://app.example.com/reset?token=SECRET)에서",
+            "<https://app.example.com/reset?api_key=SECRET>",
+            "![](https://app.example.com/i.png?token=SECRET)[x](https://app.example.com/?access_token=SECRET#top)",
+            "<a href=https://app.example.com/reset?token=SECRET>Reset</a>",
+            // Markdown marks, a line break or the border of a cell between a name and its value.
+            "**password:** SECRET",
+            "**Password**: SECRET",
+            "__password:__ SECRET\nmore",
+            "**password:**\n\nSECRET\n\nmore",
+            "`DB_PASSWORD`: SECRET",
+            "- **api_key:** SECRET",
+            "| A | B |\n| --- | --- |\n| 1 | password: <br>SECRET |",
+            "password:<br/>SECRET<br>more",
+            "| A | password: | SECRET |\n| --- | --- | --- |",
+            "| **password:** | SECRET |",
+            "| password: | SECRET\\|SECRET |",
+            "**password:**\n```\nSECRET\n```"
+        ])
+        func masksASecretThatMarkupSetsApart(text: String) {
+            let secret = ["hunt7", "er22", "xQ"].joined()
+            let result = Self.shown(text.replacingOccurrences(of: "SECRET", with: secret))
+            #expect(result.isMasked)
+            // An escaped bar is a part of the value around it.
+            let masked = text.replacingOccurrences(of: "SECRET\\|SECRET", with: "SECRET")
+            #expect(result.text == masked.replacingOccurrences(of: "SECRET", with: SensitiveContent.inlineMask))
+        }
+
+        /// Text that goes back and forth over the same characters would take minutes here.
+        @Test(.timeLimit(.minutes(1)), arguments: [
+            String(repeating: "password:", count: 20_000) + ";",
+            String(repeating: "**password:** ", count: 20_000),
+            "password:" + String(repeating: "<br>", count: 40_000),
+            "password:" + String(repeating: " |", count: 40_000),
+            "\"https://app.example.com/?" + (0..<4_000).map { "&token\($0)=abc123def\($0)" }.joined() + "\"",
+            String(repeating: "[x](https://app.example.com/reset?token=abc123def456)\n", count: 10_000)
+        ])
+        func readsHostileTextInATimeThatGrowsWithItsLength(text: String) {
+            _ = SensitiveContentDetector.secrets(in: text, detectsPasswordLikeText: false)
+        }
+
+        @Test(arguments: [
+            // Documentation about passwords and tokens.
+            "**Password:** Enter your account password",
+            "**Password:** Must have 8-16 characters",
+            "**Token**: identifies the session",
+            "| password: | string | Required |\n| --- | --- | --- |",
+            "| password: | VARCHAR(255) | no |",
+            "| Passwords: | 1234567 |",
+            "**Password:** 2026-12-26",
+            "**password:** `string`",
+            "Forgot your **password**: see Chapter12 of the manual",
+            "password: <br>",
+            "| token: |\n| --- |",
+            // Links and code with a name but no secret.
+            "[![codecov](https://codecov.io/gh/a/b/graph/badge.svg?token=1abCDef2Gh)](https://codecov.io/gh/a/b)",
+            "![x](https://circleci.com/gh/o/r.svg?style=svg&circle-token=1a2b3c4d5e6f)",
+            "![x](https://codecov.io/gh/o/r/graphs/tree.svg?token=1abCDef2Gh)",
+            "![x](https://app.bitrise.io/app/e60a/status.svg?token=1abCDef2Gh)",
+            "![x](https://sonarcloud.io/api/project_badges/measure?project=a&token=1abCDef2Gh)",
+            "**Tokenizer:** cl100k_base",
+            "**Token:** OAuth2",
+            "| Token: | ERC-721 |",
+            "**token_uri:** https://oauth2.example.com/token2",
+            "**password_hash:** sha256",
+            "Supported tokens:\n\n* ERC-20\n* ERC-721",
+            "type Token =\n  | Float64\n  | Complex128x2",
+            "Tokens:\n\n| Phase1a2b3c | Phase2 |",
+            "https://example.com/?token=user1-<your-token>",
+            "[docs](https://example.com/?password=ab12)cd34",
+            "[docs](https://example.com/?token=)",
+            "[docs](https://example.com/?token=<your-token1>)",
+            "[docs](https://example.com/?token={token1})",
+            "[docs](https://example.com/?token=$TOKEN1)",
+            "[docs](https://example.com/a?page=abc123def)",
+            "[token](https://example.com/abc123def456)",
+            "setUp(token=makeToken1())",
+            "login(password=password1)",
+            "let x=a?token:value123)",
+            "if (user&&token=value123)"
+        ])
+        func leavesTextThatOnlyNamesASecretAlone(text: String) {
+            let result = Self.shown(text)
+            #expect(!result.isMasked)
+            #expect(result.text == text)
+        }
+
         @Test
         func masksEveryQueryParameterAndStopsAtItsSeparator() {
             let url = [

@@ -371,6 +371,11 @@ nonisolated enum SensitiveContent {
         // The secrets found in the text, and the ones that only the formatting gave away.
         let textSecrets = Set(Set(previousRanges.map(previousText.substring)).filter { !isPlaceholder($0) }.map(SecretKey.init))
         let formatSecrets = formatSecrets(html: previous.html, rtf: rtf).subtracting(textSecrets)
+        // A word such as "password" in the place of a URL's password. Other text has the word as well, so where it
+        // shows says nothing.
+        let commonWords = Set(
+            previousRanges.map(previousText.substring).filter(SensitiveContentDetector.isPlaceholder).map(SecretKey.init)
+        )
 
         // Each is searched for in the whole text, so a great many in a long one are not told apart.
         let length = (updated.text ?? "").utf16.count
@@ -386,7 +391,8 @@ nonisolated enum SensitiveContent {
             // a field in some code. It counts only where the result shows it anew.
             let isCertain = isFromText || secret.value.contains(where: \.isNumber)
             let shownCount = after.shownCount(of: secret)
-            if shownCount > 0, (isCertain && !isStillProtected) || shownCount > before.shownCount(of: secret) {
+            if shownCount > 0, !commonWords.contains(secret),
+               (isCertain && !isStillProtected) || shownCount > before.shownCount(of: secret) {
                 return true
             }
             if transform.contentUse == .rewrites, isCertain, !after.finds(secret),
@@ -449,13 +455,17 @@ nonisolated enum SensitiveContent {
             }
         }
         let encoded = secrets.compactMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }
-        return Set((secrets + encoded).filter { !isPlaceholder($0) }.map(SecretKey.init))
+        return Set((secrets + encoded).filter {
+            !isPlaceholder($0) && !SensitiveContentDetector.isPlaceholder($0)
+        }.map(SecretKey.init))
     }
 
     /// Whether what was found is only a word that stands for a secret, with the
-    /// Markdown marks around it that the detector takes for a part of it.
+    /// Markdown marks around it that the detector takes for a part of it. The
+    /// word alone is found only in the place of a URL's password, which it is.
     private static func isPlaceholder(_ secret: String) -> Bool {
-        SensitiveContentDetector.isPlaceholder(secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~")))
+        !SensitiveContentDetector.isPlaceholder(secret)
+            && SensitiveContentDetector.isPlaceholder(secret.trimmingCharacters(in: CharacterSet(charactersIn: "`*_~")))
     }
 
     /// A secret by its letters and digits, which stay when a transform changes the
@@ -1083,9 +1093,14 @@ nonisolated enum SensitiveContentDetector {
                 let nameRange = match.range(at: 1)
                 let isBare = match.range(at: 4).location != NSNotFound
                 let nameStart = startOfName(endingAt: nameRange.location, in: string)
-                let isQueryParameter = isBare && nameStart > 0
-                    && "?&#".contains(string.substring(with: string.rangeOfComposedCharacterSequence(at: nameStart - 1)))
-                guard isQueryParameter == isQuery else {
+                guard (isBare && followsQuerySeparator(nameStart, in: string)) == isQuery else {
+                    return
+                }
+
+                // The link around a URL ends its last value. Elsewhere the value goes on, and is code.
+                let end = NSMaxRange(valueRange)
+                if isQuery, end < string.length, linkEnds.contains(string.character(at: end)),
+                   !endsLink(at: end, in: string) || !isInLinkedURL(nameStart, in: string) {
                     return
                 }
 
@@ -1095,6 +1110,25 @@ nonisolated enum SensitiveContentDetector {
                     ranges.append(valueRange)
                 }
             }
+        }
+
+        markupAssignmentExpression.enumerateMatches(in: text, range: fullRange) { match, _, _ in
+            guard let match else {
+                return
+            }
+            let nameRange = match.range(at: 1)
+            let valueRange = match.range(at: 2)
+            let name = string.substring(with: nameRange).lowercased()
+            let value = string.substring(with: valueRange)
+            // Text about passwords and tokens is written like this as well, so a word alone is not enough here, and
+            // a name such as "Token" or "password_hash" needs a value that looks generated.
+            guard containsDigit(value), value.contains(where: \.isLetter), !value.contains("://"),
+                  passwordNames.contains(name) || (value.count >= 10 && digitRunCount(in: value) >= 2),
+                  !followsQuerySeparator(startOfName(endingAt: nameRange.location, in: string), in: string),
+                  isSecretValue(value, assignedTo: name) else {
+                return
+            }
+            ranges.append(valueRange)
         }
 
         cardNumberExpression.enumerateMatches(in: text, range: fullRange) { match, _, _ in
@@ -1182,9 +1216,23 @@ nonisolated enum SensitiveContentDetector {
         bareValue: #"(?:[^\s"',;&]|&(?![A-Za-z0-9_\-]+=)){4,}"#
     )
 
-    // In the query or the fragment of a URL a bare value ends at "&" or "#".
+    // The same with Markdown or HTML between the name and the value: marks
+    // around the name, line breaks, a code fence, and the border of the next
+    // cell. The value stands alone up to the end of its line or cell. The first
+    // group ahead of the marks fails fast on a name without any.
+    private static let markupAssignmentExpression = makeExpression(
+        #"(?i)((?:password|passwd|passphrase|pwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)"#
+            + #"[A-Za-z0-9_\-]*+)(?=[*`~]|["']?\s*+[:=]\s*+(?:[*_`~|]|<br))"#
+            + #"[*`~]{0,3}+["']?\s*+[:=](?:[*_`~]{1,3}+(?=[\s|<]))?+"#
+            + #"(?:[ \t]*+\|[ \t]*+|\s*+(?:```\s++)?+)(?:<br ?/?>\s*+){0,6}+"#
+            + #"((?:[^\s"',;|<>*`~\\]|\\\S){6,}+)(?=[ \t]*+(?:$|[\r\n|]|<br))"#
+    )
+
+    // In the query or the fragment of a URL a bare value ends at "&" or "#", or
+    // with the link around the URL: at a bracket of Markdown or a tag of HTML.
     private static let querySeparators = CharacterSet(charactersIn: "?&#")
-    private static let queryAssignmentExpression = makeAssignmentExpression(bareValue: #"[^\s"',;&#]{4,}"#)
+    private static let linkEnds = Set(")]<>".utf16)
+    private static let queryAssignmentExpression = makeAssignmentExpression(bareValue: #"[^\s"',;&#)\]<>]{4,}+"#)
 
     private static let cardNumberExpression = makeExpression(#"(?<![\d.])[3-6]\d(?:[ \-]?\d){11,17}(?![\d.])"#)
 
@@ -1248,6 +1296,42 @@ nonisolated enum SensitiveContentDetector {
             start = charRange.location
         }
         return start
+    }
+
+    /// Whether the character before `location` begins a parameter of a URL.
+    private static func followsQuerySeparator(_ location: Int, in string: NSString) -> Bool {
+        location > 0 && "?&#".contains(string.substring(with: string.rangeOfComposedCharacterSequence(at: location - 1)))
+    }
+
+    /// Whether the bracket at `location` closes the link, rather than being a
+    /// part of the value or opening a placeholder such as "<your-token>".
+    private static func endsLink(at location: Int, in string: NSString) -> Bool {
+        let rest = string.substring(with: NSRange(location: location, length: min(3, string.length - location)))
+        switch rest.first {
+        case "<":
+            return rest.hasPrefix("</") || rest.lowercased().hasPrefix("<br")
+        case ")", "]":
+            return rest.dropFirst().first.map { !$0.isASCII || (!$0.isLetter && !$0.isNumber) } ?? true
+        default:
+            return true
+        }
+    }
+
+    /// Whether the text up to `location` is a URL, back to the last space. The
+    /// image of a README badge is left out, as its token is there to be public.
+    private static func isInLinkedURL(_ location: Int, in string: NSString) -> Bool {
+        let start = max(0, location - 2_048)
+        let reach = NSRange(location: start, length: location - start)
+        let space = string.rangeOfCharacter(from: .whitespacesAndNewlines, options: .backwards, range: reach)
+        let wordStart = space.location == NSNotFound ? start : NSMaxRange(space)
+        let scheme = string.range(
+            of: "://", options: [.backwards, .literal], range: NSRange(location: wordStart, length: location - wordStart)
+        )
+        guard scheme.location != NSNotFound else {
+            return false
+        }
+        let address = string.substring(with: NSRange(location: scheme.location, length: location - scheme.location)).lowercased()
+        return !["badge", "://codecov.io/", "://circleci.com/", "bitrise.io/app/"].contains(where: address.contains)
     }
 
     private static func containsDigit(_ value: String) -> Bool {
